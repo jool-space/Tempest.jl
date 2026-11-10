@@ -862,6 +862,20 @@ function select_elements(x::TracedArray, I)
     handle(vec(x)[TracedArray(linear.tape, linear.id)])
 end
 
+# A Julia array indexed by traced indices is a constant of the program, as one
+# beside a traced array in a broadcast or a product is, and the selection is
+# the program's, a gather. Julia dispatches on where an argument stands, so
+# there is a method for each place the first traced index may take among an
+# array's first four axes, the indices before it plain; past those, Base's
+# `checkbounds` meets the traced index.
+const TracedIndex = Union{Traced{<:Integer}, TracedArray{<:Integer}}
+const PlainIndex = Union{Integer, AbstractRange{<:Integer}, Colon}
+for k in 0:3
+    plain = [Symbol(:i, j) for j in 1:k]
+    @eval Base.getindex(x::Array{<:Number}, $((:($i::PlainIndex) for i in plain)...), t::TracedIndex, rest...) =
+        TracedArray(t.tape, constant!(t.tape, x))[$(plain...), t, rest...]
+end
+
 # A reversal is a selection by reversed ranges, not a loop of swaps.
 Base.reverse(x::TracedArray; dims = :) = x[ntuple(k -> dims isa Colon || k in dims ? (size(x, k):-1:1) : (1:size(x, k)), ndims(x))...]
 

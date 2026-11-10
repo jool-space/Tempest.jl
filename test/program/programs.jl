@@ -413,3 +413,26 @@ widened(x) = promote_type(typeof(x), Float32)(x)
         S <: Union{Int8, Int32, Float16} && @test interpret(trace(w -> widen.(w), w), w) == widen.(w)
     end
 end
+
+# A Julia array indexed by traced indices is a constant of the program, as one
+# beside a traced array in a broadcast or a product is: the selection is the
+# program's, a gather, as it is of the array passed in. A table of values by
+# code is one.
+@testset "a Julia array indexed by traced indices" begin
+    table = Float32[0, 0.5, 1, 1.5, 2, 3, 4, 6, -0.0, -0.5, -1, -1.5, -2, -3, -4, -6]
+    grid = reshape(Float32.(1:24), 4, 6)
+    codes = UInt8.(mod.(reshape(0:47, 8, 6) .* 7, 16))
+    @testset "$name" for (name, f) in [
+        ("table[Int.(u) .+ 1]", u -> table[Int.(u) .+ 1]),
+        ("getindex.(Ref(table), Int.(u) .+ 1)", u -> getindex.(Ref(table), Int.(u) .+ 1)),
+        ("grid[:, i]", u -> grid[:, Int.(u[1:3, 1]) .÷ 3 .+ 1]),
+        ("grid[2, i]", u -> grid[2, Int.(u[:, 2]) .÷ 3 .+ 1]),
+        ("grid[i, j]", u -> grid[Int.(u[1:2, 1]) .÷ 4 .+ 1, Int.(u[1:3, 2]) .÷ 3 .+ 1]),
+        ("table[sum(i)]", u -> table[sum(Int.(u[1:2, 1])) .÷ 2 + 1]),
+    ]
+        p = trace(f, codes)
+        @test any(n -> n.op isa C.Select && any(i -> i isa C.IndexInput, n.op.indices), p.nodes)
+        @test interpret(p, codes) == f(codes)
+        @test on_host(outputs(execute!(prepare(p, codes)))) == f(codes)
+    end
+end
