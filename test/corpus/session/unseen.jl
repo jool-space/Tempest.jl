@@ -7,6 +7,10 @@
 # shape; the doubled shape has twice a loop's steps, or twice the extent
 # most of the arguments' dimensions name. select.jl draws them.
 include(joinpath(@__DIR__, "..", "..", "fuzz", "gen.jl"))
+
+# What the program reads beside the file that names it: this file and the
+# generator it includes.
+reads() = [@__FILE__, joinpath(@__DIR__, "..", "..", "fuzz", "gen.jl")]
 using Random, LinearAlgebra
 import Tempest
 using CUDACore: CuArray

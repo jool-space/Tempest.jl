@@ -9,6 +9,9 @@ include(joinpath(@__DIR__, "..", "bench", "node.jl"))
 using Random
 import Tempest as T
 
+# What the program reads beside its own file: the bench it includes.
+reads() = [joinpath(@__DIR__, "..", "bench", "node.jl")]
+
 function instance(shape)
     cfg = (; dims = 32, hidden = 256, steps = 100, batch = shape === :small ? 128 : shape === :doubled ? 256 : 1024)
     rng = Xoshiro(0)

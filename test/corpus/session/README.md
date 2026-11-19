@@ -63,7 +63,11 @@ their own, and kept (`TEMPEST_SESSION_REFERENCES`): the corpus programs' by
 their steps on their arguments widened to Float64 on the host, the others'
 by their own `untraced`, which calls the function twice where it writes
 state into its arguments, as a run does. Outputs too large to hold twice are
-compared by a digest (`call.jl`).
+compared by a digest (`call.jl`). They are kept by what they depend on, in a
+directory named by its digest (`reference_key`): the program's file, the
+files it reads and the code it includes (its `reads`), and the code that
+makes a reference, so that a tree whose docs or code differ never compares
+with another's references.
 
 ## The programs
 

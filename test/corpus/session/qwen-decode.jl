@@ -12,6 +12,9 @@ using BFloat16s, CUDACore, Vallmo
 import Tempest
 
 const CKPT = get(ENV, "TEMPEST_CORPUS_QWEN", joinpath(homedir(), "models", "Qwen", "Qwen3.5-4B"))
+
+# What the program reads beside its own file: the checkpoint.
+reads() = [CKPT]
 const CTX = 512
 
 batch_of(shape) = shape === :doubled ? 2 : 1

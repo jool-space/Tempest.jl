@@ -3,7 +3,7 @@
 # and two calls, its result checked against the same function untraced.
 # Included into the program's module beside its `instance`; `called` returns
 # the result line's fields.
-using Tempest, CUDACore, Serialization
+using Tempest, CUDACore, Serialization, SHA
 using Tempest.Compiler: leaves
 
 device(x::AbstractArray{<:Number}) = CuArray(x)
@@ -39,6 +39,33 @@ function digest(x::AbstractArray)
     end
     (s, a, q, w)
 end
+
+# Every file at `path`, a file's or a directory's, each by its name under it.
+files_at(path) = isdir(path) ? sort!([relpath(joinpath(r, f), path) => joinpath(r, f) for (r, _, fs) in walkdir(path) for f in fs]) : [basename(path) => path]
+
+"""
+    reference_key(file) -> String
+
+What a program's untraced outputs depend on besides its seeds, as a word:
+the contents of its file, of every file under each path its `reads` names
+(none where it has none), the data it loads and the code it includes, and
+of the code that makes and holds a reference (this file), each by its name
+under that path. References kept by it are of the program as this tree has
+it, whatever another tree's reads.
+"""
+function reference_key(file)
+    context = SHA.SHA1_CTX()
+    for path in [file; isdefined(@__MODULE__, :reads) ? reads() : String[]; REFERENCE_CODE], (name, at) in files_at(path)
+        SHA.update!(context, codeunits(name))
+        open(io -> while !eof(io)
+            SHA.update!(context, read(io, 2^24))
+        end, at)
+    end
+    first(bytes2hex(SHA.digest!(context)), 16)
+end
+
+# The code a reference is made and held by.
+const REFERENCE_CODE = [@__FILE__]
 
 "An output as a reference holds it: whole in Float64, or its digest."
 held(x::Number) = Float64(x)
