@@ -52,10 +52,21 @@ const OF_NONE = [
     ("a write of none", write_none, (nothing32(0), counted32(4))),
     ("a loop with a state of none beside one of some", loop_beside_none, (nothing32(0), counted32(3))),
     ("a map over no slices", of_no_slices, (nothing32(2, 0, 7),)),
+    ("where the largest of each of no rows is", x -> findmax(x; dims = 2), (nothing32(0, 3),)),
+    ("where the smallest of each of no columns is", x -> findmin(x; dims = 1), (nothing32(3, 0),)),
+    ("where the largest of none is, along an axis a vector lacks", x -> argmax(x; dims = 2), (nothing32(0),)),
+    ("where a largest is, along an axis of none, of no slices", x -> findmax(abs, x; dims = 1), (nothing32(0, 0),)),
+    ("where a smallest is, along axes of none and of some", x -> findmin(abs2, x; dims = (1, 3)), (nothing32(0, 0, 3),)),
+    ("an extreme's place beside a sum, of none", x -> (argmin(x; dims = 2), sum(x)), (nothing32(0, 3),)),
+    ("the extremes of each of no rows", x -> extrema(x; dims = 2), (nothing32(0, 3),)),
 ]
 
 # The results of a program as Julia's are: of its shapes and element types,
-# and its values up to rounding, what is no number where Julia's is none.
-as_julia(got, expected) = length(got) == length(expected) &&
-    all(map((a, b) -> size(a) == size(b) && eltype(a) === eltype(b) && isapprox(a, b; rtol = 1.0e-6, nans = true), got, expected))
-listed(r) = r isa Tuple ? collect(Any, r) : Any[r]
+# its numbers up to rounding, what is no number where Julia's is none, and
+# its other elements, indices and tuples, equal.
+as_julia(got, expected) = length(got) == length(expected) && all(map(alike, got, expected))
+alike(a, b) = size(a) == size(b) && eltype(a) === eltype(b) &&
+    (eltype(a) <: Number ? isapprox(a, b; rtol = 1.0e-6, nans = true) : isequal(a, b))
+# Julia's results in order, through tuples in tuples, as `C.leaves` lists a program's.
+listed(r::Tuple) = mapreduce(listed, vcat, r; init = Any[])
+listed(r) = Any[r]

@@ -33,14 +33,21 @@ end
 end
 
 @testset "an extreme of none is Base's" begin
-    # Refused without `init`, along an axis of none as over all, and where it
-    # is found; an axis of some of an array of none is reduced to none.
+    # Refused without `init`, along an axis of none as over all; where it is
+    # found, only where there are slices of none, so that along an axis of
+    # none of a 0×0 array `extrema` is refused and `findmax` is not (in
+    # OF_NONE). An axis of some of an array of none is reduced to none.
     refused = [
         (x -> maximum(x; dims = 1), nothing32(0, 3)),
         (x -> minimum(x), nothing32(0)),
         (x -> minimum(abs, x), nothing32(0)),
+        (x -> extrema(x; dims = 1), nothing32(0, 0)),
         (x -> findmax(x; dims = 1), nothing32(0, 3)),
+        (x -> findmin(abs, x; dims = 2), nothing32(3, 0)),
+        (x -> findmax(x; dims = (1, 2)), nothing32(0, 0)),
+        (x -> argmax(x; dims = 1), nothing32(0)),
         (x -> argmin(x), nothing32(0)),
+        (x -> argmax(abs, x), nothing32(0)),
     ]
     for (f, x) in refused
         @test_throws ArgumentError f(x)
@@ -49,4 +56,12 @@ end
     x = nothing32(0, 3)
     p = trace(x -> maximum(x; dims = 2), x)
     @test only(C.leaves(outputs(execute!(prepare(p, x))))) == maximum(x; dims = 2)
+end
+
+@testset "a shift and a norm of none are Base's, once `circshift` skips an axis of none and `norm` of none is zero" begin
+    # `circshift` takes each shift modulo its axis's extent, of none a
+    # division by zero, and `norm(x, -Inf)` is a smallest, refused of none.
+    traced(f, x) = only(C.leaves(outputs(execute!(prepare(trace(f, x), x)))))
+    @test_broken size(traced(x -> circshift(x, (1, 0)), nothing32(0, 3))) == (0, 3)
+    @test_broken traced(x -> norm(x, -Inf), nothing32(0)) == 0
 end

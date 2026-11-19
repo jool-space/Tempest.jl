@@ -592,6 +592,14 @@ function reduced_axes(x, dims)
     Tuple(sort!(unique!([Int(d) for d in ds if d <= ndims(x)])))
 end
 
+# The size of a reduction's result: one along each reduced axis, and the
+# array's along the others.
+reduced_size(@nospecialize(x::AbstractArray), axes) = ntuple(d -> d in axes ? 1 : size(x, d), ndims(x))
+
+# Whether each slice a reduction folds has no elements: an axis it folds
+# along has none. Of such slices Base finds no extreme without `init`.
+slices_of_none(@nospecialize(x::AbstractArray), axes) = any(a -> size(x, a) == 0, axes)
+
 """
     fold(f::Fold, x; dims = :)
 
@@ -605,8 +613,7 @@ function fold(f::Fold, x::TracedArray; dims = :)
         return Traced(x.tape, record!(x.tape, Reduce(f, axes), (x.id,), (), T; scalar = true))
     end
     isempty(axes) && return copy(x)
-    out = ntuple(d -> d in axes ? 1 : size(x, d), ndims(x))
-    TracedArray(x.tape, record!(x.tape, Reduce(f, axes), (x.id,), out, T))
+    TracedArray(x.tape, record!(x.tape, Reduce(f, axes), (x.id,), reduced_size(x, axes), T))
 end
 
 fold(f::Fold, x::AbstractArray; dims = :) = (y = fold_array(f, x, reduced_axes(x, dims)); dims isa Colon ? only(y) : y)
@@ -680,7 +687,7 @@ function Base.mapreduce(f, op, x::TracedArray; dims = :, init = nothing)
         # extreme is `init`, and without one what Base gives of none, along an
         # axis of none as over all: zero for the largest of magnitudes, and
         # for any other its refusal.
-        if init === nothing && builtin isa Union{MaxFold, MinFold} && any(a -> size(x, a) == 0, reduced_axes(x, dims))
+        if init === nothing && builtin isa Union{MaxFold, MinFold} && slices_of_none(x, reduced_axes(x, dims))
             init = Base.mapreduce_empty(f, op, eltype(x))
         end
         z = widened(op, y, init)
@@ -754,15 +761,23 @@ Base.extrema(x::TracedArray; dims = :) = dims isa Colon ? (minimum(x), maximum(x
 Base.extrema(f, x::TracedArray; dims = :) = extrema(f.(x); dims)
 
 function extreme(@nospecialize(x::TracedArray), largest, dims)
-    isempty(x) && throw(ArgumentError(dims isa Colon ? "reducing over an empty collection is not allowed; consider supplying `init` to the reducer" :
-        "collection slices must be non-empty"))
+    axes = reduced_axes(x, dims)
+    # Base refuses where there are slices and they have no elements. Where
+    # there are no slices it gives a result of none, even along an axis of
+    # none, which `maximum` refuses, and keeps such an axis as it is
+    # (`reduced_indices0`): of a 0×0 array along its first axis, a 0×0 array.
+    # So it folds along the reduced axes that have elements.
+    slices_of_none(x, axes) && !iszero(prod(reduced_size(x, axes))) &&
+        throw(ArgumentError(dims isa Colon ? "reducing over an empty collection is not allowed; consider supplying `init` to the reducer" :
+            "collection slices must be non-empty"))
+    along = dims isa Colon ? dims : filter(a -> size(x, a) > 0, axes)
     T = eltype(x)
     pairs = tuple.(x, reshape(1:length(x), size(x)))
     init = Initial{(largest ? typemin(T) : typemax(T), typemax(Int))}()
     where = GenericFold(; init, lift = identity, combine = Better{largest}(), observe = last)
     # Along no axis, each element is its own extreme.
-    found(observe) = isempty(reduced_axes(x, dims)) ? observe.(pairs) :
-        reduce(GenericFold(; init, lift = identity, combine = Better{largest}(), observe, pullback = AtFound(where)), pairs; dims)
+    found(observe) = isempty(reduced_axes(x, along)) ? observe.(pairs) :
+        reduce(GenericFold(; init, lift = identity, combine = Better{largest}(), observe, pullback = AtFound(where)), pairs; dims = along)
     index = found(last)
     found(first), ndims(x) == 1 ? index : cartesian(index, size(x))
 end
