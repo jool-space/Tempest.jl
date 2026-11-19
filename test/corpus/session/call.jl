@@ -69,10 +69,10 @@ reference!(path, exact, lost) = serialize(path, Agreement.reference(collect(Any,
 
 """
 The largest discrepancy of an output against the reference
-(`Agreement.discrepancy`) in the arithmetic of the case's precision, and which.
+(`Agreement.discrepancy`) on the case's target, and which.
 """
 function agreement(outputs, reference, precision)
-    errors = Agreement.discrepancies(collect(Any, leaves(outputs)), reference; unit = Agreement.precision_unit(precision))
+    errors = Agreement.discrepancies(collect(Any, leaves(outputs)), reference; coarsening = Agreement.coarsening(precision))
     isempty(errors) && return (0.0, 0)
     worst = argmax(errors)
     (errors[worst], worst)

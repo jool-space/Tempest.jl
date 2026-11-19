@@ -72,15 +72,18 @@ end
 "How many times what the function loses untraced an output's error may be."
 const AGREES = 16.0
 
-# The unit of a precision a corpus case names (`case.precision`): of its
-# element type where it computes in it, of the products' inputs under TF32,
-# whose sums are Float32's.
-const UNITS = Dict("fp64" => eps(Float64), "fp32" => eps(Float32), "tf32" => 2.0^-10, "bf16" => 2.0^-7, "fp16" => eps(Float16))
+# How many times coarser than its own element types, computed untraced, a
+# target's arithmetic is, by the precision a corpus case names
+# (`case.precision`): TF32 rounds the products' inputs to 10 bits where
+# Float32 keeps 23; the others compute in the types their arrays hold, as the
+# function untraced on them does.
+const COARSENING = Dict("fp64" => 1.0, "fp32" => 1.0, "tf32" => 2.0^-10 / eps(Float32), "bf16" => 1.0, "fp16" => 1.0)
 
-precision_unit(precision::AbstractString) = UNITS[precision]
+coarsening(precision::AbstractString) = COARSENING[precision]
 
-# The unit an output's element type rounds to; `nothing` for integers, which
-# agree exactly, or where the function untraced misses as well.
+# The unit an output's element type rounds to, where the function untraced in
+# the program's own types made it; `nothing` for integers, which agree
+# exactly, or where the function untraced misses as well.
 element_unit(::AbstractArray{T}) where {T <: AbstractFloat} = Float64(eps(T))
 element_unit(::T) where {T <: AbstractFloat} = Float64(eps(T))
 element_unit(_) = nothing
@@ -95,15 +98,20 @@ wider element type, `lost` in the program's own, held, with the unit each of
 reference(exact, lost) = (; exact = map(held, exact), lost = map(held, lost), units = map(element_unit, lost))
 
 """
-    discrepancies(got, reference; unit) -> Vector{Float64}
+    discrepancies(got, reference; coarsening) -> Vector{Float64}
 
-The `discrepancy` of each of a program's outputs `got`, of arithmetic of unit
-`unit`, against `reference`; Inf for each where they differ in number.
+The `discrepancy` of each of a program's outputs `got` against `reference`,
+on a target whose arithmetic is `coarsening` times coarser than the
+program's types computed untraced (`coarsening(precision)`): each output's
+unit is its element type's, from the function untraced, so scaled; Inf for
+each where they differ in number. An output in a wider type than the
+program computes in (a loss in Float32 of weights in BFloat16) is judged by
+what the function untraced loses in it, never by the narrower type's unit.
 """
-function discrepancies(got, reference; unit)
+function discrepancies(got, reference; coarsening)
     length(got) == length(reference.exact) || return fill(Inf, max(length(got), 1))
     map(got, reference.exact, reference.lost, reference.units) do g, e, l, u
-        u === nothing ? discrepancy(held(g), e, l; unit = eps(Float64)) : discrepancy(held(g), e, l; unit, lost_unit = u)
+        u === nothing ? discrepancy(held(g), e, l; unit = eps(Float64)) : discrepancy(held(g), e, l; unit = u * coarsening, lost_unit = u)
     end
 end
 

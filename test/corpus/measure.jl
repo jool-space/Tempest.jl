@@ -59,14 +59,14 @@ end
 """
 The step's outputs from the inputs as given, against the step run eagerly
 (`expected`): the largest discrepancy (`Agreement.discrepancy`) in the
-arithmetic of the case's precision, which output it is, and the first
+arithmetic of the case's target, which output it is, and the first
 output's, the loss's where the step returns it first.
 """
 function agreement(ex, case, reference)
     bind!(ex, case.args...)
     execute!(ex)
     got = collect(Any, map(host, leaves(outputs(ex))))
-    errors = Agreement.discrepancies(got, reference; unit = Agreement.precision_unit(case.precision))
+    errors = Agreement.discrepancies(got, reference; coarsening = Agreement.coarsening(case.precision))
     worst = argmax(errors)
     (errors[worst], reference.paths[worst], first(errors))
 end
