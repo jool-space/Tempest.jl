@@ -67,8 +67,11 @@ function instance(shape)
         note = "seed $SEED, $(c.family)$(GRADIENT ? ", gradient" : ""), extents $(join(("$k $v" for (k, v) in sort!(collect(c.extents))), ", "))")
 end
 
-# The same function untraced, in Float64 on the host.
-function untraced(shape)
+# The same function untraced on the host, in Float64 where `widened`, else
+# in Float32 as a run computes.
+function untraced(shape, widened)
     c = case_of(SEED, shape)
-    Base.invokelatest(program(instantiate(c, Float64), GRADIENT), Gen.materialize(c)...)
+    args = Gen.materialize(c)
+    widened && return Base.invokelatest(program(instantiate(c, Float64), GRADIENT), args...)
+    Base.invokelatest(program(instantiate(c, Float32), GRADIENT), map(narrow, args)...)
 end

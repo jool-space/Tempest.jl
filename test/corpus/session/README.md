@@ -59,12 +59,18 @@ that names none of the program's code, by function: its copies, their
 milliseconds, and the kinds of type its copies differ by.
 
 The untraced outputs are computed before a program's runs, in a process of
-their own, and kept (`TEMPEST_SESSION_REFERENCES`): the corpus programs' by
-their steps on their arguments widened to Float64 on the host, the others'
-by their own `untraced`, which calls the function twice where it writes
-state into its arguments, as a run does. Outputs too large to hold twice are
-compared by a digest (`call.jl`). They are kept by what they depend on, in a
-directory named by its digest (`reference_key`): the program's file, the
+their own, and kept (`TEMPEST_SESSION_REFERENCES`), twice: with the
+program's arrays widened (Float32 to Float64), and as given, in the
+program's own element type. The corpus programs' are their steps on their
+arguments on the host, the others' their own `untraced(shape, widened)`,
+which calls the function twice where it writes state into its arguments, as
+a run does. A run's agreement is its largest discrepancy: an output's error
+against the widened outputs in units of what the function untraced loses in
+its own element type, scaled to the precision the run computes in
+(`test/fixtures/agreement.jl`); a correct program is within a small
+multiple (`Agreement.AGREES`, 16). Outputs too large to hold twice are
+compared by a digest. They are kept by what they depend on, in a directory
+named by its digest (`reference_key`, `call.jl`): the program's file, the
 files it reads and the code it includes (its `reads`), and the code that
 makes a reference, so that a tree whose docs or code differ never compares
 with another's references.

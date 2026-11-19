@@ -66,8 +66,9 @@
 # each kernel, alike where two preparations reached one plan. Then it takes
 # the step's outputs from the inputs as given and compares them with the step
 # run eagerly in Float64 on the same inputs, widened, computed once a run of
-# this command and kept for its processes: the agreement is the largest error
-# of any output relative to that output's largest magnitude, the note saying
+# this command and kept for its processes: the agreement is the largest
+# discrepancy of any output, its error in units of what the step run eagerly
+# on the inputs as given loses (test/fixtures/agreement.jl), the note saying
 # which output and the first output's. Last it times the step as replays of a
 # captured graph of a few milliseconds of steps, the minimum over samples
 # (measure.jl). With `--challengers`, each challenger then runs by its own
@@ -457,11 +458,10 @@ function session_module(program)
     m
 end
 
-# The references of a program at shapes: its outputs untraced, by the
-# program's own `untraced` where it has one, else its step on its arguments
-# widened to Float64 on the host, kept as `held` (session/call.jl), where they
-# are not kept already in the directory of its reference key, which it names
-# last.
+# The references of a program at shapes: its outputs untraced on the host,
+# its arrays widened and as given (`untraced_outputs`, session/call.jl),
+# where they are not kept already in the directory of its reference key,
+# which it names last.
 function reference_worker(args)
     kept, program, shapes = args[1], args[2], args[3:end]
     m = session_module(program)
@@ -469,12 +469,8 @@ function reference_worker(args)
     for shape in shapes
         path = joinpath(at, "$(program_name(program))-$shape.jls")
         isfile(path) && continue
-        seconds = @elapsed outputs = Base.invokelatest() do
-            isdefined(m, :untraced) && return m.untraced(Symbol(shape))
-            case = m.instance(Symbol(shape))
-            m.compared_of(case, case.step(map(m.wide, case.args)...), case.args)
-        end
-        Base.invokelatest(() -> m.reference!(path, outputs))
+        seconds = @elapsed exact, lost = Base.invokelatest(() -> (m.untraced_outputs(Symbol(shape), true), m.untraced_outputs(Symbol(shape), false)))
+        Base.invokelatest(() -> m.reference!(path, exact, lost))
         println("reference of $(program_name(program)) at $shape in ", round(seconds; digits = 1), " s")
     end
     println("references in ", at)

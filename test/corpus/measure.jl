@@ -20,9 +20,7 @@ wide(x::AbstractArray{Float32}) = Float64.(x)
 wide(x::Union{Tuple, NamedTuple}) = map(wide, x)
 wide(x) = x
 
-# An output's error relative to its largest magnitude; an output that is zero
-# throughout, as a gradient through nothing is, by its largest error alone.
-relative(a, b) = maximum(abs.(a .- b)) / max(maximum(abs.(b)), floatmin(Float64))
+isdefined(@__MODULE__, :Agreement) || include(joinpath(@__DIR__, "..", "fixtures", "agreement.jl"))
 
 """
 Milliseconds of one step: the minimum over samples of replays of a graph
@@ -44,28 +42,31 @@ paths(x::Tuple, at) = reduce(vcat, [paths(v, "$at[$i]") for (i, v) in enumerate(
 paths(x, at) = [at]
 
 """
-The step run eagerly in Float64 on `case`'s inputs widened, as its outputs in
-the order of `leaves` and where each is in its results: computed once, and
-kept at `path` for every process of a run to compare with.
+The step run eagerly in Float64 on `case`'s inputs widened, and on them as
+given, as its outputs in the order of `leaves` (`Agreement.reference`) and
+where each is in its results: computed once, and kept at `path` for every
+process of a run to compare with.
 """
 function expected(case, path)
     isfile(path) && return deserialize(path)
     results = case.step(map(wide, case.args)...)
-    kept = (; outputs = collect(Any, leaves(results)), paths = paths(results, ""))
+    lost = case.step(case.args...)
+    kept = (; Agreement.reference(collect(Any, leaves(results)), collect(Any, leaves(lost)))..., paths = paths(results, ""))
     serialize(path, kept)
     kept
 end
 
 """
-The step's outputs from the inputs as given, against the step run eagerly in
-Float64 (`expected`): the largest relative error, which output it is, and
-the first output's, the loss's where the step returns it first.
+The step's outputs from the inputs as given, against the step run eagerly
+(`expected`): the largest discrepancy (`Agreement.discrepancy`) in the
+arithmetic of the case's precision, which output it is, and the first
+output's, the loss's where the step returns it first.
 """
 function agreement(ex, case, reference)
     bind!(ex, case.args...)
     execute!(ex)
-    got = map(host, leaves(outputs(ex)))
-    errors = map(relative, got, reference.outputs)
+    got = collect(Any, map(host, leaves(outputs(ex))))
+    errors = Agreement.discrepancies(got, reference; unit = Agreement.precision_unit(case.precision))
     worst = argmax(errors)
     (errors[worst], reference.paths[worst], first(errors))
 end
@@ -116,7 +117,7 @@ function measure(case; reference, report)
     println("prepared in ", round(first_s; digits = 1), " s, Julia compiling ", round(julia_s; digits = 1), " s; ", length(ex.kernels),
         " kernels, ", built, " compiled and ", loaded, " loaded; deciders ", replayed, " replayed and ", covered, " covered")
     agrees, worst, first_output = check ? agreement(stand_in === case ? ex : prepared(stand_in), stand_in, expected(stand_in, reference)) : (NaN, "", NaN)
-    check && println("agreement with Float64 eager ", agrees, " at ", worst, "; the first output's ", first_output)
+    check && println("discrepancy against eager, in units of what eager loses, ", agrees, " at ", worst, "; the first output's ", first_output)
     step_ms = step_milliseconds(ex)
     println("step ", step_ms, " ms")
     if report

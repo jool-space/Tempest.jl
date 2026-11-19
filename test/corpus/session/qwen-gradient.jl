@@ -29,11 +29,12 @@ function instance(shape)
         note = "$(tokens_of(shape)) tokens")
 end
 
-# The same function untraced: on the host, the weights widened to Float32,
-# the gradient Tempest's interpreter's.
-function untraced(shape)
+# The same function untraced: on the host, the weights widened to Float32
+# where `widened`, else as the checkpoint holds them, the gradient Tempest's
+# interpreter's.
+function untraced(shape, widened)
     m = Vallmo.load(CKPT; Ctx = first(tokens_of(shape)))
-    w = Vallmo.mapleaves(x -> eltype(x) === BFloat16s.BFloat16 ? Float32.(x) : x, m.weights)
+    w = widened ? Vallmo.mapleaves(x -> eltype(x) === BFloat16s.BFloat16 ? Float32.(x) : x, m.weights) : m.weights
     tokens = draw(size(w.embed_tokens.weight, 2), tokens_of(shape))
     Tempest.withgradient(w -> Vallmo.loss(w, m.config, tokens), w)
 end

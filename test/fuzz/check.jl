@@ -19,27 +19,37 @@ ENV["TEMPEST_REPLAY"] = "false"
 isdefined(@__MODULE__, :Gen) || include(joinpath(@__DIR__, "gen.jl"))
 isdefined(@__MODULE__, :verdict) || include(joinpath(@__DIR__, "verdict.jl"))
 isdefined(@__MODULE__, :Labelled) || include(joinpath(@__DIR__, "..", "fixtures", "devices.jl"))
+isdefined(@__MODULE__, :Agreement) || include(joinpath(@__DIR__, "..", "fixtures", "agreement.jl"))
 
 const CUDA_OK = CUDACore.functional()
 
 host(x) = x isa CuArray ? Array(x) : x
 num(x) = x isa AbstractArray ? (ndims(x) == 0 ? host(x)[] : host(x)) : x
 
-# Relative to the reference, or to `floor` where its norm is smaller: Float32
-# leaves 1e-8 where a gradient cancels to zero in Float64, and Float64 1e-16.
-function relerr(a, b; floor = 1.0e-6)
+# A result computed in element type `E` against the reference, its
+# discrepancy (`Agreement.discrepancy`): its error in units of what eager
+# Julia loses in Float32 (`lost`), scaled to `E`'s rounding. Where eager
+# Float32 gives nothing to compare, as where it overflows, the unit is one
+# rounding of the reference's largest magnitude. A result compared with
+# another stage's that must be the same (`E = nothing`) is judged by its
+# error alone.
+function relerr(a, b, lost = b; E = Float64)
     a === nothing && b === nothing && return 0.0
     (a === nothing || b === nothing) && return Inf
     a, b = num(a), num(b)
     size(a) == size(b) || return Inf
     all(isfinite, b) || return "unchecked: reference not finite"
     all(isfinite, a) || return "nonfinite"
-    norm(a .- b) / max(norm(b), floor)
+    E === nothing && return maximum(abs, a .- b; init = 0.0)
+    lost = lost === nothing ? b : num(lost)
+    size(lost) == size(b) && all(isfinite, lost) || (lost = b)
+    Agreement.discrepancy(Agreement.held(a), Agreement.held(b), Agreement.held(lost); unit = eps(E), lost_unit = eps(Float32))
 end
 
-function leaves_err(a, b; floor = 1.0e-6)
+function leaves_err(a, b, lost = b; E = Float64)
     length(a) == length(b) || return Inf
-    errors = map((x, y) -> relerr(x, y; floor), a, b)
+    lost isa AbstractVector && length(lost) == length(b) || (lost = b)
+    errors = map((x, y, l) -> relerr(x, y, l; E), a, b, lost)
     any(==("nonfinite"), errors) && return "nonfinite"
     measured = filter(e -> e isa Real, errors)
     isempty(measured) ? 0.0 : maximum(measured)
@@ -110,22 +120,38 @@ function stages!(out, case, cuda)
         out[:generator] = "not a finite number below 1e8"
         return
     end
+    # What eager Julia loses in Float32, which every stage's error is judged
+    # by (`relerr`): its value and its gradient, where it computes them.
+    f32 = instantiate(case, Float32)
+    a32 = map((a, float) -> float ? Float32.(a) : a, args, floats(args))
+    lost = try
+        Base.invokelatest(f32, a32...)
+    catch e
+        e isa InterruptException && rethrow()
+        nothing
+    end
+    lost_gradient = try
+        C.leaves(Base.invokelatest(T.withgradient, f32, a32...))
+    catch e
+        e isa InterruptException && rethrow()
+        nothing
+    end
     rng = Xoshiro(case.seed + 1)
     p = nothing
     stage!(out, :trace, () -> (p = C.trace(f, args...); count(n -> n.op isa C.Loop, p.nodes)))
     p === nothing && return
     out[:nodes] = length(p.nodes)
-    stage!(out, :fwd_interp, () -> relerr(C.interpret(p, args...), ref))
+    stage!(out, :fwd_interp, () -> relerr(C.interpret(p, args...), ref, lost))
     # A roll keeps the program's meaning: traced with nothing rolled, it
     # interprets the same.
-    out[:trace] isa Integer && out[:trace] > 0 && stage!(out, :roll, () -> relerr(C.interpret(p, args...), C.interpret(unrolled(f, args...), args...)))
+    out[:trace] isa Integer && out[:trace] > 0 && stage!(out, :roll, () -> relerr(C.interpret(p, args...), C.interpret(unrolled(f, args...), args...), lost))
     forward = nothing
     unlabelled = nothing
     stage!(out, :fwd_cpu, function ()
         ex = C.prepare(p, args...)
         forward = ex.plan
         unlabelled = snapshot(only(C.leaves(C.outputs(C.execute!(ex)))))
-        relerr(unlabelled, ref)
+        relerr(unlabelled, ref, lost)
     end)
     # The arrays on two devices by label, drawn by a generator of their own:
     # the plan places the program across them, verified, and computes what it
@@ -135,7 +161,7 @@ function stages!(out, case, cuda)
     unlabelled === nothing || stage!(out, :fwd_devices, function ()
         ex = C.prepare(p, labelled...; verify = true)
         out[:fwd_crossings] = crossings(ex.plan)
-        relerr(only(C.leaves(C.outputs(C.execute!(ex)))), unlabelled; floor = floatmin(Float64))
+        relerr(only(C.leaves(C.outputs(C.execute!(ex)))), unlabelled; E = nothing)
     end)
     if forward !== nothing
         riders = C.riding_values(forward)
@@ -143,7 +169,7 @@ function stages!(out, case, cuda)
         if !isempty(riders)
             # A generator of its own, so that the stages after draw as before.
             ride = some(Xoshiro(case.seed + 2), riders)
-            stage!(out, :fwd_ride, () -> relerr(only(C.leaves(C.outputs(C.execute!(C.prepare(p, args...; ride))))), ref))
+            stage!(out, :fwd_ride, () -> relerr(only(C.leaves(C.outputs(C.execute!(C.prepare(p, args...; ride))))), ref, lost))
         end
     end
     g = (xs...) -> T.withgradient(f, xs...)
@@ -164,48 +190,46 @@ function stages!(out, case, cuda)
         stage!(out, :grad_trace, () -> (q = C.trace(g, args...); count(n -> n.op isa C.Loop, q.nodes)))
         if q !== nothing
             reference = C.leaves(eager)
-            stage!(out, :grad_interp, () -> leaves_err(C.leaves(C.interpret(q, args...)), reference))
+            stage!(out, :grad_interp, () -> leaves_err(C.leaves(C.interpret(q, args...)), reference, lost_gradient))
             out[:grad_trace] isa Integer && out[:grad_trace] > 0 && stage!(out, :grad_roll,
-                () -> leaves_err(C.leaves(C.interpret(q, args...)), C.leaves(C.interpret(unrolled(g, args...), args...))))
+                () -> leaves_err(C.leaves(C.interpret(q, args...)), C.leaves(C.interpret(unrolled(g, args...), args...)), lost_gradient))
             planned = nothing
             unlabelled = nothing
             stage!(out, :grad_cpu, function ()
                 ex = C.prepare(q, args...)
                 planned = ex.plan
                 unlabelled = map(snapshot, C.leaves(C.outputs(C.execute!(ex))))
-                leaves_err(unlabelled, reference)
+                leaves_err(unlabelled, reference, lost_gradient)
             end)
             unlabelled === nothing || stage!(out, :grad_devices, function ()
                 ex = C.prepare(q, labelled...; verify = true)
                 out[:grad_crossings] = crossings(ex.plan)
                 # Each gradient is returned on its argument's device.
                 gradients_off(ex.plan, q) == 0 || return "error: a gradient is returned on another device than its argument's"
-                leaves_err(C.leaves(C.outputs(C.execute!(ex))), unlabelled; floor = floatmin(Float64))
+                leaves_err(C.leaves(C.outputs(C.execute!(ex))), unlabelled; E = nothing)
             end)
             if planned !== nothing
                 sums = C.riding_values(planned)
                 out[:sums] = length(sums)
                 if !isempty(sums)
                     ride = some(rng, sums)
-                    stage!(out, :grad_ride, () -> leaves_err(C.leaves(C.outputs(C.execute!(C.prepare(q, args...; ride)))), reference))
+                    stage!(out, :grad_ride, () -> leaves_err(C.leaves(C.outputs(C.execute!(C.prepare(q, args...; ride)))), reference, lost_gradient))
                 end
                 folds = collect(C.recomputable_folds(planned.graph))
                 out[:folds] = length(folds)
                 if !isempty(folds)
                     recompute = some(rng, folds)
-                    stage!(out, :grad_recompute, () -> leaves_err(C.leaves(C.outputs(C.execute!(C.prepare(q, args...; recompute)))), reference))
+                    stage!(out, :grad_recompute, () -> leaves_err(C.leaves(C.outputs(C.execute!(C.prepare(q, args...; recompute)))), reference, lost_gradient))
                 end
             end
         end
     end
     cuda || return
-    f32 = instantiate(case, Float32)
-    a32 = map((a, float) -> float ? Float32.(a) : a, args, floats(args))
     dev = map(a -> a isa AbstractArray ? CuArray(a) : a, a32)
     p32 = nothing
     stage!(out, :cuda_trace, () -> (p32 = C.trace(f32, a32...); 0.0))
     p32 === nothing && return
-    stage!(out, :cuda_fwd, () -> relerr(only(C.leaves(C.outputs(C.execute!(C.prepare(p32, dev...; measure = :none))))), ref))
+    stage!(out, :cuda_fwd, () -> relerr(only(C.leaves(C.outputs(C.execute!(C.prepare(p32, dev...; measure = :none))))), ref, lost; E = Float32))
     eager === nothing && return
     g32 = (xs...) -> T.withgradient(f32, xs...)
     q32 = nothing
@@ -218,13 +242,13 @@ function stages!(out, case, cuda)
     stage!(out, :cuda_grad, function ()
         ex = C.prepare(q32, dev...; measure)
         planned = ex.plan
-        leaves_err(C.leaves(C.outputs(C.execute!(ex))), reference; floor = 1.0e-4)
+        leaves_err(C.leaves(C.outputs(C.execute!(ex))), reference, lost_gradient; E = Float32)
     end)
     if planned !== nothing
         sums = C.riding_values(planned)
         if !isempty(sums)
             ride = some(rng, sums)
-            stage!(out, :cuda_ride, () -> leaves_err(C.leaves(C.outputs(C.execute!(C.prepare(q32, dev...; ride, measure = :none)))), reference; floor = 1.0e-4))
+            stage!(out, :cuda_ride, () -> leaves_err(C.leaves(C.outputs(C.execute!(C.prepare(q32, dev...; ride, measure = :none)))), reference, lost_gradient; E = Float32))
         end
     end
     # Two runs agree bitwise on a target that keeps sums' rounding from the
