@@ -73,7 +73,7 @@ end
         print(sum(C.cache_counts()) + sum(C.reached_counts()), " ")
         print(join([name for (name, t) in C.tempest_globals() if t isa C.SessionTable && length(t) > 0], " "))
         """
-    counted, answered... = split(readchomp(`$(Base.julia_cmd()) --project=$(Base.active_project()) -e $script`))
+    counted, answered... = split(readchomp(child_julia("-e", script)))
     @test counted == "0" && isempty(answered)
     # A table of another session holds none of its answers here.
     t = C.SessionTable{Int, Int}()

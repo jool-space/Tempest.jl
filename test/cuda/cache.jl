@@ -20,7 +20,7 @@
     # Kernels compile once and load after, from a store this test starts
     # empty, in a process of its own; it prints its failures.
     mktempdir() do store
-        child = `$(Base.julia_cmd()) --project=$(Base.active_project()) $(joinpath(@__DIR__, "..", "fixtures", "kernel_cache.jl"))`
+        child = child_julia(joinpath(@__DIR__, "..", "fixtures", "kernel_cache.jl"))
         output = IOBuffer()
         process = run(pipeline(ignorestatus(addenv(child, "JULIA_OBJCACHE_PATH" => store)); stdout = output, stderr = output))
         success(process) || println(stderr, String(take!(output)))
@@ -34,7 +34,7 @@
     mktempdir() do store
         fixture = joinpath(@__DIR__, "..", "fixtures", "code_changed.jl")
         for variant in (1, 2)
-            child = `$(Base.julia_cmd()) --project=$(Base.active_project()) $fixture`
+            child = child_julia(fixture)
             output = IOBuffer()
             process = run(pipeline(ignorestatus(addenv(child, "JULIA_OBJCACHE_PATH" => store, "VARIANT" => string(variant)));
                 stdout = output, stderr = output))
@@ -61,7 +61,7 @@
         replay!(capture!(ex))
         CUDACore.synchronize()
         """
-    @test success(pipeline(`$(Base.julia_cmd()) --project=$(Base.active_project()) -e $script`; stderr = devnull))
+    @test success(pipeline(child_julia("-e", script); stderr = devnull))
 
     # A graph captured while another task waits for the GPU to release memory,
     # as one reclaiming does, is captured once the release is done.

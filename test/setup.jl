@@ -50,11 +50,17 @@ recomputing(graph) = C.plan(graph; recompute = C.recomputable_folds(graph))
 # The proposals the cover took.
 taken(ex) = [c.proposal for c in ex.considered if c.accepted]
 
+# The command of a Julia process of its own for a test, given what follows
+# its options: this process's options and project, without its coverage,
+# under which a process compiles Tempest's own code again as it runs, where
+# without it loads that code from its image, a cost at each child's start.
+child_julia(arguments...) = `$(Base.julia_cmd()) --code-coverage=none --project=$(Base.active_project()) $arguments`
+
 # Whether `case` of fixtures/at_once.jl holds, run in a process of its own
 # with threads: a worker of the test runner has one, on which tasks take
 # turns and no two run at once. Its output is printed where it fails.
 function at_once(case)
-    child = `$(Base.julia_cmd()) --threads=3 --project=$(Base.active_project()) $(joinpath(@__DIR__, "fixtures", "at_once.jl")) $case`
+    child = child_julia("--threads=3", joinpath(@__DIR__, "fixtures", "at_once.jl"), case)
     output = IOBuffer()
     process = run(pipeline(ignorestatus(child); stdout = output, stderr = output))
     success(process) || println(stderr, String(take!(output)))

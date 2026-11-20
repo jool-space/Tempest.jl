@@ -19,5 +19,5 @@
         c(CUDACore.zeros(Float32, 8), x)
         print(sum(map(instances, entries) .- before))
         """
-    @test readchomp(`$(Base.julia_cmd()) --project=$(Base.active_project()) -e $script`) == "0"
+    @test readchomp(child_julia("-e", script)) == "0"
 end

@@ -332,7 +332,7 @@ end
     depot = mktempdir()
     script = "using Tempest; print(Tempest.Compiler.tuning_directory())"
     path = withenv("JULIA_DEPOT_PATH" => join([depot; DEPOT_PATH], Sys.iswindows() ? ';' : ':'), "TEMPEST_CACHE" => nothing) do
-        readchomp(`$(Base.julia_cmd()) --project=$(Base.active_project()) -e $script`)
+        readchomp(child_julia("-e", script))
     end
     @test path == scratch(depot)
 end
@@ -442,7 +442,7 @@ end
             explain(devnull, ex)
         end
         """
-    child = addenv(`$(Base.julia_cmd()) --project=$(Base.active_project()) -e $script`, "CUDA_VISIBLE_DEVICES" => "")
+    child = addenv(child_julia("-e", script), "CUDA_VISIBLE_DEVICES" => "")
     output = IOBuffer()
     @test success(run(pipeline(ignorestatus(child); stdout = output, stderr = output))) || (print(String(take!(output))); false)
 end
