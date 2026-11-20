@@ -74,19 +74,11 @@ unchanged = [("a fold of closures", x -> reduce(sums, x; dims = 1), data(80, 112
     end
 end
 
-# The stored kernel read the field as the first process had it, and the image
-# vouches for the binding, which setting a field leaves as it was: the second
-# process is handed it. Closed by one of two rules, the user's to choose: a
-# kernel's code may not read mutable state (refused, as a constant array and a
-# variable already are), or the state is known by its content.
-@testset "waiting on a rule for mutable state a kernel's code reads, set at startup, variant $VARIANT" begin
+# A process that sets the field at startup is handed no kernel the first
+# process stored: the program is refused in both, before any kernel is looked up.
+@testset "mutable state a kernel's code reads, set at startup, is refused, variant $VARIANT" begin
     p = trace(x -> sum(ImageConstant.configured.(x) .* x; dims = 1), x)
-    ex = prepare(p, CuArray(x); target = T.CUDATarget())
-    got = only(map(on_host, filter(!isnothing, C.leaves(outputs(execute!(ex))))))
-    right = isapprox(got, only(filter(!isnothing, C.leaves(interpret(p, x)))); rtol = 1.0e-4)
-    if VARIANT == 2 && C.EDGES
-        @test_broken right
-    else
-        @test right
-    end
+    before = C.cache_counts()
+    @test_throws C.MutableState prepare(p, CuArray(x); target = T.CUDATarget())
+    @test C.cache_counts() == before
 end
