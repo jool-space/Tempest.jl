@@ -45,6 +45,8 @@ end
         (x -> findmax(x; dims = 1), nothing32(0, 3)),
         (x -> findmin(abs, x; dims = 2), nothing32(3, 0)),
         (x -> findmax(x; dims = (1, 2)), nothing32(0, 0)),
+        (x -> argmin(x; dims = 2), nothing32(2, 0, 3)),
+        (x -> findmax(abs, x; dims = (1, 2)), nothing32(2, 0, 3)),
         (x -> argmax(x; dims = 1), nothing32(0)),
         (x -> argmin(x), nothing32(0)),
         (x -> argmax(abs, x), nothing32(0)),

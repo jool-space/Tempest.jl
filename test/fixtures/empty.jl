@@ -59,6 +59,10 @@ const OF_NONE = [
     ("where a smallest is, along axes of none and of some", x -> findmin(abs2, x; dims = (1, 3)), (nothing32(0, 0, 3),)),
     ("an extreme's place beside a sum, of none", x -> (argmin(x; dims = 2), sum(x)), (nothing32(0, 3),)),
     ("the extremes of each of no rows", x -> extrema(x; dims = 2), (nothing32(0, 3),)),
+    ("where the largest of each of no columns is, of three axes", x -> findmax(x; dims = 1), (nothing32(2, 0, 3),)),
+    ("where the largest is, along axes of some of three axes", x -> argmax(x; dims = (1, 3)), (nothing32(2, 0, 3),)),
+    ("where a smallest is, along an axis of some and one a matrix lacks", x -> findmin(x; dims = (2, 3)), (nothing32(0, 3),)),
+    ("the largest of each of no rows", x -> maximum(x; dims = 2), (nothing32(0, 3),)),
 ]
 
 # The results of a program as Julia's are: of its shapes and element types,
