@@ -218,6 +218,10 @@ end
         found = Base.invokelatest(used, through, 1.0f0)
         Core.eval(IR, :(const OWN_TABLE = Dict(:k => 3.0f0)))
         @test Base.invokelatest(C.content_key, through; checked = true) != key || !holding(found)
+        # The table does not stay one in Tempest's module, where the tests of
+        # a session's tables, run after these in one process, would find a
+        # table of Tempest's that is no session table and is not named.
+        Core.eval(IR, :(const OWN_TABLE = nothing))
     end
 end
 
