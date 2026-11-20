@@ -113,8 +113,9 @@ include("cover/calibrate.jl")
 include("cover/reached.jl")
 include("runtime/stepped.jl")
 
-# The kernel cache, and the front door.
+# The kernel cache, what a program's code may hold, and the front door.
 include("runtime/cache.jl")
+include("runtime/state.jl")
 include("runtime/search.jl")
 include("runtime/compile.jl")
 
