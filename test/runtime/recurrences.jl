@@ -115,7 +115,17 @@
     for (f, stores) in ((chunks, true), (products, false))
         p = C.plan(C.lower(trace(f, inputs(5)...)))
         g = only(g for g in p.groups if g.kind isa C.RecurrenceKind)
-        @test C.recurrence_axes(p.graph, g) == (axis = 3, parallel = [2], inner = [1, 4])
+        # What the recurrence is, held once by its group's kind: its axes,
+        # its states and its cycle, where its members are kept and lie, and
+        # its lanes, as the graph says them when asked again.
+        held = g.kind.recurring
+        cycle = held.cycle
+        @test (held.axis, held.parallel, held.inner) == (3, [2], [1, 4])
+        @test cycle.states == C.recurrence_states(p.graph, g.outputs) && cycle.from == [C.carried_from(p.graph, c) for c in cycle.states]
+        @test cycle.values == C.recurrence_cycle(p.graph, cycle.states, cycle.from)
+        @test cycle.lies == C.lying(p.graph, cycle.states, cycle.values)
+        @test held.places == C.recurrence_places(p.graph, g.outputs).places && all(m -> C.placement(p.graph, g, m) == held.places[m], g.outputs)
+        @test cycle.lanes == [2] && !held.reverse && isempty(held.riders)
         @test g.domain == (3, 2, 5, 4) && length(g.outputs) == 3 && p.stored[last(g.outputs)] == stores
     end
     # The reversed loop's group keeps the forward's axes: a map of what it
@@ -519,4 +529,20 @@ end
     @test_broken only(on_cpu(gradient_of(read_twice))) ≈ only(interpret(trace(gradient_of(read_twice), m), m))
     @test on_cpu(from_slice) ≈ from_slice(m)
     @test_broken only(on_cpu(gradient_of(from_slice))) ≈ only(interpret(trace(gradient_of(from_slice), m), m))
+    # A vector state beside a number, one recurrence: its cycle is found
+    # lying along no axes and with no lanes (see `Cycle`), and its group is
+    # refused by name, as no group is formed of states of other shapes.
+    function two_shapes(a)
+        s, r = a, sum(a) * 0.1
+        for t in 1:3
+            z1 = s .* s
+            z4 = z1 .* r
+            s = 0.5 .* s .+ 0.5 .* tanh.(z4)
+            r = 0.5 * r + 0.01 * sum(abs2, z4)
+        end
+        r
+    end
+    graph = C.lower(trace(two_shapes, data(2; scale = 0.5)))
+    @test any(c -> length(c.states) == 2 && c.lies === nothing && isempty(c.lanes), C.recurrences(graph))
+    @test_throws "states differ in shape" C.plan(graph)
 end

@@ -2,16 +2,15 @@
 # cycle of values between, the sums that can ride their steps, and the group
 # of the kernel that steps one.
 
-"""
-A recurrence as the index graph has it, a cycle: its carried states, the
-value each is carried from, in the states' order, and the cycle's values,
-those that read a state and that a value a state is carried from reads,
-both through others: what its group computes at each step.
-"""
-struct Cycle
-    states::Vector{Int}
-    from::Vector{Int}
-    values::Vector{Int}
+# A recurrence's `Cycle` (see its definition) as the graph has it, its
+# values' lies and its lanes found once.
+function Cycle(graph, states, from, values)
+    state = graph.values[first(states)]
+    # States of other shapes share no axes for a value to lie along, and
+    # `recurrence_group` refuses them by name.
+    lies = all(c -> graph.values[c].dims == state.dims, states) ? lying(graph, states, values) : nothing
+    lanes = lies === nothing ? Int[] : [q for q in eachindex(state.dims) if q != state.definition.axis && all(w -> lies[w][q] != 0, values)]
+    Cycle(states, from, values, lies, lanes)
 end
 
 # A graph's recurrences. States each carried from a value reading the other,
@@ -22,7 +21,7 @@ end
 function recurrences(graph)
     carried = [(c, f) for (c, f) in carried_pairs(graph) if f > c]
     cycles = [recurrence_cycle(graph, [c], [f]) for (c, f) in carried]
-    length(carried) <= 1 && return Cycle[Cycle([c], [f], cycle) for ((c, f), cycle) in zip(carried, cycles)]
+    length(carried) <= 1 && return Cycle[Cycle(graph, [c], [f], cycle) for ((c, f), cycle) in zip(carried, cycles)]
     up = ancestors(graph)
     # Which states each state's value is carried from reads, through others.
     n = length(carried)
@@ -41,7 +40,7 @@ function recurrences(graph)
     map(sort!(sets; by = minimum)) do set
         states = [carried[k][1] for k in sort(set)]
         from = [carried[k][2] for k in sort(set)]
-        Cycle(states, from, length(states) == 1 ? cycles[only(set)] : recurrence_cycle(graph, states, from))
+        Cycle(graph, states, from, length(states) == 1 ? cycles[only(set)] : recurrence_cycle(graph, states, from))
     end
 end
 
@@ -56,45 +55,6 @@ carried_pairs(graph) = [(c, carried_from(graph, c)) for (c, v) in enumerate(grap
 
 # The position of a state's last step along its axis of `steps` steps.
 last_position(state::Carried, steps) = state.reverse ? 0 : steps - 1
-
-"""
-A sum over a recurrence's steps of what they compute, riding them: each
-step adds its part as the steps run, as a weight's gradient adds each
-step's while its operands are fresh. It is a fold of the recurrence's group,
-complete only after the steps.
-"""
-struct Summed end
-
-"""
-A value along a recurrence's steps, at its axis `axis` there, riding them:
-each step writes its own, as a recurrent network's output at each step. It
-is a member of the recurrence's group.
-"""
-struct Along
-    axis::Int
-end
-
-"""
-A value of a recurrence's last step alone, riding the steps: the last
-writes it, what the steps leave, as the state after a loop. It is a member
-of the recurrence's group that lies along none of its steps (see
-`last_step`).
-"""
-struct AtLast end
-
-"""
-How a value meets a recurrence's steps: along them (`Along`), at their last
-(`AtLast`), or, for a value riding them, summed over them (`Summed`). A union,
-as a group's kinds are (see `GroupKind`): each way says by a method whether
-the group takes the value as a fold or as a member (`folded`), whether the
-steps can compute it so (`fits_steps`), and, to the cover, where it is
-offered and how `explain` words it (`offered`, `ridden`).
-"""
-const Meeting = Union{Summed, Along, AtLast}
-
-Base.show(io::IO, ::Summed) = print(io, "summed")
-Base.show(io::IO, a::Along) = print(io, "along ", a.axis)
-Base.show(io::IO, ::AtLast) = print(io, "at the last")
 
 """
 Whether a value riding a recurrence's steps is one of its group's folds,
@@ -127,22 +87,19 @@ changes, and the rides the lanes refuse made those four layers prepare in
 161 to 168 s where they take 135 to 141. The lanes can go when a trial
 priced past that plan is not searched ahead.
 """
-fits_steps(::Summed, graph, cycle, between, r) = graph.values[r].definition.fold isa SumFold
-function fits_steps(::Union{Along, AtLast}, graph, cycle, between, r)
-    values = graph.values
-    states = [c for c in cycle if values[c].definition isa Carried]
-    lies = lying(graph, states, sort!([cycle; between; r]))
+fits_steps(::Summed, graph, cycle::Cycle, between, r) = graph.values[r].definition.fold isa SumFold
+function fits_steps(::Union{Along, AtLast}, graph, cycle::Cycle, between, r)
+    cycle.lies === nothing && return false
+    lies = lying!(copy(cycle.lies), graph, sort!([between; r]))
     lies === nothing && return false
-    state = values[first(states)]
-    lanes = [q for q in eachindex(state.dims) if q != state.definition.axis && all(c -> lies[c][q] != 0, cycle)]
-    all(u -> all(q -> lies[u][q] != 0, lanes), [between; r])
+    all(u -> all(q -> lies[u][q] != 0, cycle.lanes), [between; r])
 end
 
 """
-    riding(graph, live, cycle, r, reaching = reaching_from(graph, cycle)) -> (; between, how) or nothing
+    riding(graph, live, recurrence, r, reaching = reaching_from(graph, recurrence.values)) -> (; between, how) or nothing
 
-Value `r` riding a recurrence's steps: computed at each step from the values
-of its `cycle` there, through `between`, the values `r` reads between it and
+Value `r` riding the steps of `recurrence`, a `Cycle`: computed at each step from the values
+of its cycle there, through `between`, the values `r` reads between it and
 the cycle, which the steps compute with it, meeting the steps as `how` says
 (see `Meeting`). Each of `between` is a map or a fold that only `r` and the
 others read; nothing where `r` reads no value of the cycle, or another reads
@@ -151,8 +108,9 @@ another step than its own or the last, or along two of its axes, or a fold
 sums the steps without being `r`, or the steps cannot compute `r` as it meets
 them (`fits_steps`).
 """
-function riding(graph, live, cycle, r, reaching = reaching_from(graph, cycle))
+function riding(graph, live, recurrence::Cycle, r, reaching = reaching_from(graph, recurrence.values))
     values = graph.values
+    cycle = recurrence.values
     d = values[r].definition
     (; inside, reaches, users, carried) = reaching
     d isa Union{Pointwise, Reduction} && !(r in inside) && reaches[r] || return nothing
@@ -195,7 +153,7 @@ function riding(graph, live, cycle, r, reaching = reaching_from(graph, cycle))
     m = meeting(d, values[r].dims, meets, steps, final)
     (m === nothing || m isa Astray) && return nothing
     how = as_value(d, m)
-    fits_steps(how, graph, cycle, between, r) || return nothing
+    fits_steps(how, graph, recurrence, between, r) || return nothing
     (; between, how)
 end
 
@@ -357,9 +315,13 @@ end
 # there, 0 for none. A value lies along a state's axis `q` at its axis `r`
 # where it reads, at `r`'s variable, a value lying along `q`. Nothing where
 # one lies along a state's axis at two of its own.
-function lying(graph, cs, ws)
+lying(graph, cs, ws) = lying!(Dict{Int, Vector{Int}}(c => collect(eachindex(graph.values[c].dims)) for c in cs), graph, ws)
+
+# `along`, where the states and the values before lie, with where each of
+# `ws` lies, in the graph's order.
+function lying!(along, graph, ws)
     values = graph.values
-    along = Dict{Int, Vector{Int}}(c => collect(eachindex(values[c].dims)) for c in cs)
+    cs = [w for w in keys(along) if values[w].definition isa Carried]
     for w in ws
         w in cs && continue
         e = values[w].definition
@@ -408,7 +370,10 @@ function recurrence_group(graph, cx::Forming, recurrence::Cycle, riders = Pair{I
     # them in: an LSTM's hidden state one step on reads its cell's.
     members = [cs; sort!([[w for w in cycle if !(w in cs) && !(w in fs) && isstored(cx, w)]; fs; stepped])]
     (; domain, places) = recurrence_places(graph, members)
-    g = Group(RecurrenceKind(), domain)
+    # What the recurrence is, held by its group's kind from here on: the
+    # axes its terms leave apart are read off them once they are formed.
+    held = Recurring(recurrence, d.axis, d.reverse, places, collect(Pair{Int, Meeting}, riders), Int[], Int[])
+    g = Group(RecurrenceKind(held), domain)
     inside = Stepping(cx, Set(w for w in cycle if !(w in members)))
     append!(g.outputs, members)
     whole = Domain(domain)
@@ -432,6 +397,9 @@ function recurrence_group(graph, cx::Forming, recurrence::Cycle, riders = Pair{I
         g.terms[r] = operand_term(graph, inside, g, fold.operand, identity_index(fold.iteration), Domain(fold.iteration), memo)
         g.phase[r] = 0
     end
+    (; parallel, inner) = Implement.recurrence_axes(held.axis, length(values[c].dims), g.domain, g.outputs, g.terms, places)
+    append!(held.parallel, parallel)
+    append!(held.inner, inner)
     g
 end
 
@@ -459,9 +427,3 @@ end
 at_the_step_parts(t::Apply, at, from, to, known) = Apply(t.f, map_elements(x -> at_the_step(x, at, from, to, known), t.args), t.eltype)
 at_the_step_parts(t::Recomputed, at, from, to, known) = Recomputed(t.value, t.index, t.extents, at_the_step(t.body, at, from, to, known))
 
-"A recurrence group's axes (see `Tempest.Compiler.Implement.recurrence_axes`)."
-function recurrence_axes(graph, g::Group)
-    state = graph.values[first(g.outputs)]
-    Implement.recurrence_axes(state.definition.axis, length(state.dims), g.domain, g.outputs, g.terms,
-        recurrence_places(graph, g.outputs).places)
-end

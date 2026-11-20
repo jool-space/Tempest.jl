@@ -47,13 +47,11 @@ run_group!(::CrossingKind, g::Group, buffers, graph) = run_pointwise!(g, buffers
 # the next step. Each sum riding the steps after them, over its own iteration.
 function run_recurrence!(g::Group, buffers, graph)
     D = g.domain
-    axis = recurrence_axes(graph, g).axis
-    states = recurrence_states(graph, g.outputs)
-    state_of = Dict(carried_from(graph, c) => c for c in states)
-    carried = graph.values[first(states)].definition
-    places = recurrence_places(graph, g.outputs).places
+    (; axis, reverse, places) = g.kind.recurring
+    (; states, from) = g.kind.recurring.cycle
+    state_of = Dict(zip(from, states))
     foreach(m -> buffers[m] = Array{graph.values[m].eltype}(undef, graph.values[m].dims), g.outputs)
-    order, next = carried.reverse ? ((D[axis] - 1):-1:0, -1) : (0:(D[axis] - 1), 1)
+    order, next = reverse ? ((D[axis] - 1):-1:0, -1) : (0:(D[axis] - 1), 1)
     for n in order, m in g.outputs
         m in states && n != first(order) && continue
         spans = map(k -> k != axis && any(e -> mentions(e, k), places[m]) ? D[k] : 1, Base.OneTo(length(D)))

@@ -11,10 +11,14 @@ context(p) = C.Plain(C.Kernels(copy(p.stored), C.ancestors(p.graph)))
 whole(dims) = C.identity_index(dims)
 
 @testset "a kind is written as its name, which a group's view keeps" begin
-    for (kind, name) in ((C.ReductionKind(), :reduction), (C.ScanKind(), :scan), (C.PointwiseKind(), :pointwise), (C.RecurrenceKind(), :recurrence))
+    for (kind, name) in ((C.ReductionKind(), :reduction), (C.ScanKind(), :scan), (C.PointwiseKind(), :pointwise))
         @test C.kind_name(kind) === name
         @test string(kind) == string(name)
     end
+    # A recurrence's kind holds what the recurrence is (see `Recurring`), and is written by its name alike.
+    r = planned((xs, h0) -> Tuple(accumulate((h, x) -> tanh.(h .+ x), eachslice(xs; dims = 2); init = h0)), data(3, 6), data(3))
+    kind = only(g.kind for g in r.groups if g.kind isa C.RecurrenceKind)
+    @test C.kind_name(kind) === :recurrence && string(kind) == "recurrence"
     p = planned(x -> cumsum(x; dims = 1), data(8, 6))
     @test only(p.groups).kind isa C.ScanKind
     @test C.group_view(p, only(p.groups)).kind === :scan

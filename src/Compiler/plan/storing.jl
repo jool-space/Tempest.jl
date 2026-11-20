@@ -79,7 +79,7 @@ function riders_by_state(graph, live, recurring, users, ride)
         found = nothing
         for (k, e) in enumerate(recurring)
             live[first(e.states)] && reaching(k).reaches[r] || continue
-            rider = riding(graph, live, e.values, r, reaching(k))
+            rider = riding(graph, live, e, r, reaching(k))
             rider === nothing || (found = (k, rider); break)
         end
         found === nothing && throw(NotAGroup([r]))

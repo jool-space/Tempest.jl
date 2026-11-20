@@ -167,8 +167,7 @@ end
 # multiply their extents, six products of 1024 columns past what an Int
 # holds, and a count wrapped below zero priced the kernel under any other.
 function recurrence_floor_estimate(p::Plan, g::Group)
-    (; axis, parallel) = recurrence_axes(p.graph, g)
-    places = recurrence_places(p.graph, g.outputs).places
+    (; axis, parallel, places) = g.kind.recurring
     points(m) = prod(k -> k == axis || any(e -> mentions(e, k), places[m]) ? g.domain[k] : 1, eachindex(g.domain); init = 1)
     items = prod(k -> g.domain[k], parallel; init = 1)
     known = Dict{Term, Float64}()

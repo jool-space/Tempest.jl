@@ -186,7 +186,9 @@ function alike(r::Replay, w::Walk, roots)
     true
 end
 
-same_group(a::Group, b::Group) = a.kind === b.kind && a.domain == b.domain && a.reductions == b.reductions &&
+# Of one kind by its name: a recurrence's kind holds what the recurrence is,
+# which the members and terms compared here determine.
+same_group(a::Group, b::Group) = kind_name(a.kind) === kind_name(b.kind) && a.domain == b.domain && a.reductions == b.reductions &&
     a.outputs == b.outputs && a.terms == b.terms && a.phase == b.phase
 
 """

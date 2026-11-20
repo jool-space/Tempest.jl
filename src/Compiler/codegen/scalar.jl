@@ -404,14 +404,12 @@ function recurrence_kernel(graph, stored, g::Group, slots)
     vars = index_vars(length(D))
     domain = Domain(D)
     c = EmitContext(graph, slots, vars, domain)
-    (; axis, parallel) = recurrence_axes(graph, g)
-    states = recurrence_states(graph, g.outputs)
-    state_of = Dict(carried_from(graph, c) => c for c in states)
-    carried = graph.values[first(states)].definition
-    places = recurrence_places(graph, g.outputs).places
+    (; axis, reverse, parallel, places) = g.kind.recurring
+    (; states, from) = g.kind.recurring.cycle
+    state_of = Dict(zip(from, states))
     # A state carried in reverse steps from the axis's last position.
-    step = carried.reverse ? -1 : 1
-    first_step, last_step = carried.reverse ? (D[axis] - 1, 0) : (0, D[axis] - 1)
+    step = reverse ? -1 : 1
+    first_step, last_step = reverse ? (D[axis] - 1, 0) : (0, D[axis] - 1)
     body = Expr(:block)
     delinearize_expr(body.args, :lin, parallel, D, vars)
     steps = Expr(:block)

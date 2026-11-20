@@ -56,13 +56,13 @@ whole, the last step's write the one that stays.
 """
 function step_graph(graph::IndexGraph, stored, g::Group)
     values = graph.values
-    cs = recurrence_states(graph, g.outputs)
-    fs = [carried_from(graph, c) for c in cs]
+    (; places) = g.kind.recurring
+    recurrence = g.kind.recurring.cycle
+    cs, fs, lies = recurrence.states, recurrence.from, recurrence.lies::Dict{Int, Vector{Int}}
     c = first(cs)
     cd = values[c].definition::Carried
     all(c -> values[c].definition.from.index == identity_index(values[c].dims), cs) || return nothing
-    cycle = Set(recurrence_cycle(graph, cs, fs))
-    places = recurrence_places(graph, g.outputs).places
+    cycle = Set(recurrence.values)
     # The axis along the steps of each member, from its place; none for one
     # of the last step alone.
     along(m) = findfirst(==(var(cd.axis)), places[m])
@@ -72,7 +72,6 @@ function step_graph(graph::IndexGraph, stored, g::Group)
     any(m -> along(m) === nothing && !once(m), members) && return nothing
     # Where a value of the last step reads one along the steps at the last,
     # it reads the step's: its axis along them, nothing for a read elsewhere.
-    lies = lying(graph, cs, sort!(collect(cycle)))
     final = cd.reverse ? 0 : values[c].dims[cd.axis] - 1
     function at_final(o::Read)
         a = o.value in cycle ? (o.value in cs ? cd.axis : lies[o.value][cd.axis]) : o.value in members && !once(o.value) ? along(o.value) : nothing
@@ -418,8 +417,8 @@ function build_stepped(d::Decider, p::Plan, g::Group, buffers, r::Resources)
     s, bd, bp, ds, st, steps = sp.step, sp.decider, sp.plan, sp.decisions, sp.storage, sp.steps
     values = p.graph.values
     target = d.target
-    cs = [first(leaf) for leaf in s.leaves[1:s.states]]
-    fs = [carried_from(p.graph, c) for c in cs]
+    # The step's first leaves are the states, in the order the group holds them (see `step_graph`).
+    cs, fs = g.kind.recurring.cycle.states, g.kind.recurring.cycle.from
     cd = values[first(cs)].definition::Carried
     # A state, or a value one is carried from, where the plan does not store
     # it, is stored by the steps, each step's where the next reads it. The

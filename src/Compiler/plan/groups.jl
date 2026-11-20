@@ -50,12 +50,100 @@ struct ScanKind end
 struct PointwiseKind end
 
 """
+A sum over a recurrence's steps of what they compute, riding them: each
+step adds its part as the steps run, as a weight's gradient adds each
+step's while its operands are fresh. It is a fold of the recurrence's group,
+complete only after the steps.
+"""
+struct Summed end
+
+"""
+A value along a recurrence's steps, at its axis `axis` there, riding them:
+each step writes its own, as a recurrent network's output at each step. It
+is a member of the recurrence's group.
+"""
+struct Along
+    axis::Int
+end
+
+"""
+A value of a recurrence's last step alone, riding the steps: the last
+writes it, what the steps leave, as the state after a loop. It is a member
+of the recurrence's group that lies along none of its steps (see
+`last_step`).
+"""
+struct AtLast end
+
+"""
+How a value meets a recurrence's steps: along them (`Along`), at their last
+(`AtLast`), or, for a value riding them, summed over them (`Summed`). A union,
+as a group's kinds are (see `GroupKind`): each way says by a method whether
+the group takes the value as a fold or as a member (`folded`), whether the
+steps can compute it so (`fits_steps`), and, to the cover, where it is
+offered and how `explain` words it (`offered`, `ridden`).
+"""
+const Meeting = Union{Summed, Along, AtLast}
+
+Base.show(io::IO, ::Summed) = print(io, "summed")
+Base.show(io::IO, a::Along) = print(io, "along ", a.axis)
+Base.show(io::IO, ::AtLast) = print(io, "at the last")
+
+"""
+A recurrence as the index graph has it, a cycle: its carried states, the
+value each is carried from, in the states' order, and the cycle's values,
+those that read a state and that a value a state is carried from reads,
+both through others: what its group computes at each step. With them, found
+once (see `recurrences`): where each of the values lies along the state's
+axes, its own axis there or 0 (`lies`; see `lying`), nothing where one lies
+along an axis at two of its own or the states differ in shape, of which no
+group is formed; and its `lanes`, the state's axes every value of the cycle
+lies along, along which its items are apart. What may ride its steps is
+judged by them (see `fits_steps`), and its group's kind holds it (see
+`Recurring`).
+"""
+struct Cycle
+    states::Vector{Int}
+    from::Vector{Int}
+    values::Vector{Int}
+    lies::Union{Nothing, Dict{Int, Vector{Int}}}
+    lanes::Vector{Int}
+end
+
+"""
+What a recurrence is, found once where its group is formed (see
+`recurrence_group`) and held by the group's kind, so that what places its
+members, prices it, runs it, steps it, explains it and offers rides on its
+steps reads one account of it: its `cycle` (see `Cycle`), its states in the
+group's order; the state's axis its steps run along, and whether they run
+from its last position (`reverse`); where the group keeps each member, its
+index over the group's domain (`places`; see `recurrence_places`); the
+values riding its steps, each with how it meets them (`riders`; see
+`Meeting`); and, of the domain's axes, those along which no term reads what
+the group computes at another position (`parallel`) and those a step
+computes whole (`inner`; see `Tempest.Compiler.Implement.recurrence_axes`).
+The plan's verifier finds each again from the graph and the group's terms
+(see `verify_recurrences`).
+"""
+struct Recurring
+    cycle::Cycle
+    axis::Int
+    reverse::Bool
+    places::Dict{Int, Tuple{Vararg{Affine}}}
+    riders::Vector{Pair{Int, Meeting}}
+    parallel::Vector{Int}
+    inner::Vector{Int}
+end
+
+"""
 A recurrence's group, which steps along its states' axis: the values of its
 cycle, each step computing in order those it stores and reading them where
 it stored them, and the sums riding its steps, its folds (see
-`recurrence_group`).
+`recurrence_group`). The kind holds what the recurrence is (see
+`Recurring`).
 """
-struct RecurrenceKind end
+struct RecurrenceKind
+    recurring::Recurring
+end
 
 """
 A crossing's group: the one value it writes, a copy on its device of a value
@@ -194,7 +282,7 @@ function placement(::ScanKind, graph, g::Group, v)
 end
 
 # A recurrence's group keeps each value it stores along its states' axes (see `recurrence_places`).
-placement(::RecurrenceKind, graph, g::Group, v) = v in g.outputs ? recurrence_places(graph, g.outputs).places[v] : nothing
+placement(k::RecurrenceKind, graph, g::Group, v) = get(k.recurring.places, v, nothing)
 
 # A fold of the group at the variables of the axes it keeps, any other value
 # over the whole domain or at the positions of the primary folds, or a slice

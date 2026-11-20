@@ -103,10 +103,8 @@ end
 # the values riding its steps, written at each or at the last.
 function explain_recurrence(io::IO, p::Plan, g::Group)
     graph = p.graph
-    states = recurrence_states(graph, g.outputs)
-    cycle = recurrence_cycle(graph, states, [carried_from(graph, c) for c in states])
-    places = recurrence_places(graph, g.outputs).places
-    axis = graph.values[first(states)].definition.axis
+    (; places, axis) = g.kind.recurring
+    states, cycle = g.kind.recurring.cycle.states, g.kind.recurring.cycle.values
     for m in g.outputs
         if m in states
             println(io, "  carries ", describe_value(graph, m), " from ", g.terms[m], p.stored[m] ? ", writing it at each step" : ", writing it at no step")

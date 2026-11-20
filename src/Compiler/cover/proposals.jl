@@ -325,10 +325,11 @@ function rides(p::Plan)
     found = Tuple{Int, Vector{Int}, Meeting}[]
     taken = Set{Int}()
     users, feeds = readers(graph), feeding(graph)
-    for recurrence in recurrences(graph)
-        c = first(recurrence.states)
-        live[c] || continue
-        k = p.owner[c]
+    # Each recurrence as its group holds it (see `Recurring`), in the order
+    # of their states, as the graph's are found (see `recurrences`).
+    stepping = sort!([k for (k, g) in enumerate(p.groups) if g.kind isa RecurrenceKind]; by = k -> first(p.groups[k].kind.recurring.cycle.states))
+    for k in stepping
+        recurrence = p.groups[k].kind.recurring.cycle
         reaching = reaching_from(graph, recurrence.values, users, feeds)
         # What a value reads between it and the cycle only it reads: a value
         # one of whose operands a later one reads too rides nothing, as each
@@ -338,7 +339,7 @@ function rides(p::Plan)
             operands(values[r].definition))
         for r in (maximum(recurrence.from) + 1):length(values)
             p.owner[r] != k && !(r in taken) && reaches[r] && apart(r) || continue
-            rider = riding(graph, live, recurrence.values, r, reaching)
+            rider = riding(graph, live, recurrence, r, reaching)
             rider !== nothing && offered(rider.how, p, r) || continue
             push!(found, (r, rider.between, rider.how))
             push!(taken, r)
