@@ -597,11 +597,6 @@ function map_definition(f, operands, T)
     Pointwise(f, operands)
 end
 
-"""
-    lower(program) -> IndexGraph
-
-The program at the index level.
-"""
 # Recurrences: each loop's step spliced into the program, every node of the
 # step over its own shape and a last axis of the steps, as JAX batches a
 # function over a mapped axis. A slice of a scanned array is the array, its
@@ -887,6 +882,11 @@ function shifted_states(body::LoopBody)
     end
 end
 
+"""
+    lower(program) -> IndexGraph
+
+The program at the index level.
+"""
 function lower(p::Program)
     p = inline_loops(p)
     nodes = p.nodes
