@@ -20,14 +20,7 @@ end
 # `s1, s2 = f(s2), g(s1)`, though neither state's value is carried from one
 # that reads it.
 function recurrences(graph)
-    carried = Tuple{Int, Int}[]
-    for (c, v) in enumerate(graph.values)
-        d = v.definition
-        d isa Carried || continue
-        from = d.from
-        from isa Read && from.value > c || continue
-        push!(carried, (c, from.value))
-    end
+    carried = [(c, f) for (c, f) in carried_pairs(graph) if f > c]
     cycles = [recurrence_cycle(graph, [c], [f]) for (c, f) in carried]
     length(carried) <= 1 && return Cycle[Cycle([c], [f], cycle) for ((c, f), cycle) in zip(carried, cycles)]
     up = ancestors(graph)
@@ -52,9 +45,17 @@ function recurrences(graph)
     end
 end
 
-# The states of recurrence group `g`, its first outputs, and the values each is carried from.
+# The states among the members of a recurrence's group, its first outputs.
 recurrence_states(graph, members) = [m for m in members if graph.values[m].definition isa Carried]
+
+# The value state `c` is carried from.
 carried_from(graph, c) = (graph.values[c].definition.from::Read).value
+
+# Each state with the value it is carried from, where that is a value read.
+carried_pairs(graph) = [(c, carried_from(graph, c)) for (c, v) in enumerate(graph.values) if v.definition isa Carried && v.definition.from isa Read]
+
+# The position of a state's last step along its axis of `steps` steps.
+last_position(state::Carried, steps) = state.reverse ? 0 : steps - 1
 
 """
 A sum over a recurrence's steps of what they compute, riding them: each
@@ -179,7 +180,8 @@ function riding(graph, live, cycle, r, reaching = reaching_from(graph, cycle))
     # it sums, a step's along its own, or at the last, not otherwise.
     state = values[first(c for c in cycle if values[c].definition isa Carried)]
     carry = state.definition::Carried
-    steps, final = state.dims[carry.axis], carry.reverse ? 0 : state.dims[carry.axis] - 1
+    steps = state.dims[carry.axis]
+    final = last_position(carry, steps)
     meets = Dict{Int, Union{Along, AtLast}}(c => Along(values[c].definition.axis) for c in cycle if values[c].definition isa Carried)
     for u in sort!([[w for w in cycle if !haskey(meets, w)]; between])
         e = values[u].definition
@@ -214,7 +216,7 @@ end
 function reaching_from(graph, cycle, users = readers(graph), feeds = feeding(graph))
     values = graph.values
     inside = Set(cycle)
-    carried = [(c, carried_from(graph, c)) for (c, v) in enumerate(values) if v.definition isa Carried && v.definition.from isa Read]
+    carried = carried_pairs(graph)
     state_of = Dict(f => c for (c, f) in carried)
     # Forward from the cycle, through what reads each value and the state
     # carried from it: a pass over every value until none grew took a pass
@@ -400,10 +402,10 @@ function recurrence_group(graph, cx::Forming, recurrence::Cycle, riders = Pair{I
     all(((k, f),) -> values[f].dims == values[k].dims, zip(cs, fs)) ||
         throw(ArgumentError("a recurrence's state carried from a value of another shape is not supported yet"))
     allunique([cs; fs]) || throw(ArgumentError("a recurrence's state carried from another state is not supported yet"))
-    # The states, then the rest in the graph's order, which a step computes
-    # them in: an LSTM's hidden state one step on reads its cell's.
     sums = [r for (r, how) in riders if folded(how)]
     stepped = [r for (r, how) in riders if !folded(how)]
+    # The states, then the rest in the graph's order, which a step computes
+    # them in: an LSTM's hidden state one step on reads its cell's.
     members = [cs; sort!([[w for w in cycle if !(w in cs) && !(w in fs) && isstored(cx, w)]; fs; stepped])]
     (; domain, places) = recurrence_places(graph, members)
     g = Group(RecurrenceKind(), domain)
@@ -419,15 +421,15 @@ function recurrence_group(graph, cx::Forming, recurrence::Cycle, riders = Pair{I
     # A value of the last step reads each member there, at the step it is
     # computed at.
     at = Dict(m => findfirst(==(var(d.axis)), places[m]) for m in members if any(==(var(d.axis)), places[m]))
-    final = d.reverse ? 0 : domain[d.axis] - 1
+    final = last_position(d, domain[d.axis])
     for m in members
         last_step(places[m], d.axis) && (g.terms[m] = at_the_step(g.terms[m], at, constant(final), var(d.axis)))
     end
     foreach(m -> g.phase[m] = 0, members)
     for r in sums
-        d = values[r].definition::Reduction
+        fold = values[r].definition::Reduction
         push!(g.reductions, r)
-        g.terms[r] = operand_term(graph, inside, g, d.operand, identity_index(d.iteration), Domain(d.iteration), memo)
+        g.terms[r] = operand_term(graph, inside, g, fold.operand, identity_index(fold.iteration), Domain(fold.iteration), memo)
         g.phase[r] = 0
     end
     g
