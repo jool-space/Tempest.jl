@@ -173,11 +173,11 @@ end
 function alike(r::Replay, w::Walk, roots)
     covers(v) = any(x -> x == v || r.up[x][v], roots)
     w.found === apart_from && return !any(((ms, rs),) -> any(covers, ms) && !all(covers, rs), r.reformed)
-    n = length(r.changed)
+    fewer_changes_than_words = 64 * length(r.changes) < length(r.changed)
     for x in roots
         r.changed[x] && return false
         a = r.up[x]
-        if 64 * length(r.changes) < n
+        if fewer_changes_than_words
             any(v -> a[v], r.changes) && return false
         else
             any(k -> a.chunks[k] & r.changed.chunks[k] != 0, eachindex(a.chunks)) && return false
