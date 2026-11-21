@@ -84,15 +84,52 @@ function two_gates(xs, a1, a3, W1, U, b1)
     sum(abs2, s1)
 end
 
-# Whether the gradient of `f` prepares and runs with each value it may ride
-# alone on the recurrence it is summed over.
-function rides_each(f, args...)
-    q = C.trace((xs...) -> T.withgradient(f, xs...), args...)
+# Seed 1000286 (loop), as shrunk.
+function two_riders(a1, a2)
+    s1 = a1
+    s2 = a2
+    s3 = s1
+    for t in 1:2:5
+        z1 = s2 ./ (1 .+ abs.(s2))
+        z2 = z1 .* (sum(s1) * 0.1)
+        z3 = z2 .* (sum(z2) * 0.1)
+        z4 = z3 ./ (1 .+ abs.(s2))
+        s1, s2, s3 = tanh.(z4), tanh.(z4), 0.5 .* s3 .+ 0.5 .* tanh.(z4)
+    end
+    sum(s2) * 0.3 + sum(s3) * 0.3
+end
+
+# Seed 1000179 (loop), as shrunk: `s1` reaches no result but its gradient.
+function unread_state(xs, x0s, a1, W3, U)
+    s1 = a1
+    s3 = tanh.(s1)
+    for t in 1:4
+        x = (t == first(1:4) ? x0s[:, :, t] : xs[:, :, t])
+        z4 = W3 * (U * x)
+        s3 = tanh.(z4)
+        s1 = 0.5 .* s1 .+ 0.5 .* tanh.(z4)
+    end
+    sum(s3) * 0.3
+end
+
+gradient(f) = (xs...) -> T.withgradient(f, xs...)
+
+# A leaf as eager Julia holds it: a number where a plan returns an array of
+# no axes.
+held(x) = x isa AbstractArray && ndims(x) == 0 ? x[] : x
+
+# Whether `g` prepared on the CPU, its plan verified, with each set of `k`
+# of the values that may ride its recurrences riding together, computes what
+# `g` computes eagerly.
+function rides_by(k, g, args...)
+    q = C.trace(g, args...)
+    expected = C.leaves(g(args...))
     riders = C.riding_values(C.prepare(q, args...).plan)
-    all(riders) do r
+    sets = k == 1 ? [[r] for r in riders] : [[a, b] for (i, a) in enumerate(riders) for b in riders[(i + 1):end]]
+    all(sets) do ride
         try
-            C.execute!(C.prepare(q, args...; ride = [r]))
-            true
+            got = C.leaves(C.outputs(C.execute!(C.prepare(q, args...; ride, verify = true))))
+            all(map((a, b) -> a === b === nothing || held(a) ≈ b, got, expected))
         catch
             false
         end
@@ -170,6 +207,37 @@ end
     @testset "every value that may ride a recurrence rides it" begin
         args = (randn(Xoshiro(1000077010784), 1, 1, 3), 0.5 .* randn(Xoshiro(1000077010005), 1, 1), 0.5 .* randn(Xoshiro(1000077010007), 1, 1),
             0.35 .* randn(Xoshiro(1000077009695), 1, 1), 0.29 .* randn(Xoshiro(1000077000524), 1, 1), 0.2 .* randn(Xoshiro(1000077010036), 1))
-        @test_broken rides_each(two_gates, args...)
+        @test_broken rides_by(1, gradient(two_gates), args...)
+    end
+    # Seed 1000286 (loop) forward, and 1000256 and 1000179 the gradient, on
+    # the CPU (as 7093 of the first vocabulary): two values that may ride,
+    # one of which reads the other between itself and the cycle, prepared
+    # riding together, form a plan the verifier refuses, "invariant 3: %23,
+    # which %25 reads at each step of kernel 3 (recurrence), is owned by
+    # kernel 3", where each rides alone; unverified the plan computes what
+    # eager does. `riding` asks that what a rider reads between it and the
+    # cycle is read by nothing else, and a value riding too is a member the
+    # steps store. What closes it is not known yet: either the verifier lets
+    # a rider read another rider of its group as a member, or a ride makes
+    # the values another rider reads between ride with it, offered as one.
+    @testset "two values that ride a recurrence ride it together" begin
+        a1, a2 = 0.5 .* randn(Xoshiro(1000289010641), 1, 1), 0.5 .* randn(Xoshiro(1000289010642), 1, 1)
+        @test rides_by(1, two_riders, a1, a2)
+        @test_broken rides_by(2, two_riders, a1, a2)
+    end
+    # Seed 1000179 (loop), on the CPU: the gradient prepared with one value
+    # riding alone, its plan verified, is refused, "invariant 1: a result
+    # reads %39, which nothing stores"; unverified it throws from inside the
+    # run, `reshape(::Nothing, …)`. A guess, not isolated: %39, between the
+    # rider and the cycle, is also a result (the gradient of `a1`, carried
+    # through `s1`, which reaches nothing else), and `riding` counts only the
+    # graph's readers of a value, not the results that read it, so it offers
+    # a ride that leaves a result unstored. What closes it: `riding` refusing
+    # a value whose `between` holds a result, as it refuses one another
+    # value reads.
+    @testset "a value rides a recurrence leaving every result stored" begin
+        args = (randn(Xoshiro(1000182011099), 1, 2, 4), randn(Xoshiro(1000182325997), 1, 2, 4), 0.5 .* randn(Xoshiro(1000182010320), 2, 2),
+            0.2886751345948129 .* randn(Xoshiro(1000182010012), 2, 2), 0.5 .* randn(Xoshiro(1000182000839), 2, 1))
+        @test_broken rides_by(1, gradient(unread_state), args...)
     end
 end
