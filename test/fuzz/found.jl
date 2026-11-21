@@ -68,6 +68,37 @@ function softmax_gates(xs, a1, a2, U)
     sum(s2) * 0.3
 end
 
+# Seed 1000074 (loop), as shrunk from its draw before the loops' indexed
+# state joined it.
+function two_gates(xs, a1, a3, W1, U, b1)
+    s1 = a1
+    s3 = a3
+    for t in 3:-1:1
+        x = xs[:, :, t]
+        z1 = (U * x) .- sum((U * x); dims = 1) ./ 1
+        z3 = W1 * (U * x) .+ b1
+        s1 = σ.(z3) .* s1 .+ (1 .- σ.(z3)) .* tanh.(z1)
+        z4 = z3 ./ (1 .+ abs.(z1))
+        s3 = σ.(z4) .* s3 .+ (1 .- σ.(z4)) .* tanh.(z4)
+    end
+    sum(abs2, s1)
+end
+
+# Whether the gradient of `f` prepares and runs with each value it may ride
+# alone on the recurrence it is summed over.
+function rides_each(f, args...)
+    q = C.trace((xs...) -> T.withgradient(f, xs...), args...)
+    riders = C.riding_values(C.prepare(q, args...).plan)
+    all(riders) do r
+        try
+            C.execute!(C.prepare(q, args...; ride = [r]))
+            true
+        catch
+            false
+        end
+    end
+end
+
 @testset "found by the randomized checker" begin
     # Seeds 106 and 234 (loop), on the CPU: refused by name, "a recurrence
     # whose step scans, scatters or writes is not supported yet", a scan in
@@ -127,5 +158,18 @@ end
         end
         @test !isempty(sums)
         @test_broken all(r -> verifies([r]), sums) && verifies(sums)
+    end
+    # Seed 1000074 (loop), on the CPU: the gradient prepared with one value
+    # riding, a sum of the backward over the steps that reads both
+    # recurrences' carried cotangents, is refused, "kernels depend on each
+    # other in a cycle"; each of the other three values rides, and the
+    # gradient prepared whole computes what eager does (at cf7554e). What
+    # closes it is not known yet; a guess, not isolated: a value that reads
+    # two recurrences' states can ride neither, the other's steps not yet
+    # run, and `riding_values` offers it as if it could.
+    @testset "every value that may ride a recurrence rides it" begin
+        args = (randn(Xoshiro(1000077010784), 1, 1, 3), 0.5 .* randn(Xoshiro(1000077010005), 1, 1), 0.5 .* randn(Xoshiro(1000077010007), 1, 1),
+            0.35 .* randn(Xoshiro(1000077009695), 1, 1), 0.29 .* randn(Xoshiro(1000077000524), 1, 1), 0.2 .* randn(Xoshiro(1000077010036), 1))
+        @test_broken rides_each(two_gates, args...)
     end
 end
