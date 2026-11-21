@@ -157,7 +157,7 @@ function run_order(needs, streams, seconds)
     free = Dict{Tuple{Any, Symbol}, Float64}()
     numbers = unique(map(turn, streams))
     on = indexin(map(turn, streams), numbers)
-    out = [last(t) === :out for t in numbers]
+    link_out = [last(t) === :out for t in numbers]
     # Each device's kernels whose needs have run: by the time they can
     # start, those that can as soon as the device is free by `soon`. Each
     # link out's crossings whose sources are written, first in, first out,
@@ -168,7 +168,7 @@ function run_order(needs, streams, seconds)
     ready = zeros(n)
     waiting = map(length, needs)
     order = Int[]
-    arrive!(k) = out[on[k]] ? push!(written[on[k]], (length(order), k)) : heap_push!(later[on[k]], (ready[k], soon[k], k))
+    arrive!(k) = link_out[on[k]] ? push!(written[on[k]], (length(order), k)) : heap_push!(later[on[k]], (ready[k], soon[k], k))
     foreach(k -> waiting[k] == 0 && arrive!(k), 1:n)
     # Where in link out `s`'s queue its next crossing is: of those first,
     # whose sources were written at once, the one that can be in first, then
@@ -190,7 +190,7 @@ function run_order(needs, streams, seconds)
         best, at = (Inf, Inf, typemax(Int)), 0
         for s in eachindex(numbers)
             t = get(free, numbers[s], 0.0)
-            if out[s]
+            if link_out[s]
                 isempty(written[s]) && continue
                 next[s] = next_out(s)
                 k = last(written[s][next[s]])
@@ -207,7 +207,7 @@ function run_order(needs, streams, seconds)
         end
         at == 0 && error("kernels depend on each other in a cycle")
         start, _, k = best
-        if out[at]
+        if link_out[at]
             deleteat!(written[at], next[at])
             free[numbers[at]] = start + seconds[k]
             into = (last(streams[k]), :in)
@@ -232,8 +232,17 @@ end
 # a kernel, the least of its followers', and Inf for one nothing on another
 # stream follows (see `run_order`).
 function awaited(after, streams, seconds)
+    soon = fill(Inf, length(after))
+    for k in Iterators.reverse(in_dependency_order(after))
+        soon[k] = minimum(j -> streams[j] == streams[k] ? seconds[j] + soon[j] : 0.0, after[k]; init = Inf)
+    end
+    soon
+end
+
+# The kernels in an order where each comes after what it needs, `after[j]`
+# holding the kernels that need `j`.
+function in_dependency_order(after)
     n = length(after)
-    # The kernels in an order where each comes after what it needs.
     waiting = zeros(Int, n)
     foreach(js -> foreach(j -> waiting[j] += 1, js), after)
     order = filter(k -> waiting[k] == 0, collect(1:n))
@@ -242,9 +251,5 @@ function awaited(after, streams, seconds)
         waiting[j] == 0 && push!(order, j)
     end
     length(order) == n || error("kernels depend on each other in a cycle")
-    soon = fill(Inf, n)
-    for k in Iterators.reverse(order)
-        soon[k] = minimum(j -> streams[j] == streams[k] ? seconds[j] + soon[j] : 0.0, after[k]; init = Inf)
-    end
-    soon
+    order
 end
