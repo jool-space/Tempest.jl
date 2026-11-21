@@ -404,7 +404,7 @@ function cover(d::Decider)
     a = around(base, Proposal[])
     # Every proposal's trial against the starting plan, planned side by side
     # on the threads there are: a trial is pure, and planning is most of the
-    # cover's time. Priced in order, once per key, as before.
+    # cover's time. Priced in order, once per key.
     places = Places()
     keyed = [(q, i, proposal_key(base, a, q, places)) for (q, i) in proposed]
     firsts = Dict{ProposalKey, Proposal}()
@@ -431,7 +431,7 @@ function cover(d::Decider)
     clock = lap!(:cover_pricing, clock)
     # Each ranked proposal's edit, by which proposals alike are one class.
     edits = Dict{ProposalKey, String}()
-    edit = [get!(() -> edit_key(known, base, trials[r[4]]), edits, r[4]) for r in ranked]
+    edit_keys = [get!(() -> edit_key(known, base, trials[r[4]]), edits, r[4]) for r in ranked]
     clock = lap!(:cover_edits, clock)
     near(q) = Set(j for v in fixes(q) for j in neighbours(base, a, v))
     current, considered, taken, done = based, Considered[], Proposal[], Set{Int}()
@@ -448,7 +448,7 @@ function cover(d::Decider)
     # and are not used.
     classes, first_of = Dict{Int, Vector{Int}}(), Dict{String, Int}()
     for (m, r) in enumerate(ranked)
-        push!(get!(() -> Int[], classes, get!(first_of, edit[m], m)), m)
+        push!(get!(() -> Int[], classes, get!(first_of, edit_keys[m], m)), m)
     end
     order = sort!(collect(keys(classes)))
     ahead, spawned = Dict{ProposalKey, Task}(), Task[]
@@ -473,7 +473,7 @@ function cover(d::Decider)
     end
     for n in eachindex(ranked)
         n in done && continue
-        class = [m for m in n:length(ranked) if !(m in done) && edit[m] == edit[n]]
+        class = [m for m in n:length(ranked) if !(m in done) && edit_keys[m] == edit_keys[n]]
         union!(done, class)
         plan_ahead!(n)
         was = current
@@ -521,7 +521,7 @@ end
 # by side for every trial, rather than group by group as each trial is
 # priced. `keyed` holds each proposal with its key, `trials` each key's plan.
 function search_ahead!(d::Decider, base::Plan, keyed, trials, pricing)
-    d.measure in (:close, :all) || return nothing
+    times_claims(d) || return nothing
     shared = Set(group_identity(base, g) for g in base.groups)
     ahead, seen, searched = Tuple{Plan, Group, Vector{Choice}}[], Set{GroupIdentity}(), Set{ProposalKey}()
     for (_, _, k) in keyed
@@ -540,6 +540,8 @@ function search_ahead!(d::Decider, base::Plan, keyed, trials, pricing)
     nothing
 end
 
+each_value_fixed_once(proposals) = allunique(Iterators.flatten(fixes(x) for x in proposals))
+
 """
     plan_taking(d, proposals) -> Plan or nothing
 
@@ -548,8 +550,7 @@ of them, and the plan it reached when they are those it took. Nothing where
 two share a value or a set does not form one group.
 """
 function plan_taking(d::Decider, proposals)
-    # A value belongs to one proposal.
-    allunique(Iterators.flatten(fixes(x) for x in proposals)) || return nothing
+    each_value_fixed_once(proposals) || return nothing
     i = inputs(d, proposals)
     try
         plan(d.graph; fixed = i.fixed, i.recompute, i.store, i.ride)
@@ -567,7 +568,7 @@ them, formed near it (see `replanned`); as `plan_taking`, nothing where two
 share a value or a set does not form one group.
 """
 function replanned_taking(current::Planned, taken, proposals)
-    allunique(Iterators.flatten(fixes(x) for x in Iterators.flatten((taken, proposals)))) || return nothing
+    each_value_fixed_once(Iterators.flatten((taken, proposals))) || return nothing
     try
         replanned(current, change(proposals))
     catch e
@@ -609,7 +610,6 @@ function unlowered(d::Decider, p::Plan, g::Group)
     end
 end
 
-# Whether any implementation the target uses recomputes folds where it reads them.
 any_recomputes_folds(target) = any(i -> Base.invokelatest(recomputes_folds, i, target), implementations(target))
 
 recomputed_in(g; nested = true) =
