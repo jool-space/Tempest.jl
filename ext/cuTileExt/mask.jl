@@ -46,6 +46,16 @@ function load_mask(c::Context, t::Load, d::Domain)
     m === nothing ? nothing : (map(e -> IR.substitute(e, t.index, d), m[1]), m[2])
 end
 
+# The test of whether a value is fold `f`'s identity, which a mask's literal may
+# stand for; nothing for a fold with no such identity.
+function identity_test(f)
+    f isa Relative{Exponential} && return v -> v == -Inf
+    f isa SumFold && return iszero
+    f isa MaxFold && return v -> v == typemin(typeof(v))
+    f isa MinFold && return v -> v == typemax(typeof(v))
+    nothing
+end
+
 # The condition a fold's body is masked by: an `ifelse` in it, or a value it
 # loads that is masked, with a literal where the condition fails, under which
 # the body is the fold's identity. An exponential fold's maximum and weights
@@ -54,8 +64,8 @@ end
 function mask_condition(c::Context, r)
     f, body = fold_of(c, r), c.g.terms[r]
     f isa Relative{Exponential} && ((body, _) = shifted_parts(c, body))
-    identity = f isa Relative{Exponential} ? v -> v == -Inf : f isa SumFold ? iszero :
-        f isa MaxFold ? v -> v == typemin(typeof(v)) : f isa MinFold ? v -> v == typemax(typeof(v)) : return nothing
+    identity = identity_test(f)
+    identity === nothing && return nothing
     d = Domain(c.g.domain)
     found = Vector{Affine}[]
     for t in subterms((body,))
@@ -150,19 +160,19 @@ function live_tiles(c::Context, r)
     p = sweep_axis(c.s)
     axes = Int[]
     for e in mask, (atom, _) in e.terms
-        i = findfirst(ax -> atom.n in ax.axes, c.s.tiling)
+        i = tile_axis_of(c, atom.n)
         i === nothing && continue
         ax = c.s.tiling[i]
         ax.axes == [atom.n] && (i == p || !ax.reduced) || return nothing
         i in axes || push!(axes, i)
     end
-    counts = [cld(c.s.tiling[i].extent, c.s.tiling[i].tile) for i in axes]
+    counts = tile_counts(c, axes)
     prod(counts; init = 1) <= 1 << 20 || return nothing
     # The lowest of formula `e` over the tiles at `at`, one per axis of `axes`.
     function lowest(e, at)
         x = e.constant
         for (atom, coefficient) in e.terms
-            i = findfirst(ax -> atom.n in ax.axes, c.s.tiling)
+            i = tile_axis_of(c, atom.n)
             i === nothing && continue
             tile = c.s.tiling[i].tile
             x += coefficient * tile * (at[findfirst(==(i), axes)] - 1) + min(coefficient, 0) * (tile - 1)
@@ -279,7 +289,7 @@ function step_bounds(k, c::Context, e::Affine, p, @nospecialize(indices))
             continue
         end
         atom isa Var || return nothing
-        i = findfirst(ax -> atom.n in ax.axes, c.s.tiling)
+        i = tile_axis_of(c, atom.n)
         i === nothing && continue
         ax = c.s.tiling[i]
         ax.axes == [atom.n] || return nothing
@@ -312,14 +322,14 @@ function block_read(k, c::Context, a::Indirect, @nospecialize(indices), coeffici
     axes, lanes = Int[], false
     for e in a.index, (atom, _) in e.terms
         atom isa Var || return nothing
-        i = findfirst(ax -> atom.n in ax.axes, c.s.tiling)
+        i = tile_axis_of(c, atom.n)
         i === nothing && continue
         c.s.tiling[i].reduced && return nothing
         i in axes || push!(axes, i)
         lanes |= c.s.tiling[i].tile > 1
     end
     if !lanes
-        flat = argument!(k, ArgSpec(a.value, 0, (storage_length(c.g.values[a.value]),), (1,)))
+        flat = argument!(k, flat_spec(c, a.value))
         at = block_scalar(c, address(c.g.values[a.value], a.index, Domain(c.g.domain)), indices)
         return :(Int32($flat[Int32(1) + $at]))
     end
