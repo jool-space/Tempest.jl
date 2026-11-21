@@ -134,8 +134,8 @@ mutable struct Tape
     adjoints::IdDict{Any, Int}
 end
 
-Tape() = Tape(Node[], BitSet(), Int[], 0, Any[], true, IdDict{Any, Int}())
-Tape(nodes::Vector{Node}) = Tape(nodes, BitSet(), Int[], 0, Any[], true, IdDict{Any, Int}())
+Tape() = Tape(Node[])
+Tape(nodes::Vector{Node}) = Tape(nodes, BitSet())
 Tape(nodes::Vector{Node}, backward::BitSet) = Tape(nodes, backward, Int[], 0, Any[], true, IdDict{Any, Int}())
 
 function record!(tape::Tape, @nospecialize(op), @nospecialize(inputs), @nospecialize(dims), @nospecialize(T); scalar = false)
