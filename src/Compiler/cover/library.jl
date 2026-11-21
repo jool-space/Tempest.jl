@@ -27,6 +27,10 @@ Base.getindex(::Shape, i...) = throw(ArgumentError("a template's argument has no
 # The axis names of a template, each once, in the order its inputs name them.
 axis_names(t::Template) = Tuple(unique(n for axes in values(t.inputs) for n in axes))
 
+# The extents a template is traced at to tell its group apart: a distinct one
+# for each of its axes.
+probe_extents(t::Template) = NamedTuple{axis_names(t)}(PROBE_EXTENTS[1:length(axis_names(t))])
+
 # The rewrites a target permits, as a template is traced for it: none, those
 # of the online softmax, or those and a backward reading a forward's sums
 # rounded (see `CUDATarget`).
@@ -48,19 +52,24 @@ function template_group(t::Template, rewrites::Symbol, types, extents)
     for (v, val) in enumerate(p.graph.values)
         val.definition isa Input && (inputs[val.definition.argument] = v)
     end
-    # Each result reads a member over the result's shape, the axes of extent
-    # one left out and the others in order.
     outputs = Int[]
     for o in p.graph.results
-        o isa Read && o.value in members(g) || return nothing
-        vars = [e.terms[1].first.n for e in o.index if !isconstant(e) && length(e.terms) == 1 && e.terms[1].second == 1 && e.terms[1].first isa Var]
-        all(e -> isconstant(e) ? e.constant == 0 : length(e.terms) == 1, o.index) && issorted(vars; lt = <=) &&
-            length(vars) == count(>(1), p.graph.values[o.value].dims) || return nothing
+        o isa Read && o.value in members(g) && reads_in_shape(o.index, p.graph.values[o.value].dims) || return nothing
         push!(outputs, o.value)
     end
     length(outputs) == length(t.outputs) && allunique(outputs) && all(>(0), inputs) || return nothing
     (; group = g, inputs, outputs)
 end
+
+# Whether an index reads a value over its shape: the axes of extent one left
+# out and the others in order.
+function reads_in_shape(index, dims)
+    variables = [e.terms[1].first.n for e in index if is_plain_variable(e)]
+    all(e -> isconstant(e) ? e.constant == 0 : length(e.terms) == 1, index) &&
+        issorted(variables; lt = <=) && length(variables) == count(>(1), dims)
+end
+
+is_plain_variable(e::Affine) = length(e.terms) == 1 && e.terms[1].second == 1 && e.terms[1].first isa Var
 
 # A template's group, traced: by the template, with its code's definitions
 # where no package's (see `definitions`).
@@ -81,8 +90,7 @@ function probe_group(t::Template, rewrites)
     asked = session()
     found = get(PROBE_GROUPS, key, missing)
     found === missing || return found
-    probe = NamedTuple{axis_names(t)}(PROBE_EXTENTS[1:length(axis_names(t))])
-    get!(PROBE_GROUPS, key, cached_template_group(t, rewrites, ntuple(_ -> Float32, length(t.inputs)), probe), asked)
+    get!(PROBE_GROUPS, key, cached_template_group(t, rewrites, ntuple(_ -> Float32, length(t.inputs)), probe_extents(t)), asked)
 end
 
 function cached_template_group(t::Template, rewrites, types, extents)
@@ -293,7 +301,7 @@ end
 function template_axes(index, dims)
     axes = map(index, dims) do e, n
         n == 1 && return 0
-        e.constant == 0 && length(e.terms) == 1 && e.terms[1].second == 1 && e.terms[1].first isa Var || return nothing
+        e.constant == 0 && is_plain_variable(e) || return nothing
         e.terms[1].first.n
     end
     any(isnothing, axes) || !allunique(filter(!iszero, collect(axes))) ? nothing : axes
@@ -448,7 +456,7 @@ group stands for it. More than one when axes of the template are used alike.
 """
 function match_template(t::Template, k, target, g::GroupView)
     rewrites = rewrite_policy(target)
-    probe = NamedTuple{axis_names(t)}(PROBE_EXTENTS[1:length(axis_names(t))])
+    probe = probe_extents(t)
     # Told apart from the template traced in Float32 before it is traced at
     # the group's types, which are numbers.
     shape = probe_group(t, rewrites)
@@ -606,15 +614,15 @@ function Implement.candidates(l::Library, target, p::Plan)
     propose!(sets, stored) = (q = Candidate(sets, stored); q in found || push!(found, q))
     for g in group_views(p)
         g.kind === :reduction || continue
-        alike = Dict{Any, Vector{Int}}()
+        folds_alike = Dict{Any, Vector{Int}}()
         for r in g.reductions
             m = stored_for(r)
             m === nothing && continue
             length(members(g)) > 1 || !isempty(last(m)) || continue
             propose!([[r]], last(m))
-            push!(get!(() -> Int[], alike, m), r)
+            push!(get!(() -> Int[], folds_alike, m), r)
         end
-        for ((_, stored), rs) in alike
+        for ((_, stored), rs) in folds_alike
             length(rs) > 1 && propose!([sort(rs)], stored)
         end
         roots = [g.terms[m] for m in members(g) if haskey(g.terms, m)]
@@ -657,9 +665,11 @@ function factors_stored(term::Term, graph, stored, operand::Operand)
     factors_stored!(found, term, graph, stored, operand) ? unique!(found) : nothing
 end
 
+reads_unstored(stored, o) = o isa Read && !stored[o.value]
+
 # A map of `graph` that converts a value the plan does not store.
 function conversion(graph, stored, o)
-    o isa Read && !stored[o.value] || return false
+    reads_unstored(stored, o) || return false
     d = graph.values[o.value].definition
     d isa Pointwise && d.f isa Cast
 end
@@ -672,7 +682,7 @@ function factors_stored!(found, t::Term, graph, stored, o::Operand)
     while conversion(graph, stored, o)
         o = only(graph.values[o.value].definition.operands)
     end
-    o isa Read && !stored[o.value] || return false
+    reads_unstored(stored, o) || return false
     d = graph.values[o.value].definition
     d isa Pointwise && isequal(d.f, t.f) && length(d.operands) == length(t.args) || return false
     n = length(found)
@@ -689,7 +699,7 @@ end
 # is narrowest; a fold recomputed, or no read, is no factor.
 function factor!(found, graph, stored, o)
     chain = Int[]
-    while o isa Read && !stored[o.value]
+    while reads_unstored(stored, o)
         push!(chain, o.value)
         conversion(graph, stored, o) || break
         o = only(graph.values[o.value].definition.operands)
