@@ -54,6 +54,20 @@ function two_shapes(a1)
     r
 end
 
+# Seed 7093 (loop), as shrunk.
+function softmax_gates(xs, a1, a2, U)
+    s1 = a1
+    s2 = a2
+    for t in 1:2
+        x = xs[:, :, t]
+        z1 = exp.((U * x) .- maximum((U * x); dims = 1))
+        z2 = exp.(z1 .- maximum(z1; dims = 1))
+        z3 = exp.(z2 .- maximum(z2; dims = 1))
+        s1, s2 = 0.5 .* s1 .+ 0.5 .* tanh.(z2), σ.(z3) .* s2 .+ (1 .- σ.(z3)) .* tanh.(z3)
+    end
+    sum(s2) * 0.3
+end
+
 @testset "found by the randomized checker" begin
     # Seeds 106 and 234 (loop), on the CPU: refused by name, "a recurrence
     # whose step scans, scatters or writes is not supported yet", a scan in
@@ -85,5 +99,33 @@ end
     @testset "a recurrence whose states differ in shape prepares" begin
         a = 0.5 .* randn(Xoshiro(6452029139), 2)
         @test_broken runs(two_shapes, a) && prepared(two_shapes, a) ≈ two_shapes(a)
+    end
+    # Seed 7093 (loop), on the CPU, every plan verified: the gradient
+    # prepared with some of its sums riding its recurrences' steps (check.jl's
+    # stage grad_ride, its subset drawn from the seed) is an invalid plan,
+    # "invariant 3: %116 Float64(3,), which %174 Float64(3, 2) reads at each
+    # step of kernel 8 (recurrence over (3, 3, 3, 3, 3, 2)), is owned by
+    # kernel 8", on main at cf7554e as on riders-landing at bd6f691, as
+    # drawn; there the gradient planned without rides or recomputing its
+    # folds, and the forward with rides, are right. What is known: the value the rider reads at each
+    # step is a member of the recurrence's own kernel, which `verify` holds to
+    # be no value a rider reads between it and the cycle, the steps computing
+    # those with it. Whether the plan or the invariant is wrong is not known:
+    # a value two riders read between them and the cycle, one taken as a
+    # member, would read so; the ride the checker drew is not known either,
+    # so each sum riding alone and all together are tried.
+    @testset "a gradient with sums riding its recurrence's steps verifies" begin
+        args = (1.0 .* randn(Xoshiro(7093031841), 2, 1, 2), 0.5 .* randn(Xoshiro(7093031062), 3, 1),
+            0.5 .* randn(Xoshiro(7093031063), 3, 1), 0.2886751345948129 .* randn(Xoshiro(7093021581), 3, 2))
+        q = C.trace((xs...) -> T.withgradient(softmax_gates, xs...), args...)
+        sums = C.riding_values(C.prepare(q, args...).plan)
+        verifies(ride) = try
+            C.prepare(q, args...; ride, verify = true)
+            true
+        catch
+            false
+        end
+        @test !isempty(sums)
+        @test_broken all(r -> verifies([r]), sums) && verifies(sums)
     end
 end
