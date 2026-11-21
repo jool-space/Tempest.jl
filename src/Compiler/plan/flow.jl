@@ -19,6 +19,9 @@ function edge!(f::Flow, u, v, c)
     nothing
 end
 
+# The edge paired with `e`, running the other way.
+paired_edge(e) = isodd(e) ? e + 1 : e - 1
+
 function levels(f::Flow, s)
     level = fill(-1, length(f.adjacent))
     level[s] = 0
@@ -43,7 +46,7 @@ function augment!(f::Flow, u, t, limit, level, next)
             pushed = augment!(f, v, t, min(limit, f.capacity[e]), level, next)
             if pushed > 0
                 f.capacity[e] -= pushed
-                f.capacity[isodd(e) ? e + 1 : e - 1] += pushed
+                f.capacity[paired_edge(e)] += pushed
                 return pushed
             end
         end
@@ -96,7 +99,7 @@ function reaching(f::Flow, t)
         u = pop!(stack)
         for e in f.adjacent[u]
             w = f.to[e]
-            f.capacity[isodd(e) ? e + 1 : e - 1] > 0 && !seen[w] || continue
+            f.capacity[paired_edge(e)] > 0 && !seen[w] || continue
             seen[w] = true
             push!(stack, w)
         end
