@@ -116,7 +116,7 @@ end
 Noted(table::Dict{String, Float64} = Dict{String, Float64}()) = Noted(table, Set{String}(), Ref(false), ReentrantLock())
 
 # The value under `key`, or nothing, the key noted.
-noted(t::Noted, key) = @lock t.lock (push!(t.read, key); get(t.table, key, nothing))
+noted(t::Noted, key::String) = @lock t.lock (push!(t.read, key); get(t.table, key, nothing))
 
 Base.haskey(t::Noted, key) = noted(t, key) !== nothing
 Base.getindex(t::Noted, key) = (value = noted(t, key); value === nothing ? throw(KeyError(key)) : value)
