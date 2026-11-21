@@ -463,6 +463,8 @@ fill_out(a::ValueAccess, @nospecialize(dims), d) = ValueAccess(a.value, substitu
 fill_out(a::LiteralAccess, @nospecialize(dims), d) = a
 fill_out(a::IndexAccess, @nospecialize(dims), d) = IndexAccess(substitute(a.expr, broadcast_index(dims), d), a.eltype)
 
+indexed_by_positions(op) = !any(i -> i isa IndexInput, op.indices)
+
 # A scatter or a write by integers and ranges places its input: each element
 # lands at one position, and every other position is `otherwise`, zero or the
 # contents written over. At each position, a select between the input, read
@@ -481,14 +483,13 @@ function placement!(value!, indices, input, otherwise, n, d)
             n.dims[k] == 1 || condition!(==, i[k], s - 1)
             continue
         end
-        # The distance from the range's first position, along its step.
-        a = abs(step(s))
-        o = step(s) > 0 ? add(i[k], 1 - Int(first(s)), d) : add(scale(i[k], -1), Int(first(s)) - 1, d)
-        push!(source, fmod(fdiv(o, a, d), length(s), d))
-        lo, hi = affine_range(o, d)
-        lo < 0 && condition!(>=, o, 0)
-        hi > (length(s) - 1) * a && condition!(<=, o, (length(s) - 1) * a)
-        a > 1 && condition!(==, fmod(o, a, d), 0)
+        stride = abs(step(s))
+        distance = step(s) > 0 ? add(i[k], 1 - Int(first(s)), d) : add(scale(i[k], -1), Int(first(s)) - 1, d)
+        push!(source, fmod(fdiv(distance, stride, d), length(s), d))
+        lo, hi = affine_range(distance, d)
+        lo < 0 && condition!(>=, distance, 0)
+        hi > (length(s) - 1) * stride && condition!(<=, distance, (length(s) - 1) * stride)
+        stride > 1 && condition!(==, fmod(distance, stride, d), 0)
     end
     placed = compose(input, Tuple(source), d)
     isempty(conditions) && return placed
@@ -511,8 +512,9 @@ function keyed_elements(indices, k, inputs, input_dims, n, values)
     index, iteration = narrowing(dims, wide_axes(dims))
     key = substituted(layout_index(Select(indices), dims, n.dims, d, held), index, iteration)
     elements = narrow(operand(inputs[k], dims, d), (index, iteration))
-    if elements isa Read && values[elements.value].dims != iteration.extents &&
-       reads_storage(values[elements.value], elements.index, iteration.extents)
+    in_storage_order = elements isa Read && values[elements.value].dims != iteration.extents &&
+                       reads_storage(values[elements.value], elements.index, iteration.extents)
+    if in_storage_order
         own = Domain(values[elements.value].dims)
         at = delinearize(linear_index(own.extents, own), iteration.extents, own)
         key = substituted(key, at, own)
@@ -600,16 +602,18 @@ function index_arithmetic(f, inputs, input_dims, n, d)
     all(a -> a isa IndexAccess || a isa LiteralAccess && a.value isa Integer, inputs) || return nothing
     es = map((a, dims) -> a isa LiteralAccess ? constant(Int(a.value)) : substitute(a.expr, broadcast_index(dims), d), inputs, input_dims)
     binary = length(es) == 2
+    scaling = f === (*) && binary && (isconstant(es[1]) || isconstant(es[2]))
+    dividing = f in (fld, mod, div, rem) && binary && isconstant(es[2]) && es[2].constant > 0 &&
+               (f in (fld, mod) || affine_range(es[1], d)[1] >= 0)
     e = if f === (+) && binary
         add(es[1], es[2], d)
     elseif f === (-) && binary
         add(es[1], mul(es[2], -1, d), d)
     elseif f === (-) && length(es) == 1
         mul(es[1], -1, d)
-    elseif f === (*) && binary && (isconstant(es[1]) || isconstant(es[2]))
+    elseif scaling
         isconstant(es[1]) ? mul(es[2], es[1].constant, d) : mul(es[1], es[2].constant, d)
-    elseif f in (fld, mod, div, rem) && binary && isconstant(es[2]) && es[2].constant > 0 &&
-           (f in (fld, mod) || affine_range(es[1], d)[1] >= 0)
+    elseif dividing
         f in (fld, div) ? fdiv(es[1], es[2].constant, d) : fmod(es[1], es[2].constant, d)
     elseif f isa Cast && length(es) == 1
         es[1]
@@ -628,13 +632,16 @@ end
 # `x / 8` and `x * 0.125` are one value.
 function map_definition(f, operands, T)
     if f === (/) && T <: Union{Base.IEEEFloat, BFloat16} && length(operands) == 2 && operands[2] isa Literal && operands[2].value isa Real
-        c = T(operands[2].value)
-        r = inv(c)
-        c == operands[2].value && isfinite(r) && !iszero(r) && abs(significand(c)) == 1 && abs(significand(r)) == 1 &&
-            return Pointwise(*, (operands[1], Literal(r)))
+        divisor = T(operands[2].value)
+        reciprocal = inv(divisor)
+        exact = divisor == operands[2].value && isfinite(reciprocal) && !iszero(reciprocal) &&
+                is_power_of_two(divisor) && is_power_of_two(reciprocal)
+        exact && return Pointwise(*, (operands[1], Literal(reciprocal)))
     end
     Pointwise(f, operands)
 end
+
+is_power_of_two(x) = abs(significand(x)) == 1
 
 # Recurrences: each loop's step spliced into the program, every node of the
 # step over its own shape and a last axis of the steps, as JAX batches a
@@ -722,29 +729,7 @@ function splice_step!(nodes, body::LoopBody, inputs)
         moved = emit!(Select((whole..., body.reverse ? (2:steps) : (1:(steps - 1)))), (next,), (dims..., steps - 1), n.eltype)
         at[a] = emit!(Update((whole..., body.reverse ? (1:(steps - 1)) : (2:steps))), (held, moved), (dims..., steps), n.eltype)
     end
-    # Each node once what it reads is: a shifted state's next value before it.
-    order = Int[]
-    placed = falses(length(step.nodes))
-    for root in eachindex(step.nodes)
-        pending = [(root, false)]
-        while !isempty(pending)
-            id, ready = pop!(pending)
-            placed[id] && continue
-            k = findfirst(==(id), step.arguments)
-            if ready
-                placed[id] = true
-                push!(order, id)
-                continue
-            end
-            push!(pending, (id, true))
-            if k !== nothing && k <= nstate && shifted[k]
-                push!(pending, (step.results[body.carried[k]], false))
-            elseif k === nothing
-                foreach(i -> placed[i] || push!(pending, (i, false)), reverse(step.nodes[id].inputs))
-            end
-        end
-    end
-    for id in order
+    for id in emission_order(body, shifted)
         n = step.nodes[id]
         if n.op isa Argument
             k = findfirst(==(id), step.arguments)
@@ -757,7 +742,7 @@ function splice_step!(nodes, body::LoopBody, inputs)
         # alike, the steps an axis more, as a range does: it is read as the
         # loop is given it. One a step computes indexes each step's slice by
         # its own slice (see `batched_indexing!`).
-        indexing = op isa Union{Select, Scatter, Update} ? [i.input for i in op.indices if i isa IndexInput] : Int[]
+        indexing = indexing_inputs(op)
         ins = map((i, j) -> j in indexing && haskey(captured, n.inputs[j]) ? captured[n.inputs[j]] : i, ins, ntuple(identity, length(ins)))
         computed = filter(j -> !haskey(captured, n.inputs[j]), indexing)
         at[id] = if !isempty(computed)
@@ -784,16 +769,7 @@ function splice_step!(nodes, body::LoopBody, inputs)
             throw(ArgumentError("a $(op_name(op)) in a recurrence's step is not supported yet"))
         end
     end
-    # Nodes lowering makes one value: one operation on alike inputs, each
-    # state its own.
-    alike = collect(eachindex(nodes))
-    if length(carries) > 1
-        table = Dict{Key, Int}()
-        for (i, nd) in enumerate(nodes)
-            (nd.op isa Carry || isempty(nd.inputs) && !(nd.op isa Constant)) && continue
-            alike[i] = get!(table, Key((nd.op, map(j -> alike[j], nd.inputs), nd.dims, nd.eltype, nd.scalar)), i)
-        end
-    end
+    alike = lowered_alike(nodes, carries)
     taken = Set{Int}()
     for (k, c) in sort!(collect(carries))
         n = nodes[c]
@@ -802,14 +778,59 @@ function splice_step!(nodes, body::LoopBody, inputs)
         # x)`, is carried from a copy of it: a value of its own, as each
         # state's next one is; so is a state whose next value another's is,
         # `s1, s2 = tanh.(z), tanh.(z)`.
-        if nodes[next].op isa Carry || alike[next] in taken
-            one_ = (push!(nodes, Node(Constant(one(n.eltype)), (), (), n.eltype, true)); length(nodes))
-            next = emit!(Map(*), (next, one_), n.dims, n.eltype)
+        next_is_shared = nodes[next].op isa Carry || alike[next] in taken
+        if next_is_shared
+            unit = (push!(nodes, Node(Constant(one(n.eltype)), (), (), n.eltype, true)); length(nodes))
+            next = emit!(Map(*), (next, unit), n.dims, n.eltype)
         end
         push!(taken, get(alike, next, next))
         nodes[c] = Node(Carry(next, body.reverse), n.inputs, n.dims, n.eltype, n.scalar)
     end
     [at[r] for r in step.results]
+end
+
+# The step's nodes in an order that has each after what it reads: a shifted
+# state's next value before it, which it reads at one step back.
+function emission_order(body::LoopBody, shifted)
+    step, nstate = body.program, length(body.carried)
+    order = Int[]
+    placed = falses(length(step.nodes))
+    for root in eachindex(step.nodes)
+        pending = [(root, false)]
+        while !isempty(pending)
+            id, ready = pop!(pending)
+            placed[id] && continue
+            k = findfirst(==(id), step.arguments)
+            if ready
+                placed[id] = true
+                push!(order, id)
+                continue
+            end
+            push!(pending, (id, true))
+            if k !== nothing && k <= nstate && shifted[k]
+                push!(pending, (step.results[body.carried[k]], false))
+            elseif k === nothing
+                foreach(i -> placed[i] || push!(pending, (i, false)), reverse(step.nodes[id].inputs))
+            end
+        end
+    end
+    order
+end
+
+# The inputs of a selection, scatter or write that are arrays of indices.
+indexing_inputs(op) = op isa Union{Select, Scatter, Update} ? [i.input for i in op.indices if i isa IndexInput] : Int[]
+
+# Nodes lowering makes one value: one operation on alike inputs, each state
+# its own. Where there is one state, no two nodes are alike.
+function lowered_alike(nodes, carries)
+    alike = collect(eachindex(nodes))
+    length(carries) > 1 || return alike
+    table = Dict{Key, Int}()
+    for (i, nd) in enumerate(nodes)
+        (nd.op isa Carry || isempty(nd.inputs) && !(nd.op isa Constant)) && continue
+        alike[i] = get!(table, Key((nd.op, map(j -> alike[j], nd.inputs), nd.dims, nd.eltype, nd.scalar)), i)
+    end
+    alike
 end
 
 """
@@ -973,17 +994,13 @@ function lower(p::Program)
         inputs = map(i -> access[i], n.inputs)
         input_dims = map(i -> nodes[i].dims, n.inputs)
         access[id] = if 0 in n.dims
-            # A node of no elements is the array that has none, whatever its
-            # operation, and reads nothing.
             value!(none(n.eltype, n.dims), n)
         elseif op isa Constant && op.value isa AbstractRange
-            # A range is the index itself: `first + step·i`.
             r = op.value
             IndexAccess(add(mul(only(identity_index(n.dims)), Int(step(r)), d), Int(first(r)), d), n.eltype)
         elseif op isa Constant
             op.value isa AbstractArray ? value!(ConstantArray(op.value), n) : LiteralAccess(op.value)
         elseif op isa Map && all(a -> a isa LiteralAccess, inputs)
-            # Constants fold: a map of constants is a constant.
             LiteralAccess(convert(n.eltype, op.f(map(a -> a.value, inputs)...)))
         elseif op isa Map && (arithmetic = index_arithmetic(op.f, inputs, input_dims, n, d)) !== nothing
             arithmetic
@@ -1009,9 +1026,9 @@ function lower(p::Program)
             ValueAccess(length(values), wide_index(n.dims))
         elseif op isa Contract
             contraction!(value!, op, inputs, input_dims, n)
-        elseif op isa Scatter && !any(i -> i isa IndexInput, op.indices)
+        elseif op isa Scatter && indexed_by_positions(op)
             placement!(value!, op.indices, only(inputs), Literal(zero(n.eltype)), n, d)
-        elseif op isa Update && !any(i -> i isa IndexInput, op.indices)
+        elseif op isa Update && indexed_by_positions(op)
             placement!(value!, op.indices, inputs[2], operand(inputs[1], n.dims, d), n, d)
         elseif op isa Update
             written!(value!, op, inputs, input_dims, n, values)
