@@ -44,7 +44,11 @@ function group_stride(e::Affine, axes, domain)
         if n > 1
             c % p == 0 || return nothing
             s = c ÷ p
-            stride === nothing ? (stride = s) : (stride == s || return nothing)
+            if stride === nothing
+                stride = s
+            elseif stride != s
+                return nothing
+            end
         end
         p *= n
     end
