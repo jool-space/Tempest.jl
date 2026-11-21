@@ -758,7 +758,7 @@ end
 function compose_observes(graph::IndexGraph)
     live = live_values(graph)
     users = readers(graph)
-    results = Set(o.value for o in graph.results if o isa Read)
+    results = result_value_set(graph)
     known = Dict{Int, Union{Nothing, Int}}()
     first(rebuild(graph) do b, id
         v = graph.values[id]

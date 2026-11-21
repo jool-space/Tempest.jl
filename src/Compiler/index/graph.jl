@@ -309,6 +309,9 @@ function recurrence_regions(graph::IndexGraph)
     spans
 end
 
+# The values the results read.
+result_value_set(graph::IndexGraph) = Set(o.value for o in graph.results if o isa Read)
+
 function readers(graph::IndexGraph)
     users = [Int[] for _ in graph.values]
     for (id, v) in enumerate(graph.values)

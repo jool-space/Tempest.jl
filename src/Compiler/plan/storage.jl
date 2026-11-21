@@ -73,9 +73,6 @@ function storage(p::Plan, replaces = Pair{Int, Int}[]; in_place = k -> true, sec
         writes.overwrites, placed.reused)
 end
 
-# The values the results read.
-result_value_set(graph) = Set(o.value for o in graph.results if o isa Read)
-
 # What kernels of `p` write over storage they or others read, kernel `k`
 # reading the values `reads[k]`, and the needs that order them so: each
 # kernel's stream, the kernels each needs, the results written into the
