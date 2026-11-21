@@ -59,7 +59,7 @@ function trial(f, kinds, R)
         push!(args, y)
     end
     y = over_tiles(f, args)
-    R === Bool && (y = :(convert($(ct.Tile){Int32}, $y)))
+    R === Bool && (y = converted_tile(Int32, y))
     source = :(function (out, $(params...))
         $(body...)
         $(ct.store)(out; index = Int32(1), tile = $y)
