@@ -351,18 +351,20 @@ end
 # The session's references: each shape's outputs of the program untraced,
 # computed where they are not kept already, in a process of their own before
 # the session's, and kept in TEMPEST_CORPUS_REFERENCES, in the directory of
-# the program's reference key (session/call.jl's `reference_key`), which the
-# process names.
+# the program's reference key (session/call.jl's `reference_key`). The key
+# needs the program's `reads`, which only the session's environment loads,
+# so the process computes it, and writes the directory to the file it is
+# given (`.where` beside its log), which the runs then read.
 function references!(program, shapes, directory)
     kept = mkpath(get(ENV, "TEMPEST_CORPUS_REFERENCES", joinpath(directory, "references")))
     log = joinpath(directory, "logs", "$(program_name(program))-references-$(stamp()).log")
+    where = replace(log, r"\.log$" => ".where")
     println("references of $(program_name(program)) at $(join(shapes, ", ")): ", log)
-    cmd = `$(Base.julia_cmd()) --startup-file=no --project=$(joinpath(HERE, "session")) $(joinpath(HERE, "run.jl")) --reference $kept $program $shapes`
+    cmd = `$(Base.julia_cmd()) --startup-file=no --project=$(joinpath(HERE, "session")) $(joinpath(HERE, "run.jl")) --reference $kept $where $program $shapes`
     status = open(io -> run(pipeline(ignorestatus(cmd); stdout = io, stderr = io)), log, "w").exitcode
     status == 0 || error("the references of $program failed (exit $status); see $log")
-    named = filter(l -> startswith(l, "references in "), readlines(log))
-    isempty(named) && error("the references of $program name no directory; see $log")
-    last(named)[(length("references in ") + 1):end]
+    isfile(where) || error("the references of $program name no directory; see $log")
+    read(where, String)
 end
 
 function challengers(program, shape, directory)
@@ -461,9 +463,9 @@ end
 # The references of a program at shapes: its outputs untraced on the host,
 # its arrays widened and as given (`untraced_outputs`, session/call.jl),
 # where they are not kept already in the directory of its reference key,
-# which it names last.
+# which it writes to the file `where` last.
 function reference_worker(args)
-    kept, program, shapes = args[1], args[2], args[3:end]
+    kept, where, program, shapes = args[1], args[2], args[3], args[4:end]
     m = session_module(program)
     at = mkpath(joinpath(kept, "$(program_name(program))-$(Base.invokelatest(() -> m.reference_key(program_file(program))))"))
     for shape in shapes
@@ -473,7 +475,7 @@ function reference_worker(args)
         Base.invokelatest(() -> m.reference!(path, exact, lost))
         println("reference of $(program_name(program)) at $shape in ", round(seconds; digits = 1), " s")
     end
-    println("references in ", at)
+    write(where, at)
 end
 
 # A program is a corpus file's name or the path of a file elsewhere: its file,
