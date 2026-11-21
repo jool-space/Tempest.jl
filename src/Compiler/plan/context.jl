@@ -34,7 +34,7 @@ abstract type Forming end
 function ancestors(graph)
     n = length(graph.values)
     up = [falses(n) for _ in 1:n]
-    carried = Tuple{Int, Int}[(c, v.definition.from.value) for (c, v) in enumerate(graph.values) if v.definition isa Carried && v.definition.from isa Read]
+    carried = carried_pairs(graph)
     grown = true
     while grown
         grown = false
