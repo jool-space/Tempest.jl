@@ -1,13 +1,13 @@
 # Writes into traced arrays, as functional updates. Any traced array may be
 # written: each write records the array's new contents as a node and moves the
-# array, with every array sharing its memory, to it. Later reads see the latest contents; reads before a write keep
-# what they read. A write of part of an array is an `Update`: the old contents
-# with the values written at the positions a selection by integers, ranges and
-# arrays of integers, traced or not, names. So the program states which
-# elements each write replaces, and its derivative masks the old contents and
-# selects the values written. Where several land at one position, one of them
-# does, unspecified which, as in JAX.
-#
+# array, with every array sharing its memory, to it. Later reads see the
+# latest contents; reads before a write keep what they read. A write of part
+# of an array is an `Update`: the old contents with the values written at the
+# positions a selection by integers, ranges and arrays of integers, traced or
+# not, names. So the program states which elements each write replaces, and
+# its derivative masks the old contents and selects the values written. Where
+# several land at one position, one of them does, unspecified which, as in
+# JAX.
 #
 # A write into an input, or into a view, reshape or transpose of one, is a
 # write into the caller's array: the input's contents when the program ends
@@ -84,15 +84,14 @@ function joined_write(tape::Tape, x::Int, indices, arrays, values::Int, j, posit
     nodes = tape.nodes
     A, T, P = nodes[x].dims, nodes[x].eltype, length(positions)
     stepwise(k) = indices[k] isa IndexInput && last(arrays(indices[k].input))
-    # Each index's axes among a step's values, in order.
-    function extent(k)
+    function block_of(k)
         i = indices[k]
         i isa Integer && return ()
         i isa IndexInput || return (length(i),)
         id = first(arrays(i.input))
         stepwise(k) ? nodes[id].dims[1:(end - 1)] : nodes[id].dims
     end
-    blocks = [extent(k) for k in eachindex(indices)]
+    blocks = [block_of(k) for k in eachindex(indices)]
     a, b = extrema([j; filter(stepwise, eachindex(indices))])
     inner = Tuple(Iterators.flatten(blocks[a:b]))
     # The values in the order of the axes the write's index along them
@@ -110,10 +109,9 @@ function joined_write(tape::Tape, x::Int, indices, arrays, values::Int, j, posit
     renumbered(i) = i isa IndexInput ? (push!(others, first(arrays(i.input))); IndexInput(1 + length(others))) : i
     head = map(renumbered, indices[1:(a - 1)])
     tail = map(renumbered, indices[(b + 1):end])
-    # Where only `j` differs and the steps' positions follow one another,
-    # the write is of their range.
+    only_one_differs = a == b
     following = all(r -> r isa Integer || step(r) == 1, positions) && all(s -> first(positions[s + 1]) == last(positions[s]) + 1, 1:(P - 1))
-    if a == b && following
+    if only_one_differs && following
         return update(TracedArray(tape, x), (head..., first(first(positions)):last(last(positions)), tail...), others, values)
     end
     # Else of the axes from `a` to `b` merged, by the linear index of each
