@@ -261,23 +261,19 @@ end
 
 # Whether a comparison of two positions holds at every one, or at none, where
 # the first less the second ranges from `lo` to `hi`.
-function holds_throughout(f, lo, hi)
-    f === (<) && return hi < 0
-    f === (<=) && return hi <= 0
-    f === (>) && return lo > 0
-    f === (>=) && return lo >= 0
-    f === (==) && return lo == hi == 0
-    fails_throughout(==, lo, hi)
-end
+holds_throughout(::typeof(<), lo, hi) = hi < 0
+holds_throughout(::typeof(<=), lo, hi) = hi <= 0
+holds_throughout(::typeof(>), lo, hi) = lo > 0
+holds_throughout(::typeof(>=), lo, hi) = lo >= 0
+holds_throughout(::typeof(==), lo, hi) = lo == hi == 0
+holds_throughout(::typeof(!=), lo, hi) = fails_throughout(==, lo, hi)
 
-function fails_throughout(f, lo, hi)
-    f === (<) && return lo >= 0
-    f === (<=) && return lo > 0
-    f === (>) && return hi <= 0
-    f === (>=) && return hi < 0
-    f === (==) && return lo > 0 || hi < 0
-    holds_throughout(==, lo, hi)
-end
+fails_throughout(::typeof(<), lo, hi) = lo >= 0
+fails_throughout(::typeof(<=), lo, hi) = lo > 0
+fails_throughout(::typeof(>), lo, hi) = hi <= 0
+fails_throughout(::typeof(>=), lo, hi) = hi < 0
+fails_throughout(::typeof(==), lo, hi) = lo > 0 || hi < 0
+fails_throughout(::typeof(!=), lo, hi) = holds_throughout(==, lo, hi)
 
 # A position compared, as a formula over `d`: one of an integer type its
 # range fits, so that the comparison in that type is the formulas'.
