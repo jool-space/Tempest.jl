@@ -84,6 +84,13 @@ writes_apart(nodes, k, p) = nodes[k].op isa Update && slid(nodes[k].op, nodes[k 
 # a kernel a step.
 shifts(nodes, k, p) = nodes[k].op isa Select && nodes[k].inputs != nodes[k - p].inputs
 
+# Whether node `id` of a window's first step is the same operation at every
+# step, or one that slides from the first step to the second: a selection, or
+# a write. Whether it slides evenly is asked where it is used (`scans`,
+# `written`).
+repeats_or_slides(nodes, id, p, periods) =
+    slid(nodes[id].op, nodes[id + p].op) !== nothing || all(k -> same_ops(nodes[id + k * p].op, nodes[id].op), 1:(periods - 1))
+
 # What an operation shares with every operation alike it (see `alike_ops`):
 # itself, but a constant's value, which may be another array of equal
 # elements, and a selection's integers, of which one may slide.
@@ -267,6 +274,8 @@ struct Written
     step::Int
 end
 
+written_at(writes, offset) = any(write -> write.offset == offset, writes)
+
 """
     written(nodes, reads, w0, p, periods, x, y, wanted, varies) -> Written or nothing
 
@@ -289,7 +298,7 @@ function written(nodes, reads, w0, p, periods, x, y, wanted, varies)
     i = u.op.indices[j]
     d = first((nodes[y + p].op::Update).indices[j]) - first(i)
     all(k -> isequal((nodes[y + k * p].op::Update).indices, Base.setindex(u.op.indices, i .+ k * d, j)), 1:(periods - 1)) || return nothing
-    all(r -> (r - w0) % p + 1 != o || r == y + (periods - 1) * p, wanted) || return nothing
+    all(r -> step_offset(r, w0, p) != o || r == y + (periods - 1) * p, wanted) || return nothing
     # What it writes the step computes; each index array is the same at
     # every step, or one the step computes, as `positions[:, b]` is.
     v = reads[o][2]
@@ -316,6 +325,10 @@ struct StateRead <: StepRead
     start::Int
     offset::Int
 end
+
+# The offset in its step of node `id` of any step of the window of period `p`
+# from `w0`.
+step_offset(id, w0, p) = (id - w0) % p + 1
 
 # The node read at step `s` of the window of period `p` from `w0`.
 read_at(r::OwnRead, w0, p, s) = w0 + (s - 1) * p + r.offset - 1
@@ -403,13 +416,7 @@ function rolled_window(nodes::Vector{Node}, backward, window, required)
     stop = w0 + periods * p - 1
     any(id -> id in backward, w0:stop) && return nothing
     step = w0:(w0 + p - 1)
-    # Each step's nodes are alike the step before's: a selection or a write
-    # that does not slide from the first step to the second is the first's
-    # at every step, where one that slides slides evenly (see below).
-    all(id -> slid(nodes[id].op, nodes[id + p].op) !== nothing || all(k -> same_ops(nodes[id + k * p].op, nodes[id].op), 1:(periods - 1)), step) ||
-        return nothing
-    # And each step reads what the first does (see `step_reads`); the loop is
-    # built from what it reads.
+    all(id -> repeats_or_slides(nodes, id, p, periods), step) || return nothing
     reads = step_reads(nodes, w0, p, periods)
     reads === nothing && return nothing
     # Each step's selection of an array the loop captures, by its offset in
@@ -429,8 +436,6 @@ function rolled_window(nodes::Vector{Node}, backward, window, required)
         all(k -> isequal((nodes[id + k * p].op::Select).indices, Base.setindex(selection, i .+ k * d, j)), 1:(periods - 1)) || return nothing
         scans[o] = (j, i)
     end
-    # The states, by where each starts and its next value, and the captures,
-    # of the nodes the step computes.
     states, captures = Tuple{Int, Int}[], Int[]
     for o in 1:p, r in reads[o]
         haskey(scans, o) && continue
@@ -460,7 +465,7 @@ function rolled_window(nodes::Vector{Node}, backward, window, required)
         w = written(nodes, reads, w0, p, periods, x, y, wanted, varies)
         w === nothing || push!(writes, w)
     end
-    all(o -> !writes_apart(nodes, w0 + p + o - 1, p) || any(w -> w.offset == o, writes), 1:p) || return nothing
+    all(o -> !writes_apart(nodes, w0 + p + o - 1, p) || written_at(writes, o), 1:p) || return nothing
     filter!(st -> !any(w -> w.state == st, writes), states)
     # A state carried is a recurrence, which rolls where it is priced to.
     isempty(states) || window.periods >= ROLLED_PERIODS && window.priced || return nothing
@@ -472,11 +477,10 @@ function rolled_window(nodes::Vector{Node}, backward, window, required)
         x >= w0 && varies[o] && !(o in offsets) && push!(offsets, o)
     end
     for r in sort!(collect(wanted))
-        o = (r - w0) % p + 1
-        varies[o] && !(o in offsets) && !any(w -> w.offset == o, writes) && push!(offsets, o)
+        o = step_offset(r, w0, p)
+        varies[o] && !(o in offsets) && !written_at(writes, o) && push!(offsets, o)
     end
     loops = length(offsets)
-    # The new nodes at the window's places: the invariant nodes, then the loop's.
     place = Dict{Int, Int}()
     foreach(((k, id),) -> place[id] = w0 + k - 1, enumerate(invariant))
     moved(x) = x >= w0 ? place[x] : x
@@ -518,7 +522,8 @@ function rolled_window(nodes::Vector{Node}, backward, window, required)
     # its nodes read, as arguments; a capture only a value computed once
     # reads, or a value computed once nothing in the step reads, is none:
     # the gradient of a loop sums one argument's over the steps.
-    computed = [w0 + o - 1 for o in 1:p if varies[o] && !haskey(scans, o) && !any(w -> w.offset == o, writes)]
+    computed_offsets = [o for o in 1:p if varies[o] && !haskey(scans, o) && !written_at(writes, o)]
+    computed = [w0 + o - 1 for o in computed_offsets]
     # Steps that compute nothing, only select their slices, are no loop's.
     isempty(computed) && isempty(writes) && return nothing
     read = Set(x for id in computed for x in nodes[id].inputs)
@@ -546,8 +551,8 @@ function rolled_window(nodes::Vector{Node}, backward, window, required)
         x >= w0 ? (once[x] = length(body)) : (renumbered[x] = length(body))
     end
     append!(arguments, eachindex(body))
-    for (o, id) in enumerate(step)
-        varies[o] && !haskey(scans, o) && !any(w -> w.offset == o, writes) || continue
+    for o in computed_offsets
+        id = w0 + o - 1
         n = nodes[id]
         inputs = map(r -> body_input(r, w0, varies, renumbered, once, place, held), Tuple(reads[o]))
         push!(body, Node(n.op, inputs, n.dims, n.eltype, n.scalar))
@@ -561,12 +566,10 @@ function rolled_window(nodes::Vector{Node}, backward, window, required)
         n = nodes[w0 + o - 1]
         Node(Loop(loop, k), inputs, n.scalar ? (periods,) : (n.dims..., periods), n.eltype, false)
     end
-    # Each value read after the window: its step's slice of the loop's, or
-    # the node computed once.
     selected = Dict{Int, Node}()
     for r in wanted
-        o = (r - w0) % p + 1
-        any(w -> w.offset == o, writes) && continue
+        o = step_offset(r, w0, p)
+        written_at(writes, o) && continue
         t = (r - w0) ÷ p + 1
         d < 0 && (t = periods - t + 1)
         n = nodes[r]
