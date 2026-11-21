@@ -2,16 +2,17 @@
 # shape, every read through its formula. It checks the lowering against the
 # program interpreter.
 
+# The value an indirect term reads, at the zero-based index it holds.
+gather_from(arrays) = (v, i) -> arrays[v][(i .+ 1)...]
+
 function read_operand(o::Read, x, arrays, graph)
     stored = arrays[o.value]
     graph.values[o.value].scalar && return stored
-    gather = (v, i) -> arrays[v][(i .+ 1)...]
-    stored[map(e -> evaluate_index(e, x, gather) + 1, o.index)...]
+    stored[map(e -> evaluate_index(e, x, gather_from(arrays)) + 1, o.index)...]
 end
 
 read_operand(o::Literal, x, arrays, graph) = o.value
-read_operand(o::IndexOperand{T}, x, arrays, graph) where {T} =
-    T(evaluate_index(o.expr, x, (v, i) -> arrays[v][(i .+ 1)...]))
+read_operand(o::IndexOperand{T}, x, arrays, graph) where {T} = T(evaluate_index(o.expr, x, gather_from(arrays)))
 
 function materialize(o::Operand, dims, arrays, graph; scalar = false)
     scalar && return read_operand(o, (), arrays, graph)
@@ -60,8 +61,11 @@ function evaluate_value(d::Carried, v, arrays, graph, arguments; first = false)
     start, back = d.reverse ? (v.dims[d.axis] - 1, 1) : (0, -1)
     for I in CartesianIndices(v.dims)
         x = Tuple(I) .- 1
-        out[I] = first || x[d.axis] == start ? read_operand(d.init, x, arrays, graph) :
-            read_operand(d.from, Base.setindex(x, x[d.axis] + back, d.axis), arrays, graph)
+        if first || x[d.axis] == start
+            out[I] = read_operand(d.init, x, arrays, graph)
+        else
+            out[I] = read_operand(d.from, Base.setindex(x, x[d.axis] + back, d.axis), arrays, graph)
+        end
     end
     out
 end
@@ -77,7 +81,7 @@ evaluate_value(d::Keyed, v, arrays, graph, arguments) = evaluate_keyed(d.fold, d
 
 function evaluate_keyed(fold::F, d, v, arrays, graph) where {F}
     x = materialize(d.operand, d.iteration, arrays, graph)
-    gather = (w, i) -> arrays[w][(i .+ 1)...]
+    gather = gather_from(arrays)
     states = d.into === nothing ? fill(fold_init(fold, v.eltype), v.dims) :
         map(e -> fold_lift(fold, convert(v.eltype, e)), materialize(d.into, v.dims, arrays, graph))
     for I in CartesianIndices(d.iteration)
