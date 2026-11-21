@@ -209,8 +209,6 @@ function tape_of(@nospecialize(args...))
     error("no traced operand")
 end
 
-# Exact identities: multiplying or dividing by one, adding or subtracting zero.
-# They return an operand unchanged, so equal values stay one node.
 # A plain number, or a handle to a scalar constant: its value; else nothing.
 constant_value(x::Traced) = (op = node(x).op; op isa Constant && op.value isa Number ? op.value : nothing)
 constant_value(x::Number) = x
@@ -218,6 +216,8 @@ constant_value(x) = nothing
 plain(x) = constant_value(x) !== nothing
 one_(x) = plain(x) && isone(constant_value(x))
 zero_(x) = plain(x) && iszero(constant_value(x))
+# Exact identities: multiplying or dividing by one, adding or subtracting zero.
+# They return an operand unchanged, so equal values stay one node.
 neutral(::typeof(*), a, b) = one_(b) ? a : one_(a) ? b : nothing
 neutral(::typeof(/), a, b) = one_(b) ? a : nothing
 neutral(::typeof(+), a, b) = zero_(b) ? a : zero_(a) ? b : nothing
@@ -450,20 +450,23 @@ function trace_broadcast(@nospecialize(f), @nospecialize(args), tape)
     end
     result isa Traced && return stated(f, result, args, tape)
     result isa Number && return Traced(tape, constant!(tape, result))
-    # A tuple of handles is the tuple of its components, each traced.
-    result isa Tuple && all_elements(@nospecialize(r) -> r isa Union{Traced, Number}, result) &&
-        any_element(@nospecialize(r) -> r isa Traced, result) && return record_map(tuple, result...)
+    tuple_of_handles(result) && return record_map(tuple, result...)
     # The function did not run on handles: record it whole, with its arguments
     # that are neither traced nor numbers bound into it.
     result === nothing || resize!(tape.nodes, mark)
     inputs = Any[]
     for k in 1:nfields(args)
         a = getfield(args, k)
-        a isa Union{Traced, Number} && push!(inputs, a)
+        traced_or_number(a) && push!(inputs, a)
     end
-    g = length(inputs) == nfields(args) ? f : Bound(f, map_elements(@nospecialize(a) -> a isa Union{Traced, Number} ? Slot() : fixed(a), args))
+    g = length(inputs) == nfields(args) ? f : Bound(f, map_elements(@nospecialize(a) -> traced_or_number(a) ? Slot() : fixed(a), args))
     record_map(g, inputs...)
 end
+
+traced_or_number(@nospecialize(x)) = x isa Union{Traced, Number}
+
+# A tuple of handles is the tuple of its components, each traced.
+tuple_of_handles(@nospecialize(x)) = x isa Tuple && all_elements(traced_or_number, x) && any_element(@nospecialize(r) -> r isa Traced, x)
 
 """
 `f`, whose derivative its author stated: a map of `f`'s result as the program
@@ -1035,7 +1038,11 @@ is its Cartesian index instead.
 """
 function selection(@nospecialize(x::TracedArray), I)
     I = Base.to_indices(x, map(index_array, Tuple(Iterators.flatten(map(index_components, I)))))
-    length(I) == 1 && only(I) isa Integer && ndims(x) != 1 && return (checkbounds(x, only(I)); (x, Tuple(CartesianIndices(x)[only(I)])))
+    sole_integer = length(I) == 1 && only(I) isa Integer && ndims(x) != 1
+    if sole_integer
+        checkbounds(x, only(I))
+        return x, Tuple(CartesianIndices(x)[only(I)])
+    end
     spans = length(I) == 1 ? [ndims(x)] : Int[index_axes(i) for i in I]
     # Indices past the array's axes or short of them, those axes of extent
     # one, merge nothing.
@@ -1084,13 +1091,8 @@ Base.view(@nospecialize(x::TracedArray), I...) = select(x, I; scalar = false)
 # index they name together, itself an element. A selection by them as arrays
 # would take every combination of their positions.
 function select_elements(@nospecialize(x::TracedArray), I)
-    I = Tuple(Iterators.flatten(map(index_components, I)))
-    linear = first(I)
-    stride = 1
-    for k in 2:length(I)
-        stride *= size(x, k - 1)
-        linear += (I[k] - 1) * stride
-    end
+    components = Tuple(Iterators.flatten(map(index_components, I)))
+    linear = linear_index(components, ntuple(d -> size(x, d), length(components)))
     handle(vec(x)[TracedArray(linear.tape, linear.id)])
 end
 
@@ -1323,15 +1325,7 @@ function traced_loop(@nospecialize(f), @nospecialize(scanned), @nospecialize(ini
     all(k -> size(arrays[k], sliced[k]) == steps, eachindex(arrays)) ||
         throw(DimensionMismatch("accumulate zips slices of different counts: $(map(size, arrays, sliced))"))
     stand_in(dims, T; scalar = false) = record!(tape, Placeholder(), (), dims, T; scalar)
-    # The state's arrays and numbers; a plain one is a constant.
-    states = Any[]
-    for leaf in leaves(init)
-        leaf === nothing && (push!(states, nothing); continue)
-        x = leaf isa Union{TracedArray, Traced} ? leaf : leaf isa Union{Number, AbstractArray{<:Number}} ?
-            constant_handle(tape, leaf) : throw(ArgumentError("accumulate's `init` holds arrays and numbers, got $(typeof(leaf))"))
-        x.tape === tape || throw(ArgumentError("accumulate's `init` was traced by another program"))
-        push!(states, x)
-    end
+    states = state_handles(tape, init)
     start = length(tape.nodes)
     held = Any[x === nothing ? nothing : x isa Traced ? Traced(tape, stand_in((), node(x).eltype; scalar = true)) :
         TracedArray(tape, stand_in(size(x), eltype(x))) for x in states]
@@ -1356,35 +1350,15 @@ function traced_loop(@nospecialize(f), @nospecialize(scanned), @nospecialize(ini
     end
     # A loop with no state, a map, returns what its step does.
     isempty(held) || length(outs) == length(held) || throw(ArgumentError("a step of accumulate returns a result of the structure of `init`"))
-    # The step: what reads a stand-in; the rest stays outside, its values
-    # the step's captures.
-    reads = falses(length(tape.nodes))
     stand_ins = Set{Int}(x.id for x in [held; slices] if x !== nothing)
-    for id in (start + 1):length(tape.nodes)
-        reads[id] = id in stand_ins || any(i -> reads[i], tape.nodes[id].inputs)
-    end
+    reads = reads_stand_in(tape, start, stand_ins)
     body = [id for id in (start + 1):length(tape.nodes) if reads[id] && !(id in stand_ins)]
     captured = sort!(unique([[i for id in body for i in tape.nodes[id].inputs if !reads[i]];
         [o for o in outs if o !== nothing && !reads[o]]]))
-    carried = Int[]
-    for (k, x) in enumerate(held)
-        x === nothing && continue
-        o = outs[k]
-        o === nothing && throw(ArgumentError("a step of accumulate returns `nothing` where `init` holds its state"))
-        n, m = tape.nodes[x.id], tape.nodes[o]
-        (n.dims, n.eltype, n.scalar) == (m.dims, m.eltype, m.scalar) || throw(ArgumentError(
-            "the state accumulate carries changes from $(node_type(n)) to $(node_type(m)); convert it in the step"))
-        push!(carried, k)
-    end
+    carried = carried_states(tape, held, outs)
     # The step's program: its arguments the state, the slices and the captures.
     arguments = [Int[x.id for x in held if x !== nothing]; Int[x.id for x in slices]; captured]
-    renumbered = Dict(id => k for (k, id) in enumerate(arguments))
-    nodes = [Node(Argument(), (), tape.nodes[id].dims, tape.nodes[id].eltype, tape.nodes[id].scalar) for id in arguments]
-    for id in body
-        n = tape.nodes[id]
-        push!(nodes, Node(n.op, map(i -> renumbered[i], n.inputs), n.dims, n.eltype, n.scalar))
-        renumbered[id] = length(nodes)
-    end
+    nodes, renumbered = step_program_nodes(tape, arguments, body)
     results = Int[]
     output_structure = Tuple(map(outs) do o
         o === nothing && return nothing
@@ -1402,6 +1376,59 @@ function traced_loop(@nospecialize(f), @nospecialize(scanned), @nospecialize(ini
     end
     TracedLoop(Any[r === nothing ? nothing : stacked[r] for r in output_structure],
         Bool[r !== nothing && nodes[results[r]].scalar for r in output_structure], result, steps)
+end
+
+# The state's arrays and numbers; a plain one is a constant.
+function state_handles(tape, @nospecialize(init))
+    states = Any[]
+    for leaf in leaves(init)
+        leaf === nothing && (push!(states, nothing); continue)
+        x = leaf isa Union{TracedArray, Traced} ? leaf : leaf isa Union{Number, AbstractArray{<:Number}} ?
+            constant_handle(tape, leaf) : throw(ArgumentError("accumulate's `init` holds arrays and numbers, got $(typeof(leaf))"))
+        x.tape === tape || throw(ArgumentError("accumulate's `init` was traced by another program"))
+        push!(states, x)
+    end
+    states
+end
+
+# Whether each node of the step, which begins after `start`, is one of the
+# `stand_ins` or computed from one. What does is the step; the rest stays
+# outside, its values the step's captures.
+function reads_stand_in(tape, start, stand_ins)
+    reads = falses(length(tape.nodes))
+    for id in (start + 1):length(tape.nodes)
+        reads[id] = id in stand_ins || any(i -> reads[i], tape.nodes[id].inputs)
+    end
+    reads
+end
+
+# The positions in `held` of the states the step carries: those `init` holds,
+# each returned by the step in the dimensions and element type it started in.
+function carried_states(tape, held, outs)
+    carried = Int[]
+    for (k, x) in enumerate(held)
+        x === nothing && continue
+        o = outs[k]
+        o === nothing && throw(ArgumentError("a step of accumulate returns `nothing` where `init` holds its state"))
+        n, m = tape.nodes[x.id], tape.nodes[o]
+        (n.dims, n.eltype, n.scalar) == (m.dims, m.eltype, m.scalar) || throw(ArgumentError(
+            "the state accumulate carries changes from $(node_type(n)) to $(node_type(m)); convert it in the step"))
+        push!(carried, k)
+    end
+    carried
+end
+
+# The nodes of the step's program, its `arguments` first, and where each node
+# of the tape it holds is in them.
+function step_program_nodes(tape, arguments, body)
+    renumbered = Dict(id => k for (k, id) in enumerate(arguments))
+    nodes = [Node(Argument(), (), tape.nodes[id].dims, tape.nodes[id].eltype, tape.nodes[id].scalar) for id in arguments]
+    for id in body
+        n = tape.nodes[id]
+        push!(nodes, Node(n.op, map(i -> renumbered[i], n.inputs), n.dims, n.eltype, n.scalar))
+        renumbered[id] = length(nodes)
+    end
+    nodes, renumbered
 end
 
 """
