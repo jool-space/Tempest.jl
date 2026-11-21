@@ -54,20 +54,6 @@ function two_shapes(a1)
     r
 end
 
-# Seed 7093 (loop), as shrunk.
-function softmax_gates(xs, a1, a2, U)
-    s1 = a1
-    s2 = a2
-    for t in 1:2
-        x = xs[:, :, t]
-        z1 = exp.((U * x) .- maximum((U * x); dims = 1))
-        z2 = exp.(z1 .- maximum(z1; dims = 1))
-        z3 = exp.(z2 .- maximum(z2; dims = 1))
-        s1, s2 = 0.5 .* s1 .+ 0.5 .* tanh.(z2), σ.(z3) .* s2 .+ (1 .- σ.(z3)) .* tanh.(z3)
-    end
-    sum(s2) * 0.3
-end
-
 # Seed 1000074 (loop), as shrunk from its draw before the loops' indexed
 # state joined it.
 function two_gates(xs, a1, a3, W1, U, b1)
@@ -168,34 +154,6 @@ end
         a = 0.5 .* randn(Xoshiro(6452029139), 2)
         @test_broken runs(two_shapes, a) && prepared(two_shapes, a) ≈ two_shapes(a)
     end
-    # Seed 7093 (loop), on the CPU, every plan verified: the gradient
-    # prepared with some of its sums riding its recurrences' steps (check.jl's
-    # stage grad_ride, its subset drawn from the seed) is an invalid plan,
-    # "invariant 3: %116 Float64(3,), which %174 Float64(3, 2) reads at each
-    # step of kernel 8 (recurrence over (3, 3, 3, 3, 3, 2)), is owned by
-    # kernel 8", on main at cf7554e as on riders-landing at bd6f691, as
-    # drawn; there the gradient planned without rides or recomputing its
-    # folds, and the forward with rides, are right. What is known: the value the rider reads at each
-    # step is a member of the recurrence's own kernel, which `verify` holds to
-    # be no value a rider reads between it and the cycle, the steps computing
-    # those with it. Whether the plan or the invariant is wrong is not known:
-    # a value two riders read between them and the cycle, one taken as a
-    # member, would read so; the ride the checker drew is not known either,
-    # so each sum riding alone and all together are tried.
-    @testset "a gradient with sums riding its recurrence's steps verifies" begin
-        args = (1.0 .* randn(Xoshiro(7093031841), 2, 1, 2), 0.5 .* randn(Xoshiro(7093031062), 3, 1),
-            0.5 .* randn(Xoshiro(7093031063), 3, 1), 0.2886751345948129 .* randn(Xoshiro(7093021581), 3, 2))
-        q = C.trace((xs...) -> T.withgradient(softmax_gates, xs...), args...)
-        sums = C.riding_values(C.prepare(q, args...).plan)
-        verifies(ride) = try
-            C.prepare(q, args...; ride, verify = true)
-            true
-        catch
-            false
-        end
-        @test !isempty(sums)
-        @test_broken all(r -> verifies([r]), sums) && verifies(sums)
-    end
     # Seed 1000074 (loop), on the CPU: the gradient prepared with one value
     # riding, a sum of the backward over the steps that reads both
     # recurrences' carried cotangents, is refused, "kernels depend on each
@@ -209,17 +167,22 @@ end
             0.35 .* randn(Xoshiro(1000077009695), 1, 1), 0.29 .* randn(Xoshiro(1000077000524), 1, 1), 0.2 .* randn(Xoshiro(1000077010036), 1))
         @test_broken rides_by(1, gradient(two_gates), args...)
     end
-    # Seed 1000286 (loop) forward, and 1000256 and 1000179 the gradient, on
-    # the CPU (as 7093 of the first vocabulary): two values that may ride,
-    # one of which reads the other between itself and the cycle, prepared
-    # riding together, form a plan the verifier refuses, "invariant 3: %23,
-    # which %25 reads at each step of kernel 3 (recurrence), is owned by
-    # kernel 3", where each rides alone; unverified the plan computes what
-    # eager does. `riding` asks that what a rider reads between it and the
-    # cycle is read by nothing else, and a value riding too is a member the
-    # steps store. What closes it is not known yet: either the verifier lets
-    # a rider read another rider of its group as a member, or a ride makes
-    # the values another rider reads between ride with it, offered as one.
+    # Seed 1000286 (loop) forward, and 1000256, 1000179 and 7093 the
+    # gradient, on the CPU, every plan verified (check.jl's stages fwd_ride
+    # and grad_ride, their subsets drawn from the seed): two values that may
+    # ride, one of which reads the other between itself and the cycle,
+    # prepared riding together, form a plan the verifier refuses,
+    # "invariant 3: %23, which %25 reads at each step of kernel 3
+    # (recurrence), is owned by kernel 3", where each rides alone; unverified
+    # the plan computes what eager does (1000286 and 1000179). Each pair
+    # tried, the shrunk programs fail only so: 1000286 its one pair, 1000256
+    # two of its 91, 7093 two of its 28, `[76, 129]` and `[80, 129]`, where
+    # %129 reads %76 and %80 at each step. `riding` asks that what a rider
+    # reads between it and the cycle is read by nothing else, and a value
+    # riding too is a member the steps store. What closes it is not known
+    # yet: either the verifier lets a rider read another rider of its group
+    # as a member, or a ride makes the values another rider reads between
+    # ride with it, offered as one.
     @testset "two values that ride a recurrence ride it together" begin
         a1, a2 = 0.5 .* randn(Xoshiro(1000289010641), 1, 1), 0.5 .* randn(Xoshiro(1000289010642), 1, 1)
         @test rides_by(1, two_riders, a1, a2)
