@@ -51,14 +51,19 @@ Base.@nospecializeinfer function masked_result(@nospecialize(f), T, @nospecializ
         return x isa Number ? convert(T, x) : x
     end
     any(isnothing, args) && return nothing
-    all(a -> a isa Number, args) && return f isa Cast ? convert(T, only(args)) : f === ifelse ? nothing : f(args...)
+    if all(a -> a isa Number, args)
+        f isa Cast && return convert(T, only(args))
+        f === ifelse && return nothing
+        return f(args...)
+    end
     known = [a for a in args if a isa Number]
     if f === (*)
         any(iszero, known) && return zero(T)
         return all(isfinite, known) ? :finite : nothing
     elseif f === (+)
         infinite = filter(isinf, known)
-        return isempty(infinite) ? :finite : length(infinite) == 1 ? convert(T, only(infinite)) : nothing
+        isempty(infinite) && return :finite
+        return length(infinite) == 1 ? convert(T, only(infinite)) : nothing
     elseif f === (-) && length(args) == 2
         a, b = args
         a isa Number && isinf(a) && return b isa Number && isinf(b) ? nothing : convert(T, a)
@@ -72,5 +77,6 @@ Base.@nospecializeinfer function masked_result(@nospecialize(f), T, @nospecializ
         b = args[2]
         return b isa Number && isfinite(b) && !iszero(b) ? :finite : nothing
     end
-    f in (exp, tanh, abs, abs2, max, min) || f isa Cast ? (all(a -> a === :finite || isfinite(a), args) ? :finite : nothing) : nothing
+    stays_finite = f in (exp, tanh, abs, abs2, max, min) || f isa Cast
+    stays_finite && all(a -> a === :finite || isfinite(a), args) ? :finite : nothing
 end
