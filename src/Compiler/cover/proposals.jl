@@ -149,39 +149,45 @@ function recomputable_folds(graph, kept = Set{Int}(); pinned = Set{Int}())
     for v in eachindex(values)
         d = values[v].definition
         d isa Reduction && !(v in results) && !materialized[v] && !(v in kept) && !(v in pinned) || continue
-        # The folds v reaches through maps, with the index at which each reads v.
-        consumers = Tuple{Int, Tuple{Vararg{Affine}}}[]
-        pending = [(u, v, identity_index(values[v].dims)) for u in unique(users[v])]
-        # Each reader at each index once: maps reading v along many paths,
-        # as a gated update's step reads its state thrice, are as many.
-        seen = Set(pending)
-        ok = true
-        while ok && !isempty(pending)
-            u, w, index = pop!(pending)
-            du = values[u].definition
-            domain = iteration_domain(values[u])
-            for o in reads(du)
-                o.value == w || continue
-                at = substituted(index, o.index, domain)
-                if du isa Reduction
-                    push!(consumers, (u, at))
-                elseif du isa Pointwise && !(u in results) && !materialized[u]
-                    for x in unique(users[u])
-                        (x, u, at) in seen || (push!(seen, (x, u, at)); push!(pending, (x, u, at)))
-                    end
-                else
-                    ok = false
-                end
-            end
-        end
-        ok && !isempty(consumers) || continue
+        consumers = fold_consumers(values, users, results, materialized, v)
+        consumers !== nothing && !isempty(consumers) || continue
         own = Tuple(var(k) for k in eachindex(d.iteration) if !(k in d.reduced))
-        all(((u, at),) -> values[u].definition.iteration != d.iteration || at != own, consumers) || continue
+        reads_elsewhere = all(((u, at),) -> values[u].definition.iteration != d.iteration || at != own, consumers)
+        reads_elsewhere || continue
         hoisted = all(((u, at),) -> !any(k -> any(e -> mentions(e, k), at), values[u].definition.reduced), consumers)
         hoisted || !recomputes(values, v, union(selected, pinned), results, materialized) || continue
         push!(selected, v)
     end
     selected
+end
+
+# The folds fold `v` reaches through maps, with the index at which each reads
+# it; nothing when a reader is neither.
+function fold_consumers(values, users, results, materialized, v)
+    consumers = Tuple{Int, Tuple{Vararg{Affine}}}[]
+    pending = [(u, v, identity_index(values[v].dims)) for u in unique(users[v])]
+    # Each reader at each index once: maps reading v along many paths,
+    # as a gated update's step reads its state thrice, are as many.
+    seen = Set(pending)
+    while !isempty(pending)
+        u, w, index = pop!(pending)
+        du = values[u].definition
+        domain = iteration_domain(values[u])
+        for o in reads(du)
+            o.value == w || continue
+            at = substituted(index, o.index, domain)
+            if du isa Reduction
+                push!(consumers, (u, at))
+            elseif du isa Pointwise && !(u in results) && !materialized[u]
+                for x in unique(users[u])
+                    (x, u, at) in seen || (push!(seen, (x, u, at)); push!(pending, (x, u, at)))
+                end
+            else
+                return nothing
+            end
+        end
+    end
+    consumers
 end
 
 # Whether fold `v` reads a fold of `selected` through maps that stay unstored.
@@ -315,12 +321,7 @@ riding_sums(p::Plan) = [r for (r, _, how) in rides(p) if folded(how)]
 function rides(p::Plan)
     graph = p.graph
     values = graph.values
-    live = falses(length(values))
-    foreach(g -> foreach(m -> live[m] = true, members(g)), p.groups)
-    for id in length(values):-1:1
-        live[id] || continue
-        foreach(o -> foreach(r -> live[r] = true, read_values(o)), operands(values[id].definition))
-    end
+    live = planned_live(p)
     found = Tuple{Int, Vector{Int}, Meeting}[]
     taken = Set{Int}()
     users, feeds = readers(graph), feeding(graph)
