@@ -96,7 +96,11 @@ Base.hash(t::Recomputed, h::UInt) = hash(t.hash, h)
 # renames; ties keep that order. Values come first, then positions, then
 # constants, as the graph orders operands. Compiled once, whatever the kinds
 # of the two terms, which meet as a program's operands happen to.
-term_order(@nospecialize(a::Term), @nospecialize(b::Term)) = a === b ? 0 : (r = cmp(term_rank(a), term_rank(b))) != 0 ? r : same_rank_order(a, b)
+function term_order(@nospecialize(a::Term), @nospecialize(b::Term))
+    a === b && return 0
+    r = cmp(term_rank(a), term_rank(b))
+    r != 0 ? r : same_rank_order(a, b)
+end
 
 term_rank(::Load) = 0
 term_rank(::Stat) = 1
