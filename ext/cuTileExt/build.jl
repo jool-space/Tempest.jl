@@ -3,7 +3,7 @@
 function pointwise_kernel(c::Context)
     k = TileKernel("pointwise", (), c.s.occupancy)
     indices, k.grid, _, _ = block_indices!(k.body, c)
-    names = emit_tiles!(k, k.body, c, [c.g.terms[m] for m in c.g.outputs], Dict{Term, Any}(), indices...)
+    names = emit_tiles!(k, k.body, c, terms_of(c, c.g.outputs), Dict{Term, Any}(), indices...)
     store_values!(k, k.body, c, c.g.outputs, names, indices...)
     scatter_tiles!(k, k.body, c, keyed_folds(c), names, indices)
     [k]
@@ -52,7 +52,7 @@ end
 function block_indices!(st, c::Context; limit = 3, heavy = nothing, swizzled = c.s.swizzle > 0)
     s = c.s
     body = Expr[]
-    kept = [i for i in eachindex(s.tiling) if !s.tiling[i].reduced]
+    kept = kept_axes(c)
     heavy === nothing || (kept = [filter(!=(first(heavy)), kept); first(heavy)])
     blocks(i) = cld(cld(s.tiling[i].extent, s.tiling[i].tile), s.tiling[i].chunk)
     indices = Vector{Any}(fill(:(Int32(1)), length(s.tiling)))
@@ -155,8 +155,9 @@ function unsplit_kernel(c::Context, workspaces, slots)
     partial = filter(!in(added), partial_folds(c))
     held(r) = resident || all(q -> q in fold_tiles(c, r), swept(c.s))
     # Slots of a fold's partial states: the blocks along the kept axes it reduces.
-    kept = [i for i in eachindex(c.s.tiling) if !c.s.tiling[i].reduced]
-    slot_of(r) = slot_expr(bases, [i for i in kept if i in fold_tiles(c, r)], block_counts(c, [i for i in kept if i in fold_tiles(c, r)]))
+    kept = kept_axes(c)
+    kept_reduced(r) = [i for i in kept if i in fold_tiles(c, r)]
+    slot_of(r) = slot_expr(bases, kept_reduced(r), block_counts(c, kept_reduced(r)))
     held_states = Dict{Int, Vector{Symbol}}()
     for r in partial
         held(r) || continue
@@ -167,10 +168,10 @@ function unsplit_kernel(c::Context, workspaces, slots)
     body = isempty(chunks) ? st : Any[]
     names = Dict{Term, Any}()
     statistics = Dict{Term, Any}()
+    statistics_scope() = merge(Dict{Term, Any}(), statistics)
     # Lanes past the swept extent are masked for folds summed elementwise; a
     # product's operands pad with zeros instead.
-    elementwise(phase) = any(r -> bilinear(c, r) === nothing, phase)
-    valid1 = resident && any(elementwise, reduction_phases(c)) ? valid_mask!(body, c, at(one32)[p]) : nothing
+    valid1 = resident && any(phase -> has_elementwise_fold(c, phase), reduction_phases(c)) ? valid_mask!(body, c, at(one32)[p]) : nothing
     # A block whose tile the masks of everything it stores rule out sweeps
     # nothing, and stores their literals.
     late = late_outputs(c)
@@ -190,8 +191,8 @@ function unsplit_kernel(c::Context, workspaces, slots)
         end
         loop = resident ? body : Any[]
         t = resident ? one32 : gensym(:t)
-        valid = resident ? valid1 : elementwise(phase) ? valid_mask!(loop, c, at(t)[p]) : nothing
-        scope = resident ? names : merge(Dict{Term, Any}(), statistics)
+        valid = resident ? valid1 : has_elementwise_fold(c, phase) ? valid_mask!(loop, c, at(t)[p]) : nothing
+        scope = resident ? names : statistics_scope()
         roots = phase_roots(c, stepping, sums)
         resident || hoist_folds!(k, body, c, roots, scope, at(one32))
         # Folds whose masks rule out different steps each take theirs alone.
@@ -240,13 +241,13 @@ function unsplit_kernel(c::Context, workspaces, slots)
         stored = [r for r in phase if c.g.values[r].stored]
         store_values!(k, body, c, stored, names, at(one32)...)
     end
-    scope = resident ? names : merge(Dict{Term, Any}(), statistics)
+    scope = resident ? names : statistics_scope()
     ms = filter(!in(late), statistic_outputs(c))
-    emit_tiles!(k, body, c, [c.g.terms[m] for m in ms], scope, at(one32)...)
+    emit_tiles!(k, body, c, terms_of(c, ms), scope, at(one32)...)
     store_values!(k, body, c, ms, scope, at(one32)...)
     outputs = filter(!in(late), full_outputs(c))
     if resident
-        emit_tiles!(k, body, c, [c.g.terms[m] for m in outputs], names, at(one32)...)
+        emit_tiles!(k, body, c, terms_of(c, outputs), names, at(one32)...)
         store_values!(k, body, c, outputs, names, at(one32)...)
         scatter_tiles!(k, body, c, keyed_folds(c), names, at(one32))
         for (r, state) in tile_states!(k, body, c, partial, names, at(one32))
@@ -255,8 +256,8 @@ function unsplit_kernel(c::Context, workspaces, slots)
     elseif !isempty(outputs) || !isempty(partial) || !isempty(keyed_folds(c))
         t = gensym(:t)
         loop = Any[]
-        scope = merge(Dict{Term, Any}(), statistics)
-        emit_tiles!(k, loop, c, [c.g.terms[m] for m in outputs], scope, at(t)...)
+        scope = statistics_scope()
+        emit_tiles!(k, loop, c, terms_of(c, outputs), scope, at(t)...)
         store_values!(k, loop, c, outputs, scope, at(t)...)
         scatter_tiles!(k, loop, c, keyed_folds(c), scope, at(t))
         for (r, state) in tile_states!(k, loop, c, partial, scope, at(t))
@@ -284,6 +285,9 @@ function unsplit_kernel(c::Context, workspaces, slots)
     end
     [k]
 end
+
+# Whether a fold of the phase sums elementwise rather than as a product.
+has_elementwise_fold(c::Context, phase) = any(r -> bilinear(c, r) === nothing, phase)
 
 # The folds of a phase by the steps their masks leave live, when they differ:
 # each class of folds, and its first and last step. The sweep runs over the
@@ -584,7 +588,7 @@ function split_kernels(c::Context, workspaces, slots)
         indices, k.grid, _, _ = block_indices!(k.body, c)
         names = Dict{Term, Any}()
         load_folds!(k, k.body, c, earlier, names, indices, workspaces)
-        emit_tiles!(k, k.body, c, [c.g.terms[m] for m in ms], names, indices...)
+        emit_tiles!(k, k.body, c, terms_of(c, ms), names, indices...)
         store_values!(k, k.body, c, ms, names, indices...)
         push!(kernels, k)
     end
@@ -595,7 +599,7 @@ function split_kernels(c::Context, workspaces, slots)
         indices, k.grid = tile_indices!(k.body, c)
         names = Dict{Term, Any}()
         load_folds!(k, k.body, c, earlier, names, indices, workspaces)
-        emit_tiles!(k, k.body, c, [c.g.terms[m] for m in outputs], names, indices...)
+        emit_tiles!(k, k.body, c, terms_of(c, outputs), names, indices...)
         store_values!(k, k.body, c, outputs, names, indices...)
         scatter_tiles!(k, k.body, c, keyed_folds(c), names, indices)
         for (r, state) in tile_states!(k, k.body, c, partial, names, indices)
@@ -625,7 +629,7 @@ function split_phase_kernel(c::Context, phase, earlier, workspaces, slots)
     chunk = cld(sweeps(c.s), c.s.splits)
     t = gensym(:t)
     loop = Any[]
-    valid = any(r -> bilinear(c, r) === nothing, phase) ? valid_mask!(loop, c, at(t)[p]) : nothing
+    valid = has_elementwise_fold(c, phase) ? valid_mask!(loop, c, at(t)[p]) : nothing
     scope = copy(names)
     classes = mask_classes(k, c, phase, p, indices, sweeps(c.s))
     if classes === nothing
@@ -674,7 +678,7 @@ function merge_kernel(c::Context, rs, slots, workspaces)
         t = gensym(:t)
         loop = Any[]
         valid = gensym(:valid)
-        push!(loop, :($valid = reshape($(ct.arange)($width), $lanes) .<= Int32($slots) - ($t - Int32(1)) * Int32($width)))
+        push!(loop, :($valid = $(lanes_inside(width, slots, lanes, t))))
         loaded = map(eachindex(acc)) do j
             name = gensym(:part)
             sym = argument!(k, partial_spec!(c, r, j, slots, workspaces))
@@ -744,7 +748,7 @@ function scan_kernel(c::Context)
             accumulate_elements!(loop, f, A, states[r], x, valid)
         end
     end
-    emit_tiles!(k, loop, c, [g.terms[m] for m in g.outputs], names, at...)
+    emit_tiles!(k, loop, c, terms_of(c, g.outputs), names, at...)
     store_values!(k, loop, c, [m for m in members(g) if g.values[m].stored && (scanned(m) || m in g.outputs)], names, at...)
     push!(st, :(for $s in Int32(1):Int32($n)
         $(loop...)
@@ -780,12 +784,12 @@ function recurrence_kernel(c::Context)
     # A member's tile lies along the axes its placement mentions, one step.
     along(m) = [only(q for q in 1:n if mentions(e, q)) for e in c.g.placement[m]]
     shape(m) = ntuple(q -> q != p && q in along(m) ? tile(c)[q] : 1, n)
-    as_tile(m, x) = :(convert($(ct.Tile){$(c.g.values[m].eltype)}, $(ct.broadcast_to)($(tile_of(x)), $(shape(m)))))
+    as_tile(m, x) = converted_tile(c.g.values[m].eltype, :($(ct.broadcast_to)($(tile_of(x)), $(shape(m)))))
     steps = c.s.tiling[p].extent
     reverse = c.g.values[first(states)].carried.reverse
     first_step = copy(indices)
     first_step[p] = :(Int32($(reverse ? steps : 1)))
-    names = emit_tiles!(k, st, c, [c.g.terms[m] for m in states], Dict{Term, Any}(), first_step...)
+    names = emit_tiles!(k, st, c, terms_of(c, states), Dict{Term, Any}(), first_step...)
     # Each value's tile, by the value: states that start alike, as an
     # LSTM's hidden state and cell from one array, have one term.
     held_states = Dict{Int, Tuple{Symbol, Vector{Int}, Tuple}}()
