@@ -139,14 +139,17 @@ function renamed_parts(t::Recomputed, σ, d, known)
     body === nothing ? nothing : Recomputed(t.value, map(e -> IR.substitute(e, σ, d), t.index), t.extents, body)
 end
 
+# The folds whose statistics member `m` reads.
+statistics_read(g::GroupView, m) = [s.value for s in subterms((g.terms[m],); nested = true) if s isa Stat]
+
 # Whether fold `r`'s value can take the additions of a sweep: what reads it in
 # the group are outputs of it alone, which a launch after the sweep computes
 # from it (`late_outputs`), and it is stored or read by one; a workspace holds
 # it unstored. BFloat16 attention's query gradient is so, the rounding of a
 # sum of 32-bit floats that is not stored itself.
 function takes_additions(g::GroupView, r)
-    reads(m) = any(s -> s isa Stat && s.value == r, subterms((g.terms[m],); nested = true))
-    alone(m) = m in g.outputs && !(m in g.reductions) && all(s -> !(s isa Stat) || s.value == r, subterms((g.terms[m],); nested = true))
+    reads(m) = r in statistics_read(g, m)
+    alone(m) = m in g.outputs && !(m in g.reductions) && all(==(r), statistics_read(g, m))
     readers = [m for m in members(g) if haskey(g.terms, m) && reads(m)]
     all(alone, readers) && (g.values[r].stored || !isempty(readers))
 end
@@ -191,7 +194,7 @@ end
 function late_outputs(c::Context)
     added = added_folds(c)
     isempty(added) && return Int[]
-    [m for m in c.g.outputs if any(s -> s isa Stat && s.value in added, subterms((c.g.terms[m],); nested = true))]
+    [m for m in c.g.outputs if any(in(added), statistics_read(c.g, m))]
 end
 
 # The launch after a transposed sweep that computes outputs `ms` from the
@@ -200,14 +203,14 @@ end
 # where the sweep added into them.
 function late_kernel(c::Context, ms, rs, workspaces)
     k = TileKernel("outputs of the folds added", (), nothing)
-    kept = [i for i in eachindex(c.s.tiling) if !c.s.tiling[i].reduced]
+    kept = kept_axes(c)
     counts = tile_counts(c, kept)
     indices = Any[:(Int32(1)) for _ in c.s.tiling]
     indices[kept] = linear_indices!(k.body, counts, :tile_)
     k.grid = (prod(counts; init = 1),)
     names = Dict{Term, Any}()
     load_folds!(k, k.body, c, rs, names, indices, workspaces)
-    emit_tiles!(k, k.body, c, [c.g.terms[m] for m in ms], names, indices...)
+    emit_tiles!(k, k.body, c, terms_of(c, ms), names, indices...)
     store_values!(k, k.body, c, ms, names, indices...)
     k
 end
