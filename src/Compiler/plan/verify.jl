@@ -177,18 +177,18 @@ function verify_recurrences(p::Plan)
     live = nothing
     for (k, g) in enumerate(p.groups)
         g.kind isa RecurrenceKind || continue
-        cs = recurrence_states(graph, g.outputs)
-        isempty(cs) && invalid(3, kernel_name(p, k), " carries no state")
-        g.outputs[1:length(cs)] == cs || invalid(3, "the states of ", kernel_name(p, k), " are not its first members")
-        fs = [carried_from(graph, c) for c in cs]
-        for (c, f) in zip(cs, fs)
+        states = recurrence_states(graph, g.outputs)
+        isempty(states) && invalid(3, kernel_name(p, k), " carries no state")
+        g.outputs[1:length(states)] == states || invalid(3, "the states of ", kernel_name(p, k), " are not its first members")
+        from = [carried_from(graph, c) for c in states]
+        for (c, f) in zip(states, from)
             f in g.outputs || invalid(3, value_name(p, c), " is carried from ", value_name(p, f), ", which ", kernel_name(p, k), " does not compute")
         end
         # Two states carried from one value would be one argument standing for two.
-        allunique([cs; fs]) || invalid(3, "two states of ", kernel_name(p, k), " are carried from one value, or a state from a state")
-        cycle = recurrence_cycle(graph, cs, fs)
+        allunique([states; from]) || invalid(3, "two states of ", kernel_name(p, k), " are carried from one value, or a state from a state")
+        cycle = recurrence_cycle(graph, states, from)
         for w in cycle
-            values[w].definition isa Carried && !(w in cs) &&
+            values[w].definition isa Carried && !(w in states) &&
                 invalid(3, "state ", value_name(p, w), " of the cycle of ", kernel_name(p, k), " is not among its states")
             p.owner[w] == k || !p.stored[w] && p.owner[w] == 0 ||
                 invalid(3, value_name(p, w), ", of the cycle of ", kernel_name(p, k), ", is ", p.owner[w] == 0 ? "stored by no kernel" : string("owned by ", kernel_name(p, p.owner[w])))
@@ -290,7 +290,7 @@ end
 function verify_storage(p::Plan, s::Storage, in_place, reads)
     graph = p.graph
     values = graph.values
-    results = Set(o.value for o in graph.results if o isa Read)
+    results = result_value_set(graph)
     final = copy(p.owner)
     for (k, rs) in enumerate(reads), r in rs
         final[r] = max(final[r], k)
@@ -347,8 +347,9 @@ function verify_storage(p::Plan, s::Storage, in_place, reads)
     for (v, b) in s.reused
         k = p.owner[v]
         g = p.groups[k]
-        reusable = g.kind isa Union{ReductionKind, PointwiseKind} && in_place(k) && final[b] == k && unordered(b, k) === nothing && p.owner[b] != k && !(b in results) &&
-            value_bytes(values[v]) == value_bytes(values[b]) && values[v].eltype == values[b].eltype && writes_over(graph, g, v, b)
+        read_last = final[b] == k && unordered(b, k) === nothing && p.owner[b] != k && !(b in results)
+        same_size = value_bytes(values[v]) == value_bytes(values[b]) && values[v].eltype == values[b].eltype
+        reusable = g.kind isa Union{ReductionKind, PointwiseKind} && in_place(k) && read_last && same_size && writes_over(graph, g, v, b)
         reusable && s.slots[v] == s.slots[b] > 0 ||
             invalid(2, value_name(p, v), " takes the slot of ", value_name(p, b), ", which ", kernel_name(p, k), " does not read last where it writes")
     end
