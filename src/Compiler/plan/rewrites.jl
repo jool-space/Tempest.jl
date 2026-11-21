@@ -456,6 +456,9 @@ function through_observe(law::Law, observe)
     nothing
 end
 
+law_note(::Exponential) = "online softmax"
+law_note(::Square) = "Welford"
+
 # Whether a law's sums may weigh each element differently: squares about the
 # mean move together only when weighted alike.
 weighted(::Exponential) = true
@@ -499,8 +502,9 @@ end
 function admissible(graph, r, F, fr::Frame)
     found = dependent(graph, r, F, fr)
     found === nothing && return false
+    _, rest = found
     d = graph.values[r].definition
-    weighted(fr.law) || all(((o, _),) -> !any(k -> mentions(o, k), d.reduced), found[2])
+    weighted(fr.law) || all(((o, _),) -> !any(k -> mentions(o, k), d.reduced), rest)
 end
 
 # Every sum relative to a frame becomes a relative fold. The frame stays as
@@ -677,8 +681,6 @@ function kept!(b::Builder, graph, F, R, index)
     id
 end
 
-law_note(::Exponential) = "online softmax"
-
 # The operand of a relative fold of `elements` over `iteration`: a tuple
 # value, or `y` itself when the elements are `y` and a literal one, which is
 # what a number is as an element (see `fold_lift`).
@@ -688,7 +690,6 @@ function element!(b::Builder, graph, elements, E, iteration)
     one_only && return y
     Read(add!(b, Pointwise(tuple, elements), iteration, E), identity_index(iteration))
 end
-law_note(::Square) = "Welford"
 
 """
 A relative fold, or a maximum, that an operand reads: its law, what it
@@ -731,6 +732,17 @@ shift(o::Sum, offset) = Sum(o.i + offset)
 shift(o::Composed, offset) = Composed(o.f, map_elements(a -> a isa Number ? a : shift(a, offset), o.args))
 shift(o, offset) = o
 
+# Whether nothing that runs reads `ids` but the values `inside`, and none is a result.
+read_only_inside(ids, inside, users, live, results) = all(u -> !(u in results) && all(w -> w in inside || !live[w], users[u]), ids)
+
+# The place of sum `g` among `sums`, which it joins where no equal one is there.
+function sum_position!(sums, g)
+    k = findfirst(==(g), sums)
+    k === nothing || return k
+    push!(sums, g)
+    length(sums)
+end
+
 # `f` of relative folds over the same `y` and axes under one law, and of the
 # statistic, and of numbers, where `f` alone reads each of them: one relative
 # fold over the union of their elements, observing `f` of what each observed.
@@ -760,8 +772,8 @@ function compose_observes(graph::IndexGraph)
         folds = RelativeRead[r for r in reads if r !== nothing]
         isempty(folds) && return nothing
         all(k -> d.operands[k] isa Literal || reads[k] !== nothing, eachindex(reads)) || return nothing
-        # Composing replaces each fold: nothing else that runs reads it.
-        all(r -> !(r.value in results) && all(u -> u == id || !live[u], users[r.value]), folds) || return nothing
+        # Composing replaces each fold.
+        read_only_inside(map(r -> r.value, folds), (id,), users, live, results) || return nothing
         a = folds[argmax(map(r -> length(r.iteration), folds))]
         a.index == identity_index(v.dims) && graph.values[a.value].dims == v.dims || return nothing
         all(r -> r.law == a.law, folds) || return nothing
@@ -769,8 +781,6 @@ function compose_observes(graph::IndexGraph)
         whole = identity_index(a.iteration)
         kept = Tuple(whole[k] for k in eachindex(whole) if !(k in a.reduced))
         ya = element_y(graph, a.operand, domain)
-        # Each fold's sums after those before it; a sum equal to an earlier one
-        # is that one.
         gs = Operand[]
         args = Any[]
         for k in eachindex(reads)
@@ -780,7 +790,7 @@ function compose_observes(graph::IndexGraph)
             index === nothing && return nothing
             operand = through(r.operand, index, domain)
             element_y(graph, operand, domain) == ya || return nothing
-            places = map(g -> (k = findfirst(==(g), gs)) === nothing ? (push!(gs, g); length(gs)) : k, element_sums(graph, r, operand, domain))
+            places = map(g -> sum_position!(gs, g), element_sums(graph, r, operand, domain))
             arg = renumbered(r.observe, places)
             arg === nothing && return nothing
             push!(args, arg)
@@ -845,7 +855,7 @@ function observed_fold!(b::Builder, graph, id, users, live, results, known)
     F isa Int && F != 0 || return nothing
     between = values_between(graph, id)
     inside = push!(copy(between), id)
-    all(u -> !(u in results) && all(w -> w in inside || !live[w], users[u]), [F; collect(between)]) || return nothing
+    read_only_inside([F; collect(between)], inside, users, live, results) || return nothing
     r = graph.values[F].definition
     fold = GenericFold(r.fold.init, r.fold.lift, r.fold.combine, observing(graph, v.definition, F), nothing)
     new = add!(b, Reduction(fold, remap(r.operand, b.ids), r.iteration, r.reduced), v.dims, v.eltype, v.scalar)
