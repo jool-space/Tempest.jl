@@ -36,11 +36,15 @@ function work(p::C.Plan, g)
                      for m in C.members(g) if haskey(g.terms, m)), "; ") for x in Iterators.product(map(n -> 0:(n - 1), g.domain)...)]))
 end
 
-"Plans alike up to a bijection of each kernel's domain that keeps every address."
+"""
+Plans alike up to a bijection of each kernel's domain that keeps every
+address: each kernel of one kind by its name, as `same_group` compares them,
+a recurrence's kind holding what the recurrence is.
+"""
 function same_work(f, h, args...)
     p, q = chosen(f, args...), chosen(h, args...)
     C.structure(p) == C.structure(q) && length(p.groups) == length(q.groups) &&
-        all(((g, k),) -> g.kind == k.kind && work(p, g) == work(q, k), zip(p.groups, q.groups))
+        all(((g, k),) -> C.kind_name(g.kind) === C.kind_name(k.kind) && work(p, g) == work(q, k), zip(p.groups, q.groups))
 end
 
 const CANONICAL_DOMAIN = "one canonical axis order for a group's domain"
