@@ -179,9 +179,9 @@ function Decider(target, graph; measure = measuring(), recompute = (), keep = ()
         devices = Union{Nothing, Int}[home_device(target)])
     dry = level(measure) === :dry
     path, calibration_path = dry ? (nothing, nothing) : (record_path(target), rates_path(target))
-    r = dry ? rates(target) : target_rates(target)
-    how = dry ? :dry : measurable(target) ? level(measure) : :none
-    decider(target, measurable(target), graph, how, r, calibration, calibration_path, Noted(load_record(path)), path, devices;
+    device_rates = dry ? rates(target) : target_rates(target)
+    measure_level = dry ? :dry : measurable(target) ? level(measure) : :none
+    decider(target, measurable(target), graph, measure_level, device_rates, calibration, calibration_path, Noted(load_record(path)), path, devices;
         recompute, keep, ride, steps)
 end
 
@@ -278,7 +278,6 @@ struct GroupIdentity
     stored::Vector{Bool}
 end
 
-# Equal and hashed field by field, in their order, each by its own type.
 Base.:(==)(a::GroupIdentity, b::GroupIdentity) =
     a.kind == b.kind && a.domain == b.domain && a.reductions == b.reductions && a.outputs == b.outputs && a.terms == b.terms &&
     a.stored == b.stored
