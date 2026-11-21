@@ -267,6 +267,9 @@ end
 "Whether the decider may time claims and fit rates on its target: not when dry."
 measures(d::Decider) = d.measure !== :dry && d.measurable
 
+"Whether the decider times the claims it weighs: it measures the close calls, or every option."
+times_claims(d::Decider) = d.measure in (:close, :all)
+
 # A group within one preparation: its kind, members, terms and what it stores.
 # One concrete type, so that the sets and tables of identities compile once.
 struct GroupIdentity
@@ -395,7 +398,7 @@ is one time too, the group's as it runs, as a recurrence's single kernel's
 is, and its key names the step's kernels (see `choice_key`).
 """
 function run_whole(d::Decider, p::Plan, g::Group, o::Choice)
-    d.measure in (:close, :all) && measure!(d, p, g, o)
+    times_claims(d) && measure!(d, p, g, o)
     t = get(d.record, o.key, Inf)
     isfinite(t) || return o
     Choice(o.implementation, o.claim, t, o.key, o.borrowed, o.order, o.variants)
@@ -417,7 +420,7 @@ function options(d::Decider, p::Plan, g::Group)
     # A recurrence with sums riding its steps runs them only a step at a time.
     riders = g.kind isa RecurrenceKind && !isempty(g.reductions)
     os = riders ? Choice[] : filter(o -> !haskey(d.failed, o.key), priced!(d, p, g))
-    d.measure in (:close, :all) || append!(os, filter(o -> !haskey(d.failed, o.key), standing(d, p, g, os)))
+    times_claims(d) || append!(os, filter(o -> !haskey(d.failed, o.key), standing(d, p, g, os)))
     (isempty(os) || d.steps > 1 && g.kind isa PointwiseKind) && push!(os, choice(d, p, g, group_view(p, g), nothing, nothing))
     sort!(os; by = o -> o.estimate) # stable: ties keep the implementations' order
 end
@@ -530,9 +533,6 @@ function decide(d::Decider, p::Plan, g::Group)
     end
 end
 
-# The rank of the choice among options `os`, sorted by estimate; how it was
-# made; and its measured time. A rank and not a claim, because claims hold
-# value ids.
 "A group's options, found once by its identity."
 options!(d::Decider, p::Plan, g::Group) = get!(() -> options(d, p, g), d.options, group_identity(p, g))
 
@@ -570,12 +570,12 @@ function measured_ranks(d::Decider, os)
     best = first(os)
     alone = isempty(best.variants)
     length(os) == 1 && return d.measure === :all || !alone ? [1] : Int[]
-    searched(o) = o.implementation !== nothing && o.implementation === best.implementation && refuted(d, best)
+    of_refuted_best(o) = o.implementation !== nothing && o.implementation === best.implementation && refuted(d, best)
     claimed = findfirst(o -> o.implementation !== nothing, os)
-    floor = d.steps > 1 && any(o -> o.implementation === nothing, os)
-    beside(k, o) = floor && (o.implementation === nothing || k == claimed)
-    ranks = d.measure === :all || best.borrowed ? collect(eachindex(os)) :
-        [k for (k, o) in enumerate(os) if o.borrowed || close_call(o.estimate, best.estimate) || searched(o) || beside(k, o)]
+    beside_floor = d.steps > 1 && any(o -> o.implementation === nothing, os)
+    beside(k, o) = beside_floor && (o.implementation === nothing || k == claimed)
+    worth_measuring(k) = os[k].borrowed || close_call(os[k].estimate, best.estimate) || of_refuted_best(os[k]) || beside(k, os[k])
+    ranks = d.measure === :all || best.borrowed ? collect(eachindex(os)) : filter(worth_measuring, eachindex(os))
     length(ranks) == 1 && alone ? Int[] : ranks
 end
 
@@ -589,7 +589,7 @@ implementations offer for the groups is found first, side by side (see
 """
 function search!(d::Decider, p::Plan)
     offer!(d, [(p, g) for g in p.groups])
-    d.measure in (:close, :all) || return nothing
+    times_claims(d) || return nothing
     price_all!(d, p)
     search!(d, [(p, g, options!(d, p, g)) for g in p.groups if !haskey(d.decided, canonical(p, g))])
     nothing
@@ -609,7 +609,7 @@ holds times is expanded, and nothing is measured.
 function search!(d::Decider, groups)
     while true
         pending = [(p, g, os[k]) for (p, g, os) in groups if timed(g.kind) for k in measured_ranks(d, os) if !haskey(d.record, os[k].key)]
-        if !isempty(pending) && d.measure in (:close, :all)
+        if !isempty(pending) && times_claims(d)
             build_unmeasured!(d, pending)
             foreach(((p, g, o),) -> measure!(d, p, g, o), pending)
         elseif d.measure === :none
@@ -706,7 +706,9 @@ end
 
 # The choice among options `os`, sorted by estimate and searched (see
 # `search!`): the rank of the best estimate, unless a measurement beats its
-# time beyond the noise, among every option the record holds a time for.
+# time beyond the noise, among every option the record holds a time for; how
+# it was made; and the time measured, if any. A rank and not a claim, because
+# claims hold value ids.
 function choose(d::Decider, os)
     best = first(os)
     length(os) == 1 && return (1, :only, get(d.record, best.key, nothing))
@@ -786,11 +788,11 @@ past(t, bound, noise) = t > (1 + noise) * bound
 
 # What is known of the time a side of a comparison takes, `(plan, group,
 # decision)` each: each group's time where the record holds one, and its
-# estimate where not. The least it can take: each group's time where the
-# record holds one, and where not, in a close call nothing, its estimate
-# ranking nothing there, and otherwise its estimate at the least its error
-# allows.
+# estimate where not.
 known_time(d::Decider, side) = sum(x -> get(d.record, x[3].choice.key, x[3].choice.estimate), side; init = 0.0)
+# The least it can take: each group's time where the record holds one, and
+# where not, in a close call nothing, its estimate ranking nothing there, and
+# otherwise its estimate at the least its error allows.
 least_time(d::Decider, side, close) = sum(x -> get(d.record, x[3].choice.key, close ? 0.0 : x[3].choice.estimate / ESTIMATE_ERROR), side; init = 0.0)
 
 """
