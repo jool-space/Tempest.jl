@@ -105,15 +105,13 @@ no second.
 """
 function passes(grounds::Grounds, s, i::Inputs, context, before = nothing)
     stored = copy(s.stored)
-    # A pointwise value read only by one group over its domain, at the same
-    # index, is recomputed by that group: grouped again without it.
     grouped = formation(grounds, context(Kernels(copy(stored), grounds.up)), i.fixed, s.riders, replay(before, 1, stored, i.fixed, s.riders))
     p = kernels(grounds, grouped.kernels)
     n = length(grounds.graph.values)
-    shared = filter(id -> !any(set -> id in set, i.fixed) && recomputable(p, grounds.users, id, grounds.live, grounds.results, s.materialized), 1:n)
+    recomputed_by_reader = filter(id -> !any(set -> id in set, i.fixed) && recomputable(p, grounds.users, id, grounds.live, grounds.results, s.materialized), 1:n)
     regrouped = grouped
-    if !isempty(shared)
-        stored[shared] .= false
+    if !isempty(recomputed_by_reader)
+        stored[recomputed_by_reader] .= false
         regrouped = formation(grounds, context(Kernels(stored, grounds.up)), i.fixed, s.riders, replay(before, 2, stored, i.fixed, s.riders))
         p = kernels(grounds, regrouped.kernels)
     end
@@ -338,11 +336,10 @@ function try_add!(graph, cx::Forming, g::Group, v; fold, recomputing = true)
         e isa OutsideGroup || rethrow()
         return false
     end
-    # A member reads the group's folds, or something the group reads.
     shared = Set(r for m in members(g) for r in term_loads(cx, g.terms[m]))
-    isempty(g.reductions) || !isempty(stats(t)) || any(in(shared), reads) || return false
+    connected = !isempty(stats(t)) || any(in(shared), reads)
+    isempty(g.reductions) || connected || return false
     fold && !mixes(graph, g, v, t; recomputing) && return false
-    # Nor may what the group reads from other kernels depend on `v`.
     depends(graph, cx, filter(!in(group), shared), Set((v,))) && return false
     push!(fold ? g.reductions : g.outputs, v)
     g.terms[v] = t
@@ -519,8 +516,11 @@ function fixed_group(graph, awaits, cx::Forming, set)
     g = isempty(folds) ? Group(PointwiseKind(), domain) : Group(ReductionKind(), domain)
     for v in set
         dv = values[v].definition
-        added = dv isa Reduction ? joint_domain(graph, g, v) == g.domain && try_add!(graph, cx, g, v; fold = true, recomputing = false) :
+        added = if dv isa Reduction
+            joint_domain(graph, g, v) == g.domain && try_add!(graph, cx, g, v; fold = true, recomputing = false)
+        else
             dv isa Pointwise && isstored(cx, v) && try_add!(graph, cx, g, v; fold = false)
+        end
         added || throw(NotAGroup(set))
     end
     g
@@ -579,8 +579,6 @@ function order_groups(graph, groups, owner)
         deps
     end
     tally!(:ordered, n)
-    # Each kernel's pass once every writer's is known, in an order where
-    # writers come first.
     waiting = map(length, needs)
     after = [Int[] for _ in groups]
     foreach(k -> foreach(d -> push!(after[d], k), needs[k]), eachindex(groups))
