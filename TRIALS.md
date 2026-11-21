@@ -833,6 +833,52 @@ search bounds it, and on a second device, where the constants are a guess
 and a search is not: there is one since 9 November, the RTX 6000 Ada (the
 estimate on a second device, below), and the search has not been run on it.
 
+Open, named by the audit of measured constants (21 November,
+`~/dev/jool/challengers/comment-cleanup-2026-11-21/AUDIT.md`):
+
+- No tile outside the claimed sets is reached in any mode. A product's
+  variants keep its output tile, so `product_outputs` is every output tile
+  there is; plain resident, streamed, pointwise and scan sketches have one
+  schedule and no variants, so softmax, norms and cross-entropy run the
+  constants even measuring all; `fits` refuses a claim past `HELD_BYTES`
+  before it is built; only `TEMPEST_PRODUCT_TILE` reaches another.
+- Measuring nothing, the default, a new device or toolchain runs the first
+  claims: the tuning record is kept per device and toolchain and starts
+  empty there.
+- The floor's launch (`floor_split`, `ext/CUDAExt.jl`) is one shape:
+  `RESIDENT_LANES` by the GB10's measure, `SHORT_FOLD` 64 from one
+  measurement at 32 positions, at least four positions a lane,
+  `MAXIMUM_PARTS`. No
+  other is offered, and the floor's memory is fitted on kernels split so,
+  which absorbs a poor split instead of showing it.
+
+**The generator reads nothing of the device.** The counts of blocks a
+schedule aims for are the GB10's: `MINIMUM_BLOCKS` (128), `SPLIT_KEPT_BLOCKS`
+(32 and 64), `SPLIT_TARGET_BLOCKS` and `PARTIAL_BLOCKS` (256) in
+`ext/cuTileExt/cuTileExt.jl`, which size a streamed row reduction's tile, a
+streamed axis's split, a scan's kept tile and a fold's chunks where the
+GB10's 48 multiprocessors ran them. No file of `ext/cuTileExt` asks the
+device how many multiprocessors it has, though `floor_split` does.
+`HELD_BYTES` (64 KB), the most a claim may hold before `fits` refuses it
+unbuilt, was the best tile's bound on the GB10 and the Ada under tileiras
+13.4, and on the Ada a BFloat16 tile spills from 16 to 32 KB (the estimate on
+a second device, below). What stands trial: those constants and `fits`.
+Challengers: XLA's GPU backend, whose tilings and cost model read a device
+description (its multiprocessors, shared memory and registers per block)
+and take a stated one to compile ahead of a device; TorchInductor, which
+splits a reduction by the device's multiprocessor count
+(`torch/_inductor/ir.py`, `num_splits`). Judged in two steps. First, each
+count is the GB10's scaled by the device's multiprocessors, read once a
+device, with the GB10's description standing where there is no device, as
+the precompile workload's architecture does: every plan and kernel on the
+GB10 as it was, by the plan fingerprints and the kernel sources. Then, on
+the Ada (142 multiprocessors) and on an A6000 (84), the corpus's and the
+4B's unmeasured steps against the same code at the GB10's counts, one
+sitting each; the scaled counts are kept where they win beyond the noise,
+and the entry closes with the numbers where they do not. `HELD_BYTES` then
+stands trial against what the built kernel reports it holds, where tileiras
+reports it.
+
 **A model written once.** Qwen3.5-4B's decode and prefill were run by Vallmo
 (`~/dev/jool/Vallmo`): 1,883 lines of cuTile kernels written by hand
 (`src/kernels`, speculative decoding's apart) under a model that calls them.
@@ -1262,7 +1308,26 @@ a cleared cache, now differs from a law that prices warm loads warm.
 Nothing of this is re-measured on the Ada. Tables, scripts and logs:
 ~/dev/jool/challengers/overfit-2026-11-13/ (`m2/` the outcomes, `form/` the
 grid and fits), devnum-2026-11-13/ and stageb-2026-11-14/ (`tables/` the
-timings and offline fits, `box*/` the gates and reductions). Closes when, on each device judged
+timings and offline fits, `box*/` the gates and reductions).
+
+Open, named by the audit of measured constants (21 November,
+`~/dev/jool/challengers/comment-cleanup-2026-11-21/AUDIT.md`):
+
+- Whether two estimates are a close call is `ESTIMATE_ERROR`, 1.5
+  (`close_call` in `src/Compiler/cover/choose.jl`, which `refuted` asks),
+  while the error calibration fits for each package is read only to grow
+  variants (`estimate_error`). What is estimated outside 1.5 of the best is
+  never timed, and the 4B and the LSTM have been misestimated by more.
+- `NOISE`, 5%, the margin of every measured decision, is a constant no
+  device re-derives, though calibration repeats its timings; `OVERLAP`,
+  5%, is XLA's and never fitted.
+- The estimate has no occupancy and no worker warps (`Work`), so variants
+  that differ only in them estimate as their parent and win only measured.
+- Every fitted rate passes through the timing protocol's constants
+  (`CROSSING_HOLDS`, the counts of samples, the buffer of twice the cache
+  that clears it, in `ext/CUDAExt.jl`), which no device re-derives.
+
+Closes when, on each device judged
 alone, the 4B's and the corpus's unmeasured steps are within 5% of their
 measured ones (the 4B at one sequence is, on both), with products, refolds,
 work recomputed in a launch and the two held corrections priced by the one
