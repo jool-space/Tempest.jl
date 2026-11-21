@@ -194,9 +194,9 @@ function group_bytes(p::Plan, g::Group)
         a = graph.values[v].definition.into.value
         loaded(a) || delete!(reads, a)
     end
-    written(v) = !p.stored[v] ? 0 : starts_from_storage(graph, v) ? combined_bytes(graph.values[v]) : value_bytes(graph.values[v])
+    written_bytes(v) = !p.stored[v] ? 0 : starts_from_storage(graph, v) ? combined_bytes(graph.values[v]) : value_bytes(graph.values[v])
     found = GroupLoads(graph, g)
-    Float64(sum(v -> read_bytes(p, g, found, v), reads; init = 0) + sum(written, members(g); init = 0))
+    Float64(sum(v -> read_bytes(p, g, found, v), reads; init = 0) + sum(written_bytes, members(g); init = 0))
 end
 
 """
