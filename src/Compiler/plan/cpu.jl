@@ -136,10 +136,10 @@ function run_reduction!(g::Group, buffers, graph)
             buffers[m] = evaluate_term(g.terms[m], ntuple(_ -> 0, length(D)), nothing, buffers, stats, graph)
             continue
         end
-        kept = [findfirst(k -> p == var(k), eachindex(D)) for p in placement(graph, g, m)]
+        domain_axes = [findfirst(k -> p == var(k), eachindex(D)) for p in placement(graph, g, m)]
         out = Array{val.eltype}(undef, val.dims)
         for I in CartesianIndices(val.dims)
-            x = ntuple(k -> (j = findfirst(==(k), kept)) === nothing ? 0 : I[j] - 1, length(D))
+            x = ntuple(k -> (j = findfirst(==(k), domain_axes)) === nothing ? 0 : I[j] - 1, length(D))
             out[I] = evaluate_term(g.terms[m], x, nothing, buffers, stats, graph)
         end
         buffers[m] = out
