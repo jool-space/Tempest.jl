@@ -127,6 +127,15 @@ function normalize(constant::Int, terms, d::Domain)
         collected[atom] = get(collected, atom, 0) + c
     end
     filter!(p -> p.second != 0, collected)
+    constant += fold_remainders!(collected, d)
+    sorted = sort!(collect(collected); by = p -> atom_key(p.first), lt = parts_isless)
+    Affine(constant, Tuple(sorted))
+end
+
+# Each remainder whose quotient is there with `d` times its coefficient is
+# replaced by what it and the quotient make, `c·e`; the constant that adds.
+function fold_remainders!(collected, d::Domain)
+    added = 0
     changed = true
     while changed
         changed = false
@@ -137,7 +146,7 @@ function normalize(constant::Int, terms, d::Domain)
             delete!(collected, atom)
             delete!(collected, partner)
             whole = scale(atom.e, c)
-            constant += whole.constant
+            added += whole.constant
             for (a, k) in whole.terms
                 collected[a] = get(collected, a, 0) + k
             end
@@ -146,15 +155,20 @@ function normalize(constant::Int, terms, d::Domain)
             break
         end
     end
-    sorted = sort!(collect(collected); by = p -> atom_key(p.first), lt = parts_isless)
-    Affine(constant, Tuple(sorted))
+    added
+end
+
+# The atom that `e` is, where it is one and nothing else.
+function sole_atom(e::Affine)
+    length(e.terms) == 1 && e.constant == 0 && e.terms[1].second == 1 || return nothing
+    e.terms[1].first
 end
 
 # The division a remainder pairs with, as `fdiv` writes it when that is one
 # atom.
 function quotient(m::Mod, d::Domain)
-    q = fdiv(m.e, m.d, d)
-    q.constant == 0 && length(q.terms) == 1 && q.terms[1].second == 1 ? q.terms[1].first : Div(m.e, m.d)
+    atom = sole_atom(fdiv(m.e, m.d, d))
+    atom === nothing ? Div(m.e, m.d) : atom
 end
 
 scale(a::Affine, c::Int) =
@@ -191,14 +205,10 @@ end
 # the others and the divisor drops out of the division.
 function split_common(e::Affine, k::Int, d::Domain)
     for g in proper_divisors(k)
-        big = Pair{Atom, Int}[]
-        small = Pair{Atom, Int}[]
-        for (atom, c) in e.terms
-            c % g == 0 ? push!(big, atom => c ÷ g) : push!(small, atom => c)
-        end
-        s = normalize(mod(e.constant, g), small, d)
+        constant_big, big, constant_small, small = split_divisible(e, g)
+        s = normalize(constant_small, small, d)
         lo, hi = affine_range(s, d)
-        lo >= 0 && hi < g && return (g, normalize(fld(e.constant, g), big, d), s)
+        lo >= 0 && hi < g && return (g, normalize(constant_big, big, d), s)
     end
     nothing
 end
@@ -222,9 +232,8 @@ function fdiv(e::Affine, k::Int, d::Domain)
         return add(quotient, fld(lo, k), d)
     end
     # Nested divisions compose: fld(fld(x, a), b) == fld(x, a·b).
-    if length(rest.terms) == 1 && rest.constant == 0 && rest.terms[1].second == 1 &&
-       rest.terms[1].first isa Div
-        inner = rest.terms[1].first
+    inner = sole_atom(rest)
+    if inner isa Div
         return add(quotient, fdiv(inner.e, inner.d * k, d), d)
     end
     common = split_common(rest, k, d)
@@ -247,9 +256,9 @@ function fmod(e::Affine, k::Int, d::Domain)
     lo, hi = affine_range(rest, d)
     lo >= 0 && hi < k && return rest
     # mod(mod(x, a), b) == mod(x, b) when b divides a.
-    if length(rest.terms) == 1 && rest.constant == 0 && rest.terms[1].second == 1 &&
-       rest.terms[1].first isa Mod && rest.terms[1].first.d % k == 0
-        return fmod(rest.terms[1].first.e, k, d)
+    inner = sole_atom(rest)
+    if inner isa Mod && inner.d % k == 0
+        return fmod(inner.e, k, d)
     end
     common = split_common(rest, k, d)
     if common !== nothing
