@@ -218,6 +218,13 @@ function load_view(c::Context, v, index)
     view === nothing ? local_view(c.g, v, index, c.s.tiling) : view
 end
 
+# The tile axis of the tiling that domain variable `n` lies on, or nothing.
+tile_axis_of(c::Context, n) = findfirst(ax -> n in ax.axes, c.s.tiling)
+
+kept_axes(c::Context) = [i for i in eachindex(c.s.tiling) if !c.s.tiling[i].reduced]
+
+terms_of(c::Context, ms) = [c.g.terms[m] for m in ms]
+
 # A tile of one lane along every tile axis.
 unit_shape(c::Context) = ntuple(_ -> 1, length(c.s.tiling))
 
@@ -226,7 +233,7 @@ unit_shape(c::Context) = ntuple(_ -> 1, length(c.s.tiling))
 # axis's group; an Int32 tile over the tile axes, zero outside the tiling.
 function variable_tile(c::Context, n, @nospecialize(indices))
     ones = unit_shape(c)
-    i = findfirst(ax -> n in ax.axes, c.s.tiling)
+    i = tile_axis_of(c, n)
     i === nothing && return :($(ct.broadcast_to)($(ct.Tile)(Int32(0)), $ones))
     ax = c.s.tiling[i]
     lanes = :(reshape($(ct.arange)($(ax.tile)), $(lane_shape(length(ones), i, ax.tile))))
@@ -271,7 +278,7 @@ Base.@nospecializeinfer function load_tile(k::TileKernel, c::Context, t::Load, @
     v === nothing || return load_nd(argument!(k, value_spec(c, v)), v, tile(c), indices, offset_at(c, v, indices))
     shape = spanned_shape(c, t)
     linear = address(c.g.values[t.value], t.index, Domain(c.g.domain))
-    flat = argument!(k, ArgSpec(t.value, 0, (storage_length(c.g.values[t.value]),), (1,)))
+    flat = argument!(k, flat_spec(c, t.value))
     lanes = :($(ct.broadcast_to)($(index_tile(k, c, linear, indices)), $shape) .+ Int32(1))
     axes = findall(>(1), shape)
     mask = isempty(axes) ? nothing : :($(ct.broadcast_to)($(inside(c, axes, indices)), $shape))
@@ -347,7 +354,7 @@ block_scalar(c::Context, e::Affine, @nospecialize(indices)) =
         :($x + Int32($k) * $(block_scalar(c, atom, indices)))
     end
 function block_scalar(c::Context, a::Var, @nospecialize(indices))
-    i = findfirst(ax -> a.n in ax.axes, c.s.tiling)
+    i = tile_axis_of(c, a.n)
     i === nothing && return :(Int32(0))
     decode(c, c.s.tiling[i], a.n, :($(indices[i]) - Int32(1)); tile = false)
 end
@@ -558,7 +565,7 @@ function observe!(st, f, A, T, state)
     name = gensym(:stat)
     value = :($(Observe(f)).($(state...)))
     R = fold_types(f, A).observed
-    push!(st, :($name = $(R === T ? value : :(convert($(ct.Tile){$T}, $value)))))
+    push!(st, :($name = $(R === T ? value : converted_tile(T, value))))
     name
 end
 
@@ -567,7 +574,7 @@ end
 function as_accumulator(st, x, A, T, shape)
     x isa Vector && return map((x, A, T) -> as_accumulator(st, x, A, T, shape), x, fieldtypes(A), fieldtypes(T))
     name = gensym(:x)
-    converted = A === T ? tile_of(x) : :(convert($(ct.Tile){$A}, $(tile_of(x))))
+    converted = A === T ? tile_of(x) : converted_tile(A, tile_of(x))
     push!(st, :($name = $(ct.broadcast_to)($converted, $shape)))
     name
 end
@@ -625,7 +632,7 @@ flat_spec(c::Context, r) = ArgSpec(r, 0, (storage_length(c.g.values[r]),), (1,))
 # those landing at a position winning.
 Base.@nospecializeinfer function scatter_tiles!(k, st, c::Context, rs, @nospecialize(names), @nospecialize(indices))
     isempty(rs) && return
-    emit_tiles!(k, st, c, [c.g.terms[r] for r in rs], names, indices...)
+    emit_tiles!(k, st, c, terms_of(c, rs), names, indices...)
     valid = tile_mask!(st, c, indices)
     for r in rs
         val = c.g.values[r]
@@ -772,7 +779,7 @@ end
 Base.@nospecializeinfer function tile_states!(k, st, c::Context, rs, @nospecialize(names), @nospecialize(indices))
     states = Dict{Int, Vector{Symbol}}()
     isempty(rs) && return states
-    emit_tiles!(k, st, c, [c.g.terms[r] for r in rs], names, indices...)
+    emit_tiles!(k, st, c, terms_of(c, rs), names, indices...)
     valid = tile_mask!(st, c, indices)
     for r in rs
         f, A = fold_of(c, r), accumulator(c, r)
@@ -896,15 +903,17 @@ end
 # matrix; and back.
 function matrix_tile(c::Context, x, u, w)
     tu, tw = tile(c)[u], tile(c)[w]
-    full = ntuple(q -> q == u ? tu : q == w ? tw : 1, length(c.s.tiling))
-    m = :(reshape($(ct.broadcast_to)($(tile_of(x)), $full), $(u < w ? (tu, tw) : (tw, tu))))
-    u < w ? m : :(permutedims($m, (2, 1)))
+    m = :(reshape($(ct.broadcast_to)($(tile_of(x)), $(matrix_lanes(c, u, w))), $(u < w ? (tu, tw) : (tw, tu))))
+    by_tiling_order(m, u, w)
 end
 
-function from_matrix(c::Context, m, u, w)
-    full = ntuple(q -> q == u ? tile(c)[u] : q == w ? tile(c)[w] : 1, length(c.s.tiling))
-    :(reshape($(u < w ? m : :(permutedims($m, (2, 1)))), $full))
-end
+from_matrix(c::Context, m, u, w) = :(reshape($(by_tiling_order(m, u, w)), $(matrix_lanes(c, u, w))))
+
+# The tile along axes `u` and `w`, one along the others.
+matrix_lanes(c::Context, u, w) = ntuple(q -> q == u || q == w ? tile(c)[q] : 1, length(c.s.tiling))
+
+# A matrix between its `(u, w)` order and the tiling's, the same exchange each way.
+by_tiling_order(m, u, w) = u < w ? m : :(permutedims($m, (2, 1)))
 
 # Accumulate step `t` of a product over tile axis `p` into `acc`.
 function accumulate_product!(st, c::Context, names, @nospecialize(product), acc, t, p = sweep_axis(c.s))
@@ -922,9 +931,8 @@ function accumulate_product!(st, c::Context, names, @nospecialize(product), acc,
     E = c.s.tiling[p].extent
     if E % tk != 0
         loaded(f) = f isa Load && !haskey(c.held, f.value)
-        inside(shape) = :(reshape($(ct.arange)($tk), $shape) .<= Int32($E) - ($t - Int32(1)) * Int32($tk))
-        loaded(fa) || push!(st, :($xa = ifelse.($(inside((1, tk))), $xa, $(zero(term_eltype(fa, c.g))))))
-        loaded(fb) || push!(st, :($xb = ifelse.($(inside((tk, 1))), $xb, $(zero(term_eltype(fb, c.g))))))
+        loaded(fa) || push!(st, :($xa = ifelse.($(lanes_inside(tk, E, (1, tk), t)), $xa, $(zero(term_eltype(fa, c.g))))))
+        loaded(fb) || push!(st, :($xb = ifelse.($(lanes_inside(tk, E, (tk, 1), t)), $xb, $(zero(term_eltype(fb, c.g))))))
     end
     Ta, Tb = term_eltype(fa, c.g), term_eltype(fb, c.g)
     if Ta !== Tb
@@ -932,8 +940,8 @@ function accumulate_product!(st, c::Context, names, @nospecialize(product), acc,
         # weight: the computed one rounds to the half type, and the product
         # runs on the half tensor cores, as attention in half precision does.
         H = Ta <: HalfFloat ? Ta : Tb
-        Ta === H || push!(st, :($xa = convert($(ct.Tile){$H}, $xa)))
-        Tb === H || push!(st, :($xb = convert($(ct.Tile){$H}, $xb)))
+        Ta === H || push!(st, :($xa = $(converted_tile(H, xa))))
+        Tb === H || push!(st, :($xb = $(converted_tile(H, xb))))
     end
     single = Ta === Float32 && Tb === Float32
     if c.s.precision === :tf32x3 && single
@@ -948,8 +956,8 @@ function accumulate_product!(st, c::Context, names, @nospecialize(product), acc,
         return
     end
     if c.s.precision === :tf32 && single
-        push!(st, :($xa = convert($(ct.Tile){$(ct.TFloat32)}, $xa)))
-        push!(st, :($xb = convert($(ct.Tile){$(ct.TFloat32)}, $xb)))
+        push!(st, :($xa = $(converted_tile(ct.TFloat32, xa))))
+        push!(st, :($xb = $(converted_tile(ct.TFloat32, xb))))
     end
     push!(st, :($acc = muladd($xa, $xb, $acc)))
 end
@@ -1035,7 +1043,7 @@ end
 function matrix_of(c::Context, names, x::Term, u, w)
     key = matrix_key(c, x)
     haskey(names, key) || return matrix_tile(c, names[x], u, w)
-    u < w ? names[key] : :(permutedims($(names[key]), (2, 1)))
+    by_tiling_order(names[key], u, w)
 end
 
 # A body that folds elementwise holds a step of itself in the tile, at most
@@ -1114,7 +1122,6 @@ Base.@nospecializeinfer function emit_fold!(k, st, c::Context, t::Recomputed, @n
     once = Dict{Term, Any}()
     hoist_folds!(k, st, e, roots, once, (indices..., Int32(1)), (p,))
     shape = Base.setindex(spanned_shape(e, t.body), tp, p)
-    # A fold that does not sum, in one step, folds the tile directly.
     direct = sums === nothing && steps == 1
     acc = sums !== nothing ? sum_accumulators!(st, e, f, t.body, sums, p, gensym(:acc)) : [gensym(:acc) for _ in fold_init(f, A)]
     sums !== nothing || direct || init_state!(st, acc, f, A, shape)
@@ -1123,8 +1130,7 @@ Base.@nospecializeinfer function emit_fold!(k, st, c::Context, t::Recomputed, @n
             for (r, x) in hoisted)
         names = emit_tiles!(k, loop, e, roots, merge!(pieces, once), indices..., at)
         valid = gensym(:valid)
-        lanes = ntuple(q -> q == p ? tp : 1, p)
-        push!(loop, :($valid = reshape($(ct.arange)($tp), $lanes) .<= Int32($E) - ($at - Int32(1)) * Int32($tp)))
+        push!(loop, :($valid = $(lanes_inside(tp, E, lane_shape(p, p, tp), at))))
         if sums !== nothing
             sum_step!(k, loop, e, f, t.body, sums, acc, names, valid, (indices..., at), p)
         else
@@ -1141,10 +1147,11 @@ Base.@nospecializeinfer function emit_fold!(k, st, c::Context, t::Recomputed, @n
     push!(st, :($result = reshape($stat, $(shape[1:n]))))
     # A sum of one product over the plane of the fold's value is a matrix
     # already: its observation over the product's matrix is the value's.
-    if matrix !== nothing && f isa SumFold && sums !== nothing && length(sums) == 1 && sums[1][2] !== nothing
+    single_product = f isa SumFold && sums !== nothing && length(sums) == 1 && sums[1][2] !== nothing
+    if matrix !== nothing && single_product
         i, j = sums[1][2][3], sums[1][2][4]
         if plane(c, t) == minmax(i, j)
-            matrix[] = observe!(st, f, A, T, Any[i < j ? only(acc) : :(permutedims($(only(acc)), (2, 1)))])
+            matrix[] = observe!(st, f, A, T, Any[by_tiling_order(only(acc), i, j)])
         end
     end
     result
