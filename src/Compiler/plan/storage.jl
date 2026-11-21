@@ -67,12 +67,14 @@ function storage(p::Plan, replaces = Pair{Int, Int}[]; in_place = k -> true, sec
     order = run_order(writes.needs, writes.streams, map(seconds, eachindex(p.groups)))
     position = invperm(order)
     ordered = Plan(p.graph, p.stored, p.groups[order], map(o -> o == 0 ? 0 : position[o], p.owner))
-    # What each kernel reads, by its place in the order they run, in order.
     reading = [sort!(collect(reads[j])) for j in order]
     placed = slotting(ordered, reading, order, writes.overwrites, in_place)
     ordered, order, Storage(placed.lifetimes, placed.slots, placed.pool.sizes, placed.pool.devices, writes.donated, writes.staged,
         writes.overwrites, placed.reused)
 end
+
+# The values the results read.
+result_value_set(graph) = Set(o.value for o in graph.results if o isa Read)
 
 # What kernels of `p` write over storage they or others read, kernel `k`
 # reading the values `reads[k]`, and the needs that order them so: each
@@ -90,7 +92,7 @@ function overwriting(p::Plan, reads, replaces, in_place)
     end
     after = [Int[] for _ in p.groups]
     foreach(k -> foreach(j -> push!(after[j], k), needs[k]), eachindex(needs))
-    results = Set(o.value for o in graph.results if o isa Read)
+    results = result_value_set(graph)
     streams = [group_stream(p, g) for g in p.groups]
     base(v) = p.owner[v] > 0 ? overwritable(graph, p.groups[p.owner[v]], v) : nothing
     overwrites, overwritten, bases = Pair{Int, Int}[], Set{Int}(), Set{Int}()
@@ -103,16 +105,16 @@ function overwriting(p::Plan, reads, replaces, in_place)
     # each a pass over every kernel for each kernel. A kernel on another
     # stream it is not made to run after, which would hold one stream for
     # another by storage alone: it must run before `k` already.
-    function follow!(added, k, a)
-        readers_apart = Int[]
-        js = Int[]
+    function run_after_readers!(added, k, a)
+        readers_on_other_streams = Int[]
+        readers_on_stream = Int[]
         for j in get(readers, a, Int[])
-            j == k || j in needs[k] || push!(streams[j] == streams[k] ? js : readers_apart, j)
+            j == k || j in needs[k] || push!(streams[j] == streams[k] ? readers_on_stream : readers_on_other_streams, j)
         end
-        all(j -> runs_after(after, j, [k]), readers_apart) || return false
-        isempty(js) && return true
-        runs_after(after, k, js) && return false
-        foreach(j -> (push!(needs[k], j); push!(after[j], k); push!(added, k => j)), js)
+        all(j -> runs_after(after, j, [k]), readers_on_other_streams) || return false
+        isempty(readers_on_stream) && return true
+        runs_after(after, k, readers_on_stream) && return false
+        foreach(j -> (push!(needs[k], j); push!(after[j], k); push!(added, k => j)), readers_on_stream)
         true
     end
     undo!(added) = foreach(((k, j),) -> (delete!(needs[k], j); pop!(after[j])), Iterators.reverse(added))
@@ -122,7 +124,7 @@ function overwriting(p::Plan, reads, replaces, in_place)
         any(((v, b),) -> v in overwritten || b in bases, pairs) && return false
         added = Pair{Int, Int}[]
         for (v, b) in pairs
-            follow!(added, p.owner[v], b) && continue
+            run_after_readers!(added, p.owner[v], b) && continue
             undo!(added)
             return false
         end
@@ -145,7 +147,7 @@ function overwriting(p::Plan, reads, replaces, in_place)
             continue
         end
         k = p.owner[r]
-        if k > 0 && !(r in taking) && in_place(k) && writes_over(graph, p.groups[k], r, a) && follow!(Pair{Int, Int}[], k, a)
+        if k > 0 && !(r in taking) && in_place(k) && writes_over(graph, p.groups[k], r, a) && run_after_readers!(Pair{Int, Int}[], k, a)
             push!(donated, r => a)
             push!(taking, r)
             continue
@@ -165,18 +167,17 @@ end
 # from, and the values that took the slot of one their kernel reads last.
 function slotting(p::Plan, reading, order, overwrites, in_place)
     graph = p.graph
-    results = Set(o.value for o in graph.results if o isa Read)
+    results = result_value_set(graph)
     n = length(graph.values)
     ordering = plan_order(p)
-    # Each value's last kernel, and on each stream its last that uses it.
-    last = copy(p.owner)
-    users = zeros(Int, length(ordering.streams), n)
-    foreach(v -> p.owner[v] > 0 && (users[ordering.on[p.owner[v]], v] = p.owner[v]), 1:n)
+    last_kernel = copy(p.owner)
+    last_use_on_stream = zeros(Int, length(ordering.streams), n)
+    foreach(v -> p.owner[v] > 0 && (last_use_on_stream[ordering.on[p.owner[v]], v] = p.owner[v]), 1:n)
     for (k, rs) in enumerate(reading), r in rs
-        last[r] = max(last[r], k)
-        users[ordering.on[k], r] = k
+        last_kernel[r] = max(last_kernel[r], k)
+        last_use_on_stream[ordering.on[k], r] = k
     end
-    lifetimes = [p.owner[v] > 0 ? (p.owner[v]:last[v]) : (1:0) for v in 1:n]
+    lifetimes = [p.owner[v] > 0 ? (p.owner[v]:last_kernel[v]) : (1:0) for v in 1:n]
     slots = zeros(Int, n)
     pool = SlotPool(ordering)
     over = Dict(overwrites)
@@ -184,15 +185,15 @@ function slotting(p::Plan, reading, order, overwrites, in_place)
     # A value its kernel reads for the last time, at the address the kernel
     # writes `v`, a value of `v`'s size in a slot no other value of the kernel
     # took so: its storage, which `v` may take; nothing otherwise.
-    function dying(v)
+    function dying_under(v)
         k = p.owner[v]
         g = p.groups[k]
         # A scan's or a recurrence's kernel writes a step before it reads the next.
         g.kind isa Union{ReductionKind, PointwiseKind} && in_place(order[k]) || return nothing
+        read_last_here(b) = slots[b] > 0 && vacated(pool, slots[b], k) && !((slots[b], k) in taken) && last_kernel[b] == k && p.owner[b] != k && !(b in results)
+        same_size(b) = value_bytes(graph.values[b]) == value_bytes(graph.values[v]) && graph.values[b].eltype == graph.values[v].eltype
         for b in reading[k]
-            slots[b] > 0 && vacated(pool, slots[b], k) && !((slots[b], k) in taken) && last[b] == k && p.owner[b] != k && !(b in results) || continue
-            value_bytes(graph.values[b]) == value_bytes(graph.values[v]) && graph.values[b].eltype == graph.values[v].eltype || continue
-            writes_over(graph, g, v, b) && return b
+            read_last_here(b) && same_size(b) && writes_over(graph, g, v, b) && return b
         end
         nothing
     end
@@ -200,20 +201,20 @@ function slotting(p::Plan, reading, order, overwrites, in_place)
         if haskey(over, v)
             # The slot of the contents it writes over; none over an argument's storage.
             s = slots[over[v]]
-            s > 0 && occupy!(pool, s, view(users, :, v))
+            s > 0 && occupy!(pool, s, view(last_use_on_stream, :, v))
             slots[v] = s
             continue
         end
-        b = dying(v)
+        b = dying_under(v)
         if b !== nothing
             s = slots[b]
             push!(taken, (s, p.owner[v]))
-            occupy!(pool, s, view(users, :, v))
+            occupy!(pool, s, view(last_use_on_stream, :, v))
             slots[v] = s
             push!(reused, v => b)
             continue
         end
-        slots[v] = place!(pool, value_bytes(graph.values[v]), p.owner[v], view(users, :, v), graph.devices[v])
+        slots[v] = place!(pool, value_bytes(graph.values[v]), p.owner[v], view(last_use_on_stream, :, v), graph.devices[v])
     end
     (; lifetimes, slots, pool, reused)
 end
@@ -300,8 +301,8 @@ function place!(pool::SlotPool, bytes, k, until, device)
             _, s, h = heap_pop!(heap)
             h == held[s] || continue
             (pending[(σ, s)] -= 1) == 0 || continue
-            each = get!(() -> Int[], pool.free_sizes, σ)
-            haskey(free, (σ, sizes[s])) || insert!(each, searchsortedfirst(each, sizes[s]), sizes[s])
+            sizes_free = get!(() -> Int[], pool.free_sizes, σ)
+            haskey(free, (σ, sizes[s])) || insert!(sizes_free, searchsortedfirst(sizes_free, sizes[s]), sizes[s])
             heap_push!(get!(() -> Tuple{Int, Int}[], free, (σ, sizes[s])), (s, h))
         end
     end
@@ -323,16 +324,16 @@ end
 # another stream took since it was freed is stale and passed over.
 function take_free!(pool::SlotPool, σ, bytes)
     (; free, held) = pool
-    each = get!(() -> Int[], pool.free_sizes, σ)
-    while !isempty(each)
-        i = min(searchsortedfirst(each, bytes), length(each))
-        heap = free[(σ, each[i])]
+    sizes_free = get!(() -> Int[], pool.free_sizes, σ)
+    while !isempty(sizes_free)
+        i = min(searchsortedfirst(sizes_free, bytes), length(sizes_free))
+        heap = free[(σ, sizes_free[i])]
         while !isempty(heap)
             s, h = heap_pop!(heap)
-            h == held[s] && (isempty(heap) && (delete!(free, (σ, each[i])); deleteat!(each, i)); return s)
+            h == held[s] && (isempty(heap) && (delete!(free, (σ, sizes_free[i])); deleteat!(sizes_free, i)); return s)
         end
-        delete!(free, (σ, each[i]))
-        deleteat!(each, i)
+        delete!(free, (σ, sizes_free[i]))
+        deleteat!(sizes_free, i)
     end
     0
 end
