@@ -4,7 +4,11 @@
 #         [--tag NAME] [--watch SECONDS] [--chunk N] [--lock FILE]
 #
 # draws a program for each seed from LO to HI (gen.jl: maps, folds, scans,
-# layouts, gathers, writes, products and loops, as source) and checks it
+# layouts, gathers, writes, products and loops, as source; seeds from
+# 1_000_000 on draw from the second vocabulary, which adds element types
+# meeting in maps, folds, scans and products of Bools and small integers,
+# stacked layouts and indices of every integer type, see gen.jl's
+# `EDITIONS`) and checks it
 # stage by stage (check.jl): eager Julia in Float64 is the reference; the
 # program traced, interpreted and prepared on the CPU, and prepared again with
 # random values riding a recurrence; its gradient against central

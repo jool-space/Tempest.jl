@@ -5,16 +5,18 @@
 # or the whole case is a loop over states. Its extents are named, and its
 # source and arguments are rendered from them, so that the shrinker can make
 # them smaller; its arguments are drawn from its seed and their names, so that
-# they are the same for the same extents however the statements change.
+# they are the same for the same extents however the statements change. Which
+# statements a family holds is its seed's vocabulary (see `EDITIONS`).
 module Gen
 
 using Random
 
 """
 An argument: its name, its extents as expressions in the case's extent names,
-and how its contents are drawn: `:float` from a normal distribution times
-`scale`, `:index` from `1:of`, `:distinct` from `1:of` without repeats, and
-`:position` a single integer of `1:of`.
+how its contents are drawn, and their element type: `:float` from a normal
+distribution times `scale`, in Float64; `:index` from `1:of`, `:distinct` from
+`1:of` without repeats, and `:position` a single integer of `1:of`, each in
+the integer type `type` names.
 """
 struct Arg
     name::String
@@ -22,9 +24,10 @@ struct Arg
     kind::Symbol
     of::String
     scale::Float64
+    type::String
 end
 
-Arg(name, dims; scale = 1.0) = Arg(name, dims, :float, "", scale)
+Arg(name, dims; scale = 1.0) = Arg(name, dims, :float, "", scale, "Float64")
 
 struct Case
     seed::Int
@@ -73,20 +76,21 @@ end
 # The seed an argument's contents are drawn from: the case's and the name's.
 data_seed(seed, name) = seed * 1_000_003 + foldl((h, c) -> (31h + Int(c)) % 1_000_003, codeunits(name); init = 7)
 
-# The expression that draws an argument's contents, in Float64.
+# The expression that draws an argument's contents, in its element type; a
+# position of Int as `rand` draws it, already an Int.
 function construction(a::Arg, seed, extents)
     s = data_seed(seed, a.name)
     dims = join((measure(d, extents) for d in a.dims), ", ")
     a.kind === :float && return "$(a.scale) .* randn(Xoshiro($s), $dims)"
     n = measure(a.of, extents)
-    a.kind === :index && return "Int32.(rand(Xoshiro($s), 1:$n, $dims))"
-    a.kind === :distinct && return "Int32.(randperm(Xoshiro($s), $n)[1:$dims])"
-    "rand(Xoshiro($s), 1:$n)"
+    a.kind === :index && return "$(a.type).(rand(Xoshiro($s), 1:$n, $dims))"
+    a.kind === :distinct && return "$(a.type).(randperm(Xoshiro($s), $n)[1:$dims])"
+    a.type == "Int" ? "rand(Xoshiro($s), 1:$n)" : "$(a.type)(rand(Xoshiro($s), 1:$n))"
 end
 
 const PRELUDE = """
 using Tempest, Random, LinearAlgebra
-import Tempest as T, Tempest.Compiler as C
+import Tempest as T, Tempest.Compiler as C, BFloat16s
 σ(x) = 1 / (1 + exp(-x))
 """
 
@@ -110,7 +114,7 @@ function standalone(c::Case, E = Float64)
     String(take!(io))
 end
 
-"The arguments' contents: floats in Float64, indices in Int32."
+"The arguments' contents, each in its element type."
 function materialize(c::Case)
     m = Module(:Draw)
     Core.eval(m, :(using Random))
@@ -137,8 +141,22 @@ struct Value
     tied::Bool
 end
 
+"""
+What a seed draws from: each family's statements, all of them together, and
+the integer type of an index argument of a kind and of up to `n` positions,
+drawn as `integer(rng, kind, n)`.
+"""
+struct Vocabulary
+    families::Dict{Symbol, Vector{Function}}
+    ops::Vector{Function}
+    integer::Function
+end
+
+Vocabulary(families, integer) = Vocabulary(families, reduce(vcat, values(families)), integer)
+
 mutable struct Builder
     rng::Xoshiro
+    vocabulary::Vocabulary
     big::Bool
     extents::Dict{String, Int}
     args::Vector{Arg}
@@ -149,7 +167,7 @@ mutable struct Builder
     ops::Vector{Symbol}
 end
 
-Builder(rng, big) = Builder(rng, big, Dict{String, Int}(), Arg[], Arg[], String[], Value[], 0, Symbol[])
+Builder(rng, vocabulary, big) = Builder(rng, vocabulary, big, Dict{String, Int}(), Arg[], Arg[], String[], Value[], 0, Symbol[])
 
 elements(b, dims) = prod(d -> measure(d, b.extents), dims; init = 1)
 
@@ -195,9 +213,11 @@ function weight!(b, dims; scale = 1 / sqrt(max(1, measure(last(dims), b.extents)
     b.args[end].name
 end
 
+# An integer argument of `kind`, its element type the vocabulary's.
 function index!(b, dims, kind, of)
     prefix = kind === :position ? "t" : "i"
-    push!(b.args, Arg(prefix * "$(count(a -> startswith(a.name, prefix), b.args) + 1)", dims, kind, of, 1.0))
+    type = b.vocabulary.integer(b.rng, kind, measure(of, b.extents))
+    push!(b.args, Arg(prefix * "$(count(a -> startswith(a.name, prefix), b.args) + 1)", dims, kind, of, 1.0, type))
     b.args[end].name
 end
 
@@ -209,10 +229,10 @@ wrap(x) = occursin(r"^[A-Za-z0-9]+$", x) ? x : "(" * x * ")"
 tup(xs) = "(" * join(xs, ", ") * (length(xs) == 1 ? ",)" : ")")
 dims_keyword(ds) = length(ds) == 1 ? string(only(ds)) : tup(ds)
 
-# The positions along dimension `i`, as a range broadcast along the others;
-# in Int32 with `int`, since a plain range is Int64 and would promote.
-function positions(dims, i; int = false)
-    range = int ? "Int32(1):Int32($(D(dims[i])))" : "1:$(D(dims[i]))"
+# The positions along dimension `i`, as a range broadcast along the others,
+# a range of Int or of the integer type `type` names.
+function positions(dims, i; type = "Int")
+    range = type == "Int" ? "1:$(D(dims[i]))" : "$type(1):$type($(D(dims[i])))"
     length(dims) == 1 && return "($range)"
     "reshape($range, " * join((j == i ? ":" : "1" for j in eachindex(dims)), ", ") * ")"
 end
@@ -286,10 +306,34 @@ function index_values!(b)
     a = pick(b, ranked)
     a === nothing && return false
     r = length(a.dims)
-    p = positions(a.dims, rand(b.rng, 1:r); int = true)
-    q = positions(a.dims, rand(b.rng, 1:r); int = true)
+    # In Int32, since a plain range is Int64 and would promote.
+    p = positions(a.dims, rand(b.rng, 1:r); type = "Int32")
+    q = positions(a.dims, rand(b.rng, 1:r); type = "Int32")
     x = a.name
     e = rand(b.rng, ["$x .+ {0.1} .* mod.(Int32(3) .* $p .+ $q, Int32(5))", "$x .* {0.1} .* (fld.($p, Int32(2)) .+ $q)"])
+    emit!(b, a.dims, e; tied = a.tied)
+end
+
+# The integer types that hold `1:n`, and the float types narrower than
+# Float64 that a constant may be of.
+integers(n) = [string(T) for T in (Int8, Int16, Int32, Int64, UInt8, UInt16, UInt32) if n <= typemax(T)]
+const NARROW = ("Float32", "Float16", "BFloat16s.BFloat16")
+
+# Element types meeting in a map, as Julia's arithmetic promotes them: a
+# float value with a constant of a narrower float type, or with integers, a
+# constant, a range or an array of an integer type.
+function mixed_map!(b)
+    a = pick(b, ranked)
+    a === nothing && return false
+    x = a.name
+    F = rand(b.rng, NARROW)
+    r = length(a.dims)
+    p = positions(a.dims, rand(b.rng, 1:r); type = rand(b.rng, integers(measure(a.dims[r], b.extents) + 3)))
+    I = rand(b.rng, integers(3))
+    choices = ["$x .* $F(0.3)", "$x ./ $F(3)", "$F(1.5) .^ $x", "atan.($x, $F(0.7))", "atan.($F(0.7), $x)", "$x .^ $I(2)",
+        "$x .+ $I(2)", "$x .* {0.1} .* $p", :array]
+    e = rand(b.rng, choices)
+    e === :array && (e = "$x .* $(index!(b, a.dims, :index, "3"))")
     emit!(b, a.dims, e; tied = a.tied)
 end
 
@@ -321,6 +365,38 @@ function whole_fold!(b)
     choices = ["sum($x)", "sum(abs2, $x) * {0.1}"]
     a.tied || push!(choices, "maximum($x)", "minimum($x)")
     emit!(b, String[], rand(b.rng, choices))
+end
+
+# Folds of Bool and small-integer arrays, along axes or whole, maybe from an
+# initial value: of the type Base's operator returns, so that `sum` and
+# `count` widen to Int where `reduce(+, …)` keeps an Int8 and wraps; the
+# result scales the value it was taken of, or masks it where it is a Bool.
+function int_fold!(b)
+    a = pick(b, ranked)
+    a === nothing && return false
+    x = a.name
+    r = length(a.dims)
+    m = rand(b.rng, ["$x .> {0.0}", "abs.($x) .< {0.5}"])
+    I = rand(b.rng, integers(1))
+    S = rand(b.rng, filter(t -> startswith(t, "Int"), integers(1)))
+    o = rand(b.rng, [m, "$I.($m)"])
+    whole = rand(b.rng) < 0.25
+    ds = r >= 2 && rand(b.rng) < 0.15 ? sort!(randperm(b.rng, r)[1:2]) : [along(b, a)]
+    k = whole ? "" : "dims = " * dims_keyword(ds)
+    with(rest...) = join(filter(!isempty, [k; collect(rest)]), ", ")
+    keywords(rest...) = isempty(with(rest...)) ? "" : "; " * with(rest...)
+    counts = ["count($m$(keywords()))", "sum($o$(keywords()))", "sum($o$(keywords("init = $I(0)")))", "reduce(+, $o$(keywords()))",
+        "prod(ifelse.($m, $S(1), $S(-1))$(keywords()))", "maximum($I.($m)$(keywords()))", "mapreduce($I, +, $m$(keywords()))",
+        "sum(>({0.0}), $x$(keywords()))", "count(<({0.5}), $x$(keywords()))"]
+    bools = ["any($m$(keywords()))", "all($m$(keywords()))"]
+    dims = whole ? String[] : [i in ds ? "1" : d for (i, d) in enumerate(a.dims)]
+    if rand(b.rng) < 0.25
+        e = "ifelse.($(rand(b.rng, bools)), $x, {0.5} .* $x)"
+        return emit!(b, a.dims, e; tied = a.tied)
+    end
+    c = rand(b.rng, counts)
+    rand(b.rng) < 0.3 && return emit!(b, dims, whole ? "{0.01} * $c" : "{0.01} .* $c")
+    emit!(b, a.dims, "$x .* $c"; tied = a.tied)
 end
 
 # Folds whose state is a tuple, as Base spells them: a mean weighted by
@@ -381,6 +457,21 @@ function scan!(b)
     emit!(b, a.dims, rand(b.rng, choices); tied = a.tied)
 end
 
+# Scans of Bool and small-integer arrays, of the type Base's operator returns
+# as their folds are, scaling the value they were taken of.
+function int_scan!(b)
+    a = pick(b, ranked)
+    a === nothing && return false
+    x = a.name
+    k = "; dims = $(along(b, a))"
+    m = rand(b.rng, ["$x .> {0.0}", "abs.($x) .< {0.5}"])
+    I = rand(b.rng, integers(1))
+    S = rand(b.rng, filter(t -> startswith(t, "Int"), integers(1)))
+    c = rand(b.rng, ["cumsum($m$k)", "cumsum($I.($m)$k)", "accumulate(+, $m$k)", "accumulate(+, $I.($m)$k)",
+        "cumprod(ifelse.($m, $S(1), $S(-1))$k)", "accumulate(max, $I.($m)$k)"])
+    emit!(b, a.dims, "$x .* $c"; tied = a.tied)
+end
+
 function reversed_scan!(b)
     a = pick(b, ranked)
     a === nothing && return false
@@ -435,6 +526,56 @@ function permute!(b)
     length(a.dims) == 2 && return emit!(b, reverse(a.dims), rand(b.rng, ["permutedims($(a.name))", "transpose($(a.name))"]); tied = a.tied)
     perm = rand(b.rng, [[1, 3, 2], [2, 1, 3], [2, 3, 1], [3, 1, 2], [3, 2, 1]])
     emit!(b, a.dims[perm], "permutedims($(a.name), $(tup(perm)))"; tied = a.tied)
+end
+
+# Layouts stacked in one expression, as the tracer meets a reshape of a
+# reshape or a permutation of a permutation: merges, splits, permutations,
+# unit axes put in and dropped, and maybe the whole undone back to the
+# value's own extents, a reshape undone or an axis dropped and restored.
+function stacked!(b)
+    a = pick(b, ranked)
+    a === nothing && return false
+    e, dims = a.name, a.dims
+    steps = 0
+    for _ in 1:rand(b.rng, 2:3)
+        e, dims = layout_step(b, e, dims)
+        steps += 1
+    end
+    if rand(b.rng) < 0.4 && dims != a.dims
+        e = "reshape($e, $(join(D.(a.dims), ", ")))"
+        dims = a.dims
+    end
+    emit!(b, dims, e; tied = a.tied)
+end
+
+# One layout of `e`, of extents `dims`: its expression and extents after.
+function layout_step(b, e, dims)
+    r = length(dims)
+    steps = [:unit]
+    r >= 2 && push!(steps, :merge, :vec, :permute)
+    any(d -> factors(d) !== nothing, dims) && push!(steps, :split)
+    r > 1 && "1" in dims && push!(steps, :drop)
+    step = rand(b.rng, steps)
+    if step === :merge
+        i = rand(b.rng, 1:(r - 1))
+        new = [dims[1:(i - 1)]; wrap(dims[i]) * " * " * wrap(dims[i + 1]); dims[(i + 2):end]]
+    elseif step === :vec
+        return "vec($e)", [join(wrap.(dims), " * ")]
+    elseif step === :split
+        i = rand(b.rng, findall(d -> factors(d) !== nothing, dims))
+        new = [dims[1:(i - 1)]; factors(dims[i])...; dims[(i + 1):end]]
+    elseif step === :permute
+        perm = randperm(b.rng, r)
+        perm == 1:r && Base.reverse!(perm)
+        lazy = rand(b.rng) < 0.3
+        return (lazy ? "PermutedDimsArray($e, $(tup(perm)))" : "permutedims($e, $(tup(perm)))"), dims[perm]
+    elseif step === :drop
+        i = rand(b.rng, findall(==("1"), dims))
+        return "dropdims($e; dims = $i)", deleteat!(copy(dims), i)
+    else
+        new = insert!(copy(dims), rand(b.rng, 1:(r + 1)), "1")
+    end
+    "reshape($e, $(join(D.(new), ", ")))", new
 end
 
 function select!(b)
@@ -516,6 +657,25 @@ function gather_position!(b)
     emit!(b, deleteat!(copy(a.dims), i), "$(a.name)[$(selection(r, i, t))]"; tied = a.tied)
 end
 
+# By a range of an integer type other than Int, its every endpoint and step
+# of that type, read or viewed.
+function typed_range!(b)
+    a = pick(b, ranked)
+    a === nothing && return false
+    r = length(a.dims)
+    i = rand(b.rng, 1:r)
+    x = a.dims[i]
+    n = measure(x, b.extents)
+    I = rand(b.rng, integers(n))
+    choices = [("$I(1):$I({$x})", x), ("$I(1):$I(2):$I({$x})", "cld($x, 2)")]
+    startswith(I, "Int") && push!(choices, ("$I({$x}):$I(-1):$I(1)", x))
+    n >= 2 && push!(choices, ("$I(2):$I({$x})", wrap(x) * " - 1"))
+    sel, d = rand(b.rng, choices)
+    s = selection(r, i, sel)
+    e = rand(b.rng) < 0.3 ? "view($(a.name), $s)" : "$(a.name)[$s]"
+    emit!(b, [j == i ? d : y for (j, y) in enumerate(a.dims)], e; tied = a.tied)
+end
+
 # ---- writes
 
 # At distinct indices: where several land at one position a device lands any
@@ -587,6 +747,21 @@ function transposed_product!(b)
     emit!(b, [a.dims[1], c.dims[1]], "$x * transpose($(c.name))"; tied = a.tied || c.tied)
 end
 
+# A product of a mask, of Bools or of small integers, with itself or with
+# the value it was taken of: of the type Base's product returns, an Int of
+# two Bools, the integer type of two of one, the float of a Bool and a float.
+function mask_product!(b)
+    a = pick(b, v -> length(v.dims) == 2)
+    a === nothing && return false
+    x = a.name
+    m = rand(b.rng, ["($x .> {0.0})", "(abs.($x) .< {0.5})"])
+    I = rand(b.rng, integers(1))
+    P, Q = a.dims
+    rand(b.rng) < 0.4 && return emit!(b, [Q, Q], "transpose($m) * $x"; tied = true)
+    e, dims = rand(b.rng, [("transpose($m) * $m", [Q, Q]), ("$m * transpose($m)", [P, P]), ("$I.($m) * transpose($I.($m))", [P, P])])
+    emit!(b, dims, "{0.01} .* ($e)")
+end
+
 # A product by `contract`, its labels drawn: one axis contracted, another
 # maybe a batch, a new one from the weight, the result's in any order.
 function contract!(b)
@@ -609,17 +784,40 @@ end
 
 # ---- the cases
 
-const FAMILY_OPS = Dict(
-    :map => [unary!, binary!, position_mask!, value_mask!, index_values!],
-    :fold => [fold!, whole_fold!, tuple_fold!, logsumexp!, slice_fold!],
-    :scan => [scan!, reversed_scan!],
-    :layout => [reshape_merge!, reshape_split!, singleton!, permute!, select!, concat!, reverse!],
-    :gather => [gather!, gather_linear!, gather_position!],
-    :write => [write_indexed!, write_range!, write_scalar!],
-    :product => [product!, transposed_product!, contract!],
+# The first vocabulary: index arrays in Int32, positions in Int, and floats
+# of the case's one element type.
+const FIRST = Vocabulary(
+    Dict(
+        :map => [unary!, binary!, position_mask!, value_mask!, index_values!],
+        :fold => [fold!, whole_fold!, tuple_fold!, logsumexp!, slice_fold!],
+        :scan => [scan!, reversed_scan!],
+        :layout => [reshape_merge!, reshape_split!, singleton!, permute!, select!, concat!, reverse!],
+        :gather => [gather!, gather_linear!, gather_position!],
+        :write => [write_indexed!, write_range!, write_scalar!],
+        :product => [product!, transposed_product!, contract!],
+    ),
+    (rng, kind, n) -> kind === :position ? "Int" : "Int32",
 )
+
+# The second adds element types: index arguments of any integer type that
+# holds their positions, maps where types meet, folds, scans and products of
+# Bools and small integers, stacked layouts and ranges of integer types.
+const SECOND = Vocabulary(
+    mergewith(vcat, FIRST.families,
+        Dict(:map => [mixed_map!], :fold => [int_fold!], :scan => [int_scan!], :layout => [stacked!], :gather => [typed_range!], :product => [mask_product!])),
+    (rng, kind, n) -> rand(rng, integers(n)),
+)
+
+# The vocabularies the generator has had, each from the first seed that draws
+# from it. A seed names one program for good: results, fingerprints, shrunk
+# cases and found.jl keep it by seed alone, so a vocabulary once drawn from
+# never changes, and new statements come as a vocabulary on seeds of their
+# own.
+const EDITIONS = [typemin(Int) => FIRST, 1_000_000 => SECOND]
+
+vocabulary(seed) = last(EDITIONS[findlast(e -> first(e) <= seed, EDITIONS)])
+
 const FAMILIES = (:map, :fold, :scan, :layout, :gather, :write, :product, :loop)
-const OPS = reduce(vcat, values(FAMILY_OPS))
 
 function inputs!(b)
     r = rand(b.rng, (1, 2, 2, 2, 3))
@@ -644,21 +842,22 @@ end
 """
     generate(seed; big = false) -> Case
 
-The case drawn from `seed`: a family, a statement of it among up to five
-others, extents from the small sweep, or with `big` also around the tiles'
-multiples.
+The case drawn from `seed` in its vocabulary: a family, a statement of it
+among up to five others, extents from the small sweep, or with `big` also
+around the tiles' multiples.
 """
 function generate(seed; big = false)
     rng = Xoshiro(seed)
+    v = vocabulary(seed)
     family = rand(rng, FAMILIES)
-    family === :loop && return loop_case(seed, rng, big)
-    b = Builder(rng, big)
+    family === :loop && return loop_case(seed, rng, v, big)
+    b = Builder(rng, v, big)
     inputs!(b)
     inputs = length(b.pool)
     n = rand(rng, 1:5)
     at = rand(rng, 0:n)
     for k in 0:n
-        ops = k == at ? FAMILY_OPS[family] : rand(rng) < 0.4 ? FAMILY_OPS[:map] : OPS
+        ops = k == at ? v.families[family] : rand(rng) < 0.4 ? v.families[:map] : v.ops
         for _ in 1:20
             op = rand(rng, ops)
             op(b) || continue
@@ -678,8 +877,8 @@ end
 # A recurrence over one to three states (and maybe a number), stepping through
 # slices of an input or not, its weights passed in or captured from globals,
 # its states read after the loop or collected at each step.
-function loop_case(seed, rng, big)
-    b = Builder(rng, big)
+function loop_case(seed, rng, vocabulary, big)
+    b = Builder(rng, vocabulary, big)
     b.extents["H"] = big ? rand(rng, (16, 31, 32, 33, 64)) : rand(rng, (1, 2, 3, 4))
     batch = big ? rand(rng, (0, 1, 8, 32, 33)) : rand(rng, (0, 1, 2, 3))
     b.extents["D"] = big ? rand(rng, (4, 16, 31)) : rand(rng, 1:3)
