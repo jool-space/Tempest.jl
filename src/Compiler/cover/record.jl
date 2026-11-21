@@ -142,9 +142,9 @@ unwritten!(t::Noted) = (t.written[] = false; t)
 # preparation there prices its plans without calibrating. Rates only price
 # options, and the close calls among them are measured whichever rates priced
 # them, so a file from another version of a package, whose kernels are faster
-# or slower than it says, can make a plan slower, never wrong. test/bench/rates.jl writes
-# them, into this file's directory `rates`, found where the package is rather
-# than where it was precompiled.
+# or slower than it says, can make a plan slower, never wrong.
+# test/bench/rates.jl writes them, into this file's directory `rates`, found
+# where the package is rather than where it was precompiled.
 shipped_directory() = joinpath(pkgdir(ROOT), "src", "Compiler", "cover", "rates")
 
 """
