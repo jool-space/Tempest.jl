@@ -61,17 +61,15 @@ function explain(io::IO, p::Plan)
     for (v, note) in graph.rewrites
         println(io, "rewritten: ", describe_value(graph, v), ", ", note)
     end
-    # A plan over one device says nothing of devices.
-    placed = !allequal(graph.devices)
+    across_devices = !allequal(graph.devices)
     for (k, g) in enumerate(p.groups)
         reads = sort!(collect(group_reads(graph, g)))
-        print(io, "kernel ", k, ": ", g.kind, " over ", g.domain, placed ? string(" on device ", group_device(p, g)) : "")
+        print(io, "kernel ", k, ": ", g.kind, " over ", g.domain, across_devices ? string(" on device ", group_device(p, g)) : "")
         println(io, isempty(reads) ? "" : string(", reads ", join(map(r -> "%$r", reads), " ")))
         explain_members(io, g.kind, p, g)
     end
 end
 
-# What a kernel of each kind computes, as `explain` words it.
 function explain_members(io::IO, ::GroupKind, p::Plan, g::Group)
     graph = p.graph
     for r in sort(g.reductions; by = r -> (g.phase[r], r))
@@ -95,9 +93,8 @@ function explain_members(io::IO, ::CrossingKind, p::Plan, g::Group)
     graph = p.graph
     c = only(g.outputs)
     from = crossed_from(graph, c)
-    # A span says where in the value's storage it starts.
-    span = value_bytes(graph.values[from]) == value_bytes(graph.values[c]) ? "" : string(" from element ", crossed_offset(graph, c))
-    println(io, "  copies ", describe_value(graph, from), " on device ", graph.devices[from], span, " to ", describe_value(graph, c),
+    from_element = value_bytes(graph.values[from]) == value_bytes(graph.values[c]) ? "" : string(" from element ", crossed_offset(graph, c))
+    println(io, "  copies ", describe_value(graph, from), " on device ", graph.devices[from], from_element, " to ", describe_value(graph, c),
         " on device ", graph.devices[c], ", ", Base.format_bytes(value_bytes(graph.values[c])))
 end
 
@@ -106,12 +103,12 @@ end
 # the values riding its steps, written at each or at the last.
 function explain_recurrence(io::IO, p::Plan, g::Group)
     graph = p.graph
-    cs = recurrence_states(graph, g.outputs)
-    cycle = recurrence_cycle(graph, cs, [carried_from(graph, c) for c in cs])
+    states = recurrence_states(graph, g.outputs)
+    cycle = recurrence_cycle(graph, states, [carried_from(graph, c) for c in states])
     places = recurrence_places(graph, g.outputs).places
-    axis = graph.values[first(cs)].definition.axis
+    axis = graph.values[first(states)].definition.axis
     for m in g.outputs
-        if m in cs
+        if m in states
             println(io, "  carries ", describe_value(graph, m), " from ", g.terms[m], p.stored[m] ? ", writing it at each step" : ", writing it at no step")
         elseif !p.stored[m]
             continue
