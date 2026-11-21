@@ -78,8 +78,8 @@ function einsum(a, la, b, lb, lo)
     ma = reshape(pa, total(free_a), total(summed), total(batch))
     mb = reshape(pb, total(summed), total(free_b), total(batch))
     mc = stack(k -> ma[:, :, k] * mb[:, :, k], 1:total(batch); dims = 3)
-    c = reshape(mc, (map(l -> extent[l], [free_a; free_b; batch])...,))
     order = [free_a; free_b; batch]
+    c = reshape(mc, (map(l -> extent[l], order)...,))
     permutedims(c, [findfirst(==(l), order) for l in lo])
 end
 
@@ -110,7 +110,12 @@ function interpret(p::Program, args...)
     for (id, n) in enumerate(p.nodes)
         (keep[id] && !(n.op isa Argument)) || continue
         xs = map(i -> values[i], n.inputs)
-        values[id] = n.op isa Loop ? get!(() -> run_loop(n.op.body, xs), loops, n.op.body)[n.op.result] : evaluate(n.op, n, xs)
+        if n.op isa Loop
+            stacked = get!(() -> run_loop(n.op.body, xs), loops, n.op.body)
+            values[id] = stacked[n.op.result]
+        else
+            values[id] = evaluate(n.op, n, xs)
+        end
     end
     foreach(((r, a),) -> copyto!(inputs[a], values[p.results[r]]), p.writes)
     rebuild(k -> k isa Int ? values[p.results[k]] : constant_leaf(k), p.output_structure)
