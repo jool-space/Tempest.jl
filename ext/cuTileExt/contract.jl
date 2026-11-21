@@ -42,9 +42,8 @@ fitted((tm, tn, tk), m, n, k) = (min(tm, nextpow(2, m)), min(tn, nextpow(2, n)),
 
 # The tiles the search begins with: every output tile at the default depth.
 function product_tiles(target, T, m, n, k; recomputing)
-    override = get(ENV, "TEMPEST_PRODUCT_TILE", "")
-    tiles = isempty(override) ? [(tm, tn, product_step(target.precision, T)) for (tm, tn) in product_outputs(target, T; recomputing)] :
-        [Tuple(parse.(Int, split(override, ",")))]
+    named = named_tile()
+    tiles = named === nothing ? [(tm, tn, product_step(target.precision, T)) for (tm, tn) in product_outputs(target, T; recomputing)] : [named]
     unique(fitted(t, m, n, k) for t in tiles)
 end
 
@@ -118,20 +117,25 @@ function product_claims(target, g::GroupView)
     orientations = [(M, N), (N, M)]
     # A tile named for an experiment is that tile: the orientations it fits
     # as named, unless it fits neither.
-    override = get(ENV, "TEMPEST_PRODUCT_TILE", "")
-    if !isempty(override)
-        named = Tuple(parse.(Int, split(override, ",")))
-        extent(axes) = prod(k -> g.domain[k], axes; init = 1)
-        exact = filter(((R, C),) -> fitted(named, extent(R), extent(C), extent(K)) == named, orientations)
+    named = named_tile()
+    if named !== nothing
+        exact = filter(((R, C),) -> fitted(named, axes_extent(g, R), axes_extent(g, C), axes_extent(g, K)) == named, orientations)
         isempty(exact) || (orientations = exact)
     end
     reduce(vcat, [oriented_claims(target, g, facts, R, C, K, B) for (R, C) in orientations])
 end
 
+# `TEMPEST_PRODUCT_TILE=m,n,k`'s tile, or nothing.
+function named_tile()
+    text = get(ENV, "TEMPEST_PRODUCT_TILE", "")
+    isempty(text) ? nothing : Tuple(parse.(Int, split(text, ",")))
+end
+
+axes_extent(g::GroupView, axes) = prod(k -> g.domain[k], axes; init = 1)
+
 # The claims of a product whose tile rows are `M` and columns `N`.
 function oriented_claims(target, g::GroupView, facts, M, N, K, B)
-    extent(axes) = prod(k -> g.domain[k], axes; init = 1)
-    m, n, k, b = extent(M), extent(N), extent(K), extent(B)
+    m, n, k, b = axes_extent(g, M), axes_extent(g, N), axes_extent(g, K), axes_extent(g, B)
     max(m, n, k, b) < typemax(Int32) ÷ 2 || return Claim[]
     longest(axes) = axes[argmax(map(a -> g.domain[a], axes))]
     recomputing = !isempty(facts.recomputed)
@@ -145,10 +149,10 @@ function oriented_claims(target, g::GroupView, facts, M, N, K, B)
         collapsed && !isempty(others) && continue
         Mt, Nt = collapsed ? (M, N) : ([longest(M)], [longest(N)])
         grid = collapsed ? (isempty(B) ? Vector{Int}[] : [B]) : [[a] for a in sort!([setdiff(M, Mt); setdiff(N, Nt); B])]
-        mt, nt, kt = extent(Mt), extent(Nt), extent(Kt)
+        mt, nt, kt = axes_extent(g, Mt), axes_extent(g, Nt), axes_extent(g, Kt)
         tiling = [TileAxis(Mt, mt, 1, false), TileAxis(Kt, kt, 1, true), TileAxis(Nt, nt, 1, false)]
-        append!(tiling, [TileAxis(a, extent(a), 1, false) for a in grid])
-        append!(tiling, [TileAxis(a, extent(a), 1, true) for a in others])
+        append!(tiling, [TileAxis(a, axes_extent(g, a), 1, false) for a in grid])
+        append!(tiling, [TileAxis(a, axes_extent(g, a), 1, true) for a in others])
         found = Claim[]
         for (tm, tn, tk) in product_tiles(target, facts.T, mt, nt, kt; recomputing)
             c = product_claim(g, tiling, tm, tn, tk, product_split(tiling, tm, tn, tk, may_split), target.precision;
@@ -170,7 +174,7 @@ end
 # features, causal, TF32); plainly, 603 against 594.
 function product_variants(target, g::GroupView, c::Claim)
     s = c.schedule
-    s.sketch === :product && isempty(get(ENV, "TEMPEST_PRODUCT_TILE", "")) || return Claim[]
+    s.sketch === :product && named_tile() === nothing || return Claim[]
     facts = product_facts(target, g)
     facts === nothing && return Claim[]
     M, K, N = s.tiling[1:3]
