@@ -1,21 +1,52 @@
-# What is stored, decided before kernels form: the results, what a gather or
-# a fold by key reads from storage, the states of recurrences, and each map
-# and fold that is not recomputed where it is read. The rules are applied in
-# order, a later one deciding again what an earlier one did.
+# What is stored, decided before kernels form. Each rule after the first
+# decides again some of what those before it did, so their order in
+# `storing` is the policy.
 
-# What `plan` decides before it forms kernels: the graph with its results
-# stored, what is stored, what runs, and the folds recomputed where read.
-# The values in `store` are stored as those a gather reads are.
+# What `plan` decides before it forms kernels. The values in `store` are
+# stored as those a gather reads are; each in `ride` rides the steps of a
+# recurrence that reaches it (`NotAGroup` where none can carry it).
 function storing(graph::IndexGraph; recompute = (), store = (), ride = ())
-    recomputed = Set{Int}(recompute)
     graph = with_stored_results(graph)
+    live = running_values(graph)
+    users = readers(graph)
+    recurring = recurrences(graph)
+    riders, between = riders_by_state(graph, live, recurring, users, ride)
+    results = Set(o.value for o in graph.results if o isa Read)
+    materialized = read_from_storage(graph, live, store, recurring, riders)
+    recomputed = recomputed_where_read(graph, union(Set{Int}(recompute), values(between)...))
+    s = Storing(graph, live, users, recurring, riders, between, results, materialized, recomputed, read_counts(graph, live, results))
+    stored = map(id -> stored_by_reads(s, id), eachindex(graph.values))
+    store_accumulations!(stored, s)
+    store_recurrences!(stored, s)
+    recompute_maps_of_positions!(stored, s)
+    widen_where_read!(stored, s)
+    store_riders!(stored, s)
+    (; graph, stored, live, results, materialized, riders)
+end
+
+# `riders` and `between` are by the first state of the recurrence whose
+# steps the values ride (see `riding`).
+struct Storing
+    graph::IndexGraph
+    live::BitVector
+    users::Vector{Vector{Int}}
+    recurring::Vector{Cycle}
+    riders::Dict{Int, Vector{Pair{Int, Meeting}}}
+    between::Dict{Int, Set{Int}}
+    results::Set{Int}
+    materialized::BitVector
+    recomputed::Vector{Bool}
+    counts::Vector{Int}
+end
+
+always_stored(s::Storing, id) = id in s.results || s.materialized[id]
+
+# A state read keeps what it is carried from, which comes after it, so the
+# sweep repeats: once, a state whose next value only another state's reads,
+# as crossing states' are, was left with no kernel.
+function running_values(graph)
     values = graph.values
     n = length(values)
-    users = readers(graph)
-    # What the results read, directly or through others: nothing else runs.
-    # A state read keeps what it is carried from, after it, to a fixpoint: a
-    # state whose next value only another state's reads, as crossing states'
-    # are, was left with no kernel.
     live = falses(n)
     for o in graph.results, r in read_values(o)
         live[r] = true
@@ -32,16 +63,15 @@ function storing(graph::IndexGraph; recompute = (), store = (), ride = ())
             d = v.definition
             live[id] && d isa Carried && d.from isa Read && !live[d.from.value] && (live[d.from.value] = grown = true)
         end
-        grown || break
+        grown || return live
     end
-    # Each value riding a recurrence's steps, by the recurrence's state, with
-    # how it meets them, and the values between it and the cycle, which its
-    # steps compute.
-    recurring = recurrences(graph)
+end
+
+function riders_by_state(graph, live, recurring, users, ride)
     riders = Dict{Int, Vector{Pair{Int, Meeting}}}()
     between = Dict{Int, Set{Int}}()
-    # What riding asks of each recurrence, once: asked of each for each value
-    # riding, Qwen3.5-4B's 96 took 12 s a plan.
+    # Asked of each recurrence for each value riding, Qwen3.5-4B's 96 took
+    # 12 s a plan.
     feeds = feeding(graph)
     reachings = Dict{Int, Reaching}()
     reaching(k) = get!(() -> reaching_from(graph, recurring[k].values, users, feeds), reachings, k)
@@ -58,131 +88,155 @@ function storing(graph::IndexGraph; recompute = (), store = (), ride = ())
         push!(get!(() -> Pair{Int, Meeting}[], riders, c), r => rider.how)
         union!(get!(() -> Set{Int}(), between, c), rider.between)
     end
-    foreach(b -> union!(recomputed, b), Base.values(between))
-    # Reads of a value, one per running reader and formula: a reader that
-    # reads it several times at one index computes it once.
-    counts = zeros(Int, n)
-    for (id, v) in enumerate(values), o in unique(operands(v.definition))
-        live[id] && o isa Read && (counts[o.value] += 1)
-    end
-    results = Set(o.value for o in graph.results if o isa Read)
-    for r in results
-        counts[r] += 1
-    end
-    # A gather reads its indices from storage, and a fold by key the contents
-    # it starts from.
-    materialized = falses(n)
-    for id in 1:n
+    riders, between
+end
+
+# A gather reads its indices from storage, a fold by key the contents it
+# starts from, and a crossing copies storage on one device into storage on
+# another.
+function read_from_storage(graph, live, store, recurring, riders)
+    values = graph.values
+    materialized = falses(length(values))
+    for id in eachindex(values)
         live[id] || continue
         d = values[id].definition
         for o in operands(d)
             foreach(r -> materialized[r] = true, gathered_values(o))
         end
         d isa Keyed && d.into !== nothing && foreach(r -> materialized[r] = true, read_values(d.into))
-        # A crossing copies storage on one device into storage on another:
-        # its kernel reads what it crosses from where that is stored.
         d isa Crossed && (materialized[d.operand.value] = materialized[id] = true)
     end
     foreach(v -> materialized[v] = true, store)
-    # A recurrence one of whose folds rides it, a sum, runs a step at a time
-    # (see `folded`, `build_stepped`), which starts each state from storage: a
-    # start recomputed in the recurrence's kernel, as `tanh.(a)` read once,
-    # left the steps nothing to start from.
-    for recurrence in recurring, c in recurrence.states
+    # A recurrence a sum rides runs a step at a time (see `build_stepped`),
+    # which starts each state from storage: a start recomputed in the
+    # recurrence's kernel, as `tanh.(a)` read once, left the steps nothing to
+    # start from.
+    for recurrence in recurring
         any(((_, how),) -> folded(how), get(riders, first(recurrence.states), ())) || continue
-        init = values[c].definition.init
-        init isa Read && (materialized[init.value] = true)
+        for c in recurrence.states
+            init = values[c].definition.init
+            init isa Read && (materialized[init.value] = true)
+        end
     end
-    # Maps of recomputed folds are recomputed with them: a fold recomputed
-    # where it is read has no storage, so a map of it is a map of its term. A
-    # recomputed map's readers may still be stored; they recompute it inside.
-    after = falses(n)
-    for id in 1:n
+    materialized
+end
+
+# A recomputed fold has no storage, so a map of it is a map of its term, and
+# a map of that one too. Their readers may still be stored; they recompute
+# them inside.
+function recomputed_where_read(graph, asked)
+    values = graph.values
+    maps_of_folds = falses(length(values))
+    for id in eachindex(values)
         d = values[id].definition
         d isa Pointwise || continue
-        after[id] = any(o -> o isa Read && (o.value in recomputed && values[o.value].definition isa Reduction || after[o.value]), d.operands)
+        maps_of_folds[id] = any(o -> o isa Read && (o.value in asked && values[o.value].definition isa Reduction || maps_of_folds[o.value]), d.operands)
     end
-    # Work nothing reads is not stored.
-    stored = map(eachindex(values)) do id
-        d = values[id].definition
-        id in results || materialized[id] || !(id in recomputed || after[id]) || return false
-        d isa Union{Pointwise, Reduction, Scan, Keyed, Crossed} && !live[id] && return false
-        d isa Pointwise ? (counts[id] != 1 || id in results || materialized[id] || fold_slice(values, d)) : true
+    [id in asked || maps_of_folds[id] for id in eachindex(values)]
+end
+
+# A reader that reads a value several times at one index computes it once.
+function read_counts(graph, live, results)
+    counts = zeros(Int, length(graph.values))
+    for (id, v) in enumerate(graph.values), o in unique(operands(v.definition))
+        live[id] && o isa Read && (counts[o.value] += 1)
     end
-    # A sum another sum reads, adding a fold, is stored: the sums of a value
-    # used many times, as its gradient accumulates over each use. Recomputed,
-    # the last one's reader would load every term, a kernel growing with the
-    # uses; stored, each is written beside the fold it adds.
-    for id in 1:n
-        live[id] && !stored[id] && !(id in recomputed || after[id]) && accumulates(values, id) || continue
-        any(r -> live[r] && accumulates(values, r), users[id]) && (stored[id] = true)
+    foreach(r -> counts[r] += 1, results)
+    counts
+end
+
+# A fold's slice is stored so that what reads it reads the slice, not the
+# whole fold (see `fold_slice`).
+function stored_by_reads(s::Storing, id)
+    d = s.graph.values[id].definition
+    d isa Union{Pointwise, Reduction, Scan, Keyed, Crossed} && !s.live[id] && return false
+    always_stored(s, id) && return true
+    s.recomputed[id] && return false
+    d isa Pointwise || return true
+    s.counts[id] != 1 || fold_slice(s.graph.values, d)
+end
+
+# The sums of a value used many times, as its gradient accumulates over each
+# use, are stored: recomputed, the last one's reader would load every term,
+# a kernel growing with the uses; stored, each is written beside the fold it
+# adds.
+function store_accumulations!(stored, s::Storing)
+    values = s.graph.values
+    for id in eachindex(values)
+        s.live[id] && !stored[id] && !s.recomputed[id] && accumulates(values, id) || continue
+        any(r -> s.live[r] && accumulates(values, r), s.users[id]) && (stored[id] = true)
     end
-    # A recurrence's group stores the values of its cycle something outside
-    # it reads, its states and the values they are carried from among them,
-    # at each step. The rest it computes at each step, the value a state is
-    # carried from becoming the state one step on (see `recurrence_group`);
-    # so does a map of what is stored, which a reader outside recomputes too.
-    # A kernel that holds the states between steps stores none of them
-    # nothing reads: Qwen3.5-4B's delta rule, its outputs riding the steps,
-    # had stored 2 MiB of state a step it never read again. One that keeps
-    # them in storage between steps keeps its own (see `recurrence_carry`).
-    for recurrence in recurring
-        cs, fs, cycle = recurrence.states, recurrence.from, recurrence.values
-        # What rides the steps, and what it computes there, are read
-        # within them.
-        c = first(cs)
-        within = union(Set(cycle), first.(get(riders, c, Pair{Int, Meeting}[])), get(between, c, Set{Int}()))
-        outside(w) = any(u -> live[u] && !(u in within), users[w])
-        foreach(w -> stored[w] = true, cs)
+end
+
+# A recurrence's group computes its cycle at each step, the value a state is
+# carried from becoming the state one step on (see `recurrence_group`), and
+# stores only what something outside reads: Qwen3.5-4B's delta rule, its
+# outputs riding the steps, had stored 2 MiB of state a step it never read
+# again. A kernel that keeps the states in storage between steps keeps its
+# own (see `floor_stored`, and the stepped run's `own`).
+function store_recurrences!(stored, s::Storing)
+    values = s.graph.values
+    for recurrence in s.recurring
+        states, from, cycle = recurrence.states, recurrence.from, recurrence.values
+        c = first(states)
+        within = union(Set(cycle), first.(get(s.riders, c, Pair{Int, Meeting}[])), get(s.between, c, Set{Int}()))
+        read_outside(w) = any(u -> s.live[u] && !(u in within), s.users[w])
+        read_in_step(w) = any(u -> s.live[u] && u in cycle && !(u in states), s.users[w])
+        recomputed_outside(u) = u in cycle && !stored[u] && values[u].definition isa Pointwise && read_outside(u)
+        foreach(w -> stored[w] = true, states)
         for w in cycle
-            w in cs && continue
-            d = values[w].definition
-            # A value a state is carried from that another of the step
-            # reads, as an LSTM's hidden state reads its cell's, is
-            # stored where the step reads it.
-            stored[w] = w in results || materialized[w] || outside(w) ||
-                w in fs && any(u -> live[u] && u in cycle && !(u in cs), users[w])
-            # A result, or what a gather reads, is stored whatever it reads.
-            stored[w] && !(w in fs) && !(w in results) && !materialized[w] && d isa Pointwise &&
-                all(o -> !(o isa Read) || stored[o.value], d.operands) && (stored[w] = false)
+            w in states && continue
+            stored[w] = if always_stored(s, w)
+                true
+            elseif w in from
+                # As an LSTM's hidden state reads its cell's.
+                read_outside(w) || read_in_step(w)
+            else
+                read_outside(w) && !map_of_stored(stored, values[w].definition)
+            end
         end
-        # A state is read outside where a map of the cycle that reads it
-        # is, recomputed by its reader there.
-        for w in cs
-            stored[w] = w in results || materialized[w] || outside(w) ||
-                any(u -> u in cycle && !stored[u] && values[u].definition isa Pointwise && outside(u), users[w])
+        for w in states
+            stored[w] = always_stored(s, w) || read_outside(w) || any(recomputed_outside, s.users[w])
         end
     end
-    # A map of positions is cheaper to recompute where it is read than to
-    # load: one that reads only constants, indices and maps of positions, as
-    # a mask `j != k` does, and the same mask written `!(j == k)`, a map of a
-    # map. It is said of what a map reads, not of what is stored: a map a
-    # recurrence computes at each step is not stored either, and a map of
-    # that one reads what the recurrence stores.
-    of_positions = falses(n)
+end
+
+map_of_stored(stored, d) = d isa Pointwise && all(o -> !(o isa Read) || stored[o.value], d.operands)
+
+# A map of positions, as a mask `j != k` is, and `!(j == k)` too, is cheaper
+# to recompute where it is read than to load. It is said of what a map
+# reads, not of what is stored: a map a recurrence computes at each step is
+# not stored either, and a map of that one reads what the recurrence stores.
+function recompute_maps_of_positions!(stored, s::Storing)
+    values = s.graph.values
+    of_positions = falses(length(values))
     for id in eachindex(values)
         d = values[id].definition
         d isa Pointwise || continue
         of_positions[id] = all_elements(o -> o isa Literal || o isa IndexOperand || o isa Read && of_positions[o.value], d.operands)
-        of_positions[id] && !(id in results) && !materialized[id] && (stored[id] = false)
+        of_positions[id] && !always_stored(s, id) && (stored[id] = false)
     end
-    # A stored half-precision value widened to Float32 is widened where it is
-    # read, from the half value: a reader loads half the bytes, and a product
-    # takes the half value on the half tensor cores (see `widened`), where it
-    # would take a stored Float32 copy at Float32's precision. BFloat16
-    # attention with its output rounded, as cuDNN computes it, stored its
-    # output's gradient so for the product into the values' gradient: the
-    # step took 515 μs at TF32 and 900 at full precision, 412 and 430 now.
+end
+
+# A reader of the half value loads half the bytes, and a product takes it on
+# the half tensor cores (see `widened`), where it would take a stored Float32
+# copy at Float32's precision. BFloat16 attention with its output rounded,
+# as cuDNN computes it, stored its output's gradient so for the product into
+# the values' gradient: the step took 515 μs at TF32 and 900 at full
+# precision, and 412 and 430 widened where read.
+function widen_where_read!(stored, s::Storing)
+    values = s.graph.values
     for id in eachindex(values)
         d = values[id].definition
-        stored[id] && widened(graph, d) && !(id in results) && !materialized[id] || continue
+        stored[id] && widened(s.graph, d) && !always_stored(s, id) || continue
         o = only(d.operands)
         o isa Read && stored[o.value] && (stored[id] = false)
     end
-    foreach(b -> foreach(u -> stored[u] = false, b), Base.values(between))
-    # A value riding the steps is written by them.
-    foreach(rs -> foreach(((r, _),) -> stored[r] = true, rs), Base.values(riders))
-    (; graph, stored, live, results, materialized, riders)
+end
+
+function store_riders!(stored, s::Storing)
+    foreach(b -> foreach(u -> stored[u] = false, b), values(s.between))
+    foreach(rs -> foreach(((r, _),) -> stored[r] = true, rs), values(s.riders))
 end
 
 # Whether value `v` sums two operands, a fold among them: a step of an accumulation.
