@@ -1199,7 +1199,9 @@ function estimated(::cuTileGenerator, claim::Claim, target, g::GroupView)
     end
     function times_read(v)
         s.sketch === :product && return 1
-        n = 1
+        # Its own: the product's `n` above is a variable of `estimated`, and
+        # assigned here it would be shared, and boxed.
+        local n = 1
         for (_, t) in loads_of(v)
             n = max(n, readers(t))
         end
@@ -1215,7 +1217,7 @@ function estimated(::cuTileGenerator, claim::Claim, target, g::GroupView)
     reached_at(t) = reached_elements((t,), g.values[t.value].dims, domain; run = sector_elements(g.values[t.value].eltype))
     function rereads(v)
         s.sketch === :product && return 0.0
-        n = prod(g.values[v].dims; init = 1)
+        local n = prod(g.values[v].dims; init = 1)
         again = 0.0
         for t in unique(l for (_, l) in loads_of(v))
             again += reached_at(t) / n * (readers(t) - 1)
