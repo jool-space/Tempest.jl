@@ -23,7 +23,9 @@ end
 
 Base.showerror(io::IO, e::InvalidPlan) = print(io, "invalid plan, invariant ", e.invariant, ": ", e.message)
 
-invalid(n, parts...) = throw(InvalidPlan(n, string(parts...)))
+# The message printed by `sprint`, a `String` whatever the parts, where
+# `string` of parts of unknown types is inferred as anything.
+invalid(n, parts...) = throw(InvalidPlan(n, sprint(print, parts...)))
 
 # Whether a preparation verifies the plans it forms: `prepare`'s default,
 # from the environment, and within a preparation what it chose.
