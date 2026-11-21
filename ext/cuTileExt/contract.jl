@@ -1,38 +1,23 @@
-# The product sketch: tile axes for reduction groups whose sums are of
-# bilinear products, over the axes `Tempest.Compiler.Implement.product_axes`
-# finds. The reduced axes (K) are swept. Tile order (M, K, N, batch) puts each
-# factor's tile in matrix order, so the fold algebra's product rule applies.
-# M, N and the batch each collapse into one tile axis where every view chains
-# over them; otherwise the longest axis of M and of N is tiled and every other
-# kept axis is a grid axis of its own. K collapses likewise, or its longest
-# piece that chains is tiled and each other piece is swept an index per step,
-# as grouped heads and queries are in attention's backward pass. Everything
-# else is the ordinary resident or streamed reduction kernel.
+# The product sketch: reduction groups whose sums are of bilinear products
+# (`Tempest.Compiler.Implement.product_axes`), tiled in the order M, K, N,
+# batch, so that each factor's tile is in matrix order and the fold algebra's
+# product rule applies.
 
-# The tiles a product may take: its output tile's rows and columns, the depth
-# of each step of its sum, and whether its sum is split among blocks. The
-# generator claims the group under every output tile at the class's default
-# depth, split as the grid's size suggests, and offers the variants of the
-# claim that measures best: its other depths, and its sum split the other way
-# (`variants`). So the cover searches the tiles on the device in stages,
-# tinygrad's BEAM search at width one, and the tile is found there and kept
-# in the tuning record, not chosen here. The set is what is searched:
-# full-precision Float32 products on cuTile run far below the tensor cores'
-# rates and favour small tiles; TF32 and half products large ones, and a
-# product of few columns, a decoding step's projection, steps 128 deep as
-# Vallmo's kernel does, reading the weights at the memory's rate; a product
-# whose factor recomputes a fold (attention's scores, inside the sum over
-# keys) does that work once per step and per block, so its rows stay in one
-# tile when they fit, and the depth of its steps is its own question.
-# `TEMPEST_PRODUCT_TILE=m,n,k` names one tile instead, with no variants, for
-# experiments, in the orientations it fits as named. The products inside a
-# recomputed fold step at the depth measured best for the class: 16 at full
-# precision, 32 otherwise; a schedule's options may name another, a variant
-# measured as the tiles are (see `product_variants`).
+# The depth of each step of a product's sum, measured best for the class; a
+# schedule's options may name another for the products inside a recomputed
+# fold (`product_variants`).
 product_step(precision, T) = T === Float32 && precision === :full ? 16 : 32
 
 full_precision(target, T) = T === Float32 && target.precision === :full
 
+# The tiles searched. The tile is found on the device in stages, tinygrad's
+# BEAM search at width one (each output tile at the class's depth, then the
+# best one's variants), and kept in the tuning record. Full-precision Float32
+# products run far below the tensor cores' rates and favour small tiles,
+# TF32 and half ones large; a decoding step's projection, of few columns,
+# steps 128 deep, as Vallmo's kernel does; a product whose factor recomputes
+# a fold, attention's scores, does that work once per step and block, so it
+# keeps its rows in one tile.
 product_outputs(target, T; recomputing) = recomputing ? ((128, 128), (64, 128)) :
     full_precision(target, T) ? ((64, 64), (128, 64), (64, 128), (32, 64)) : ((128, 128), (128, 64), (64, 128), (64, 64))
 product_depths(target, T; recomputing) = full_precision(target, T) ? (16, 32) : recomputing ? (16, 32, 64) : (32, 64, 128)
@@ -115,17 +100,17 @@ function product_claims(target, g::GroupView)
     found === nothing && return Claim[]
     M, N, K, B = found
     orientations = [(M, N), (N, M)]
-    # A tile named for an experiment is that tile: the orientations it fits
-    # as named, unless it fits neither.
     named = named_tile()
     if named !== nothing
-        exact = filter(((R, C),) -> fitted(named, axes_extent(g, R), axes_extent(g, C), axes_extent(g, K)) == named, orientations)
-        isempty(exact) || (orientations = exact)
+        fits_as_named((R, C)) = fitted(named, axes_extent(g, R), axes_extent(g, C), axes_extent(g, K)) == named
+        as_named = filter(fits_as_named, orientations)
+        isempty(as_named) || (orientations = as_named)
     end
     reduce(vcat, [oriented_claims(target, g, facts, R, C, K, B) for (R, C) in orientations])
 end
 
-# `TEMPEST_PRODUCT_TILE=m,n,k`'s tile, or nothing.
+# `TEMPEST_PRODUCT_TILE=m,n,k`, for experiments: that one tile, with no
+# variants.
 function named_tile()
     text = get(ENV, "TEMPEST_PRODUCT_TILE", "")
     isempty(text) ? nothing : Tuple(parse.(Int, split(text, ",")))
@@ -140,9 +125,12 @@ function oriented_claims(target, g::GroupView, facts, M, N, K, B)
     longest(axes) = axes[argmax(map(a -> g.domain[a], axes))]
     recomputing = !isempty(facts.recomputed)
     may_split = splittable(facts, K)
-    # Summed axes the factors do not read as one strided axis are swept in
-    # turn: the longest piece over which they do is tiled, every other piece
-    # an index per step.
+    # The first tiling that yields claims: M, N and the batch collapsed into a
+    # tile axis each, or the longest axis of M and of N tiled and every other
+    # kept axis a grid axis. Summed axes the factors do not read as one
+    # strided axis are swept in turn, the longest piece that is one tiled and
+    # every other piece an index per step, as attention's backward sweeps
+    # grouped heads.
     found, main = pieces(K, view_addresses(g), g.domain)
     summed = main == 0 || length(found) == 1 ? [(K, [])] : [(K, []), (found[main], found[1:end .!= main])]
     for collapsed in (true, false), (Kt, others) in summed
@@ -164,14 +152,8 @@ function oriented_claims(target, g::GroupView, facts, M, N, K, B)
     Claim[]
 end
 
-# The variants of a product claim, offered once it measures best: the other
-# depths at its output tile, split as it is, and its sum split the other way;
-# and, for a product that recomputes a fold, its other options at its tile
-# (`product_options`), and the products inside what it recomputes twice as
-# deep as the class's steps, or back at them. A split sum transposes nothing.
-# Transposed with eight worker warps, attention's backward took 395 μs with
-# its scores' products 64 deep against 418 at 32 (1024 positions, 64
-# features, causal, TF32); plainly, 603 against 594.
+# The variants of a product claim, offered once it measures best: its other
+# depths, split as it is, and its sum split the other way.
 function product_variants(target, g::GroupView, c::Claim)
     s = c.schedule
     s.sketch === :product && named_tile() === nothing || return Claim[]
@@ -185,10 +167,17 @@ function product_variants(target, g::GroupView, c::Claim)
     found = Claim[]
     for (tk, split) in unique(tiles)
         (tk, split) == (K.tile, s.splits) && continue
+        # A split sum transposes nothing.
         options = split > 1 ? ProductOptions(s.options.workers, false, s.options.inner) : s.options
         x = product_claim(g, s.tiling, M.tile, N.tile, tk, split, s.precision; options, s.occupancy)
         x === nothing || push!(found, x)
     end
+    # A product that recomputes a fold also takes its other options
+    # (`product_options`), and the products inside what it recomputes twice as
+    # deep as the class's steps, or back at them: transposed with eight worker
+    # warps, attention's backward took 395 μs with its scores' products 64
+    # deep against 418 at 32 (1024 positions, 64 features, causal, TF32), and
+    # plainly 603 against 594.
     !isempty(facts.recomputed) && named_options() === nothing || return found
     o = s.options
     step = product_step(s.precision, facts.T)
@@ -222,14 +211,12 @@ function named_options()
         depth == 0 ? 0 : parse(Int, parts[depth + 1]))
 end
 
-# The options a product's sweep may take: tileiras's worker warps as it
-# chooses them, or eight; each with its transposed folds added, where its
-# schedule has any (see `transposing`) and the target lets a sum's rounding
-# depend on the order of its additions (`deterministic`). Offered together,
-# since they are measured together: at 1024 positions, 64 features, causal,
-# TF32, attention's backward took 594 μs plainly, 808 with eight worker
-# warps, 1180 transposed, which spilled 1728 bytes a thread, and 418
-# transposed with eight worker warps.
+# Tileiras's worker warps or eight, each also with its transposed folds added
+# (`transposing`), which reorders a sum's additions, so not on a
+# deterministic target. Offered together, since they pay only together:
+# attention's backward (1024 positions, 64 features, causal, TF32) took
+# 594 μs plainly, 808 with eight worker warps, 1180 transposed (spilling 1728
+# bytes a thread), and 418 with both.
 function product_options(target, g::GroupView, s::TileSchedule)
     options = [ProductOptions(w, false) for w in (nothing, 8)]
     s.splits == 1 && !Tempest.Compiler.deterministic(target) || return options
@@ -238,30 +225,12 @@ function product_options(target, g::GroupView, s::TileSchedule)
     [options; [ProductOptions(w, true) for w in (nothing, 8)]]
 end
 
-# A product of a matrix and one column, a matrix-vector product, has no kept
-# axis that only the column reads, so it is not a product (`product_axes`)
-# but the streamed reduction of its sum, a sweep in steps: a tile of kept
-# rows stepping along the sum, as a sum over a matrix's rows is too. Its
-# first claim keeps 128 rows stepping 32, 64 bytes of each row of a
-# half-precision matrix stored along the sum, as a checkpoint stores its
-# weights. Timed alone, the best tiles of the 4B's projections and of two
-# Float32 ones keep 16 or 32 rows and step 64 to 1024, on GB10 and on the
-# RTX 6000 Ada alike, where the first claim took 1.1 to 1.2 times as long
-# on GB10 and about twice on the Ada. A sweep's variants are offered in two
-# stages, as a product's tiles are: of a claim outside them (its rows not
-# of `STEPPED_ROWS`, its step not of `STEPPED_STEPS`, or its sum split
-# among blocks), the rows of `STEPPED_ROWS` stepping `STEPPED_STEP`, its
-# sum whole; of a claim within them, its other steps of `STEPPED_STEPS`;
-# each within what a block holds (`HELD_BYTES`). Over the two devices'
-# tables, the tiles of the two stages reach each projection's best within
-# 1.4%, of the 28 the generator expresses. A
-# sweep that recomputes a fold none of the group's axes reach, the norm of
-# the column a projection reads, recomputes it in steps of its own once a
-# block, whatever its rows and steps (see `fold_context`, `sweep_steps`),
-# and is offered alike; one whose fold reaches the tile's axes, a
-# log-sum-exp of a product's scores, recomputes a product of tiles, its kept
-# tile the product's columns and its steps the product's depth, and has
-# `RECOMPUTING_TILES` instead.
+# A matrix-vector product is no product (`product_axes`) but a streamed
+# reduction, a tile of rows stepping along the sum. Timed alone on the 4B's
+# projections and two Float32 ones, its first claim (`STREAMED_ROW_TILE`
+# rows stepping `STREAMED_ROW_COLUMNS`) took 1.1 to 1.2 times the best
+# tile's time on GB10 and about twice on the RTX 6000 Ada; the best tiles
+# keep 16 or 32 rows and step 64 to 1024 on both.
 const STEPPED_ROWS = (16, 32)
 const STEPPED_STEP = 256
 const STEPPED_STEPS = (64, 128, 256, 512, 1024)
@@ -270,6 +239,13 @@ const STEPPED_STEPS = (64, 128, 256, 512, 1024)
 recomputed_apart(g::GroupView) = all(m -> all(t -> !(t isa Recomputed) || !any(k -> mentions(t, k), eachindex(g.domain)),
     subterms((g.terms[m],))), members(g))
 
+# A sweep's variants, in two stages as a product's tiles are, which reach
+# each projection's best within 1.4% of the 28 tiles the generator expresses.
+# A fold the sweep recomputes that reaches none of the group's axes, the
+# norm of the column a projection reads, is recomputed in steps of its own
+# once a block whatever the tile (`fold_context`); one that reaches them, a
+# log-sum-exp of a product's scores, is a product's, tiled by
+# `RECOMPUTING_TILES`.
 function stepped_variants(g::GroupView, c::Claim)
     s = c.schedule
     s.sketch in (:streamed, :split) && recomputed_apart(g) || return Claim[]
@@ -277,8 +253,12 @@ function stepped_variants(g::GroupView, c::Claim)
     k = findfirst(ax -> !ax.reduced && ax.tile > 1, s.tiling)
     k === nothing && return Claim[]
     rows, step, whole = s.tiling[k].tile, s.tiling[p].tile, s.sketch === :streamed
-    tiles = whole && rows in STEPPED_ROWS && step in STEPPED_STEPS ? [(rows, w) for w in STEPPED_STEPS if w != step] :
+    second_stage = whole && rows in STEPPED_ROWS && step in STEPPED_STEPS
+    tiles = if second_stage
+        [(rows, w) for w in STEPPED_STEPS if w != step]
+    else
         [(r, STEPPED_STEP) for r in STEPPED_ROWS if r != rows || step != STEPPED_STEP || !whole]
+    end
     found = Claim[]
     for (r, w) in tiles
         r <= nextpow(2, s.tiling[k].extent) && cld(s.tiling[p].extent, w) > 1 || continue
