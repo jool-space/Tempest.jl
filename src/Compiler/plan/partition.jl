@@ -39,10 +39,9 @@ function partition(graph::IndexGraph)
     for v in forward
         d = values[v].definition
         free = d isa Union{Input, ConstantArray}
-        banned = free || d isa Union{Keyed, Scan, Carried, Crossed} || materialized[v] || d isa Reduction && 4 * value_bytes(values[v]) < reduced_bytes(graph, v) ||
-            factor_of_backward_product(graph, users, live, v) && !widened(graph, d)
-        alone = d isa Pointwise && count(u -> live[u] && !graph.backward[u], users[v]) == 1
-        edge!(flow, inside(v), outside(v), free ? 0.0 : value_bytes(values[v]) * (alone ? 2.0 : 1.0))
+        banned = free || never_recomputed(graph, users, live, materialized, v)
+        inlined_where_read = d isa Pointwise && count(u -> live[u] && !graph.backward[u], users[v]) == 1
+        edge!(flow, inside(v), outside(v), free ? 0.0 : value_bytes(values[v]) * (inlined_where_read ? 2.0 : 1.0))
         banned && edge!(flow, source, inside(v), Inf)
         v in required && edge!(flow, outside(v), sink, Inf)
         for o in operands(d), r in read_values(o)
@@ -54,6 +53,14 @@ function partition(graph::IndexGraph)
     saved = [v for v in forward if reached[inside(v)] && !reached[outside(v)]]
     recomputed = [v for v in required if !reached[inside(v)]]
     (saved, recomputed)
+end
+
+function never_recomputed(graph, users, live, materialized, v)
+    d = graph.values[v].definition
+    d isa Union{Keyed, Scan, Carried, Crossed} && return true
+    materialized[v] && return true
+    d isa Reduction && 4 * value_bytes(graph.values[v]) < reduced_bytes(graph, v) && return true
+    factor_of_backward_product(graph, users, live, v) && !widened(graph, d)
 end
 
 # Whether a backward product reads `v` as a factor: then recomputing `v` is
