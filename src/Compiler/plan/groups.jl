@@ -67,7 +67,7 @@ struct CrossingKind end
 """
 The kind of a group: what its kernel does over its domain. The kinds are a
 union and not the subtypes of an abstract type: a group holds its kind in
-place, and a call on it is decided where it is made, among the four, as the
+place, and a call on it is decided where it is made, among the five, as the
 kernels of a long program form; a fifth kind is added here, with its
 methods, and to the union.
 """
@@ -205,7 +205,13 @@ function kept_placement(graph, g::Group, v)
     val = graph.values[v]
     d = val.definition
     d isa Keyed && return v in g.reductions ? d.key : nothing
-    axes = v in g.reductions ? fold_axes(graph, v) : val.dims == g.domain ? () : primary_axes(graph, g)
+    axes = if v in g.reductions
+        fold_axes(graph, v)
+    elseif val.dims == g.domain
+        ()
+    else
+        primary_axes(graph, g)
+    end
     kept = Tuple(k for k in eachindex(g.domain) if !(k in axes))
     extents = v in g.reductions && d isa Reduction ? d.iteration : g.domain
     map(k -> extents[k], kept) == val.dims && return map(var, kept)
