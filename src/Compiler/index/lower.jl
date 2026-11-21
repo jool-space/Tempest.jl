@@ -78,9 +78,9 @@ function narrow(d::Carried, @nospecialize(dims))
     Carried(narrow(d.init, n), narrow(d.from, n), findfirst(==(d.axis), wide_axes(dims)), d.reverse)
 end
 
-# Read a node of shape `dims` from a reader whose domain is `reader`, as Julia
-# broadcasts: axes of extent one, and missing trailing axes, read index zero.
-broadcast_index(@nospecialize(dims)) = ntuple(k -> dims[k] == 1 ? constant(0) : var(k), length(dims)::Int)
+# Julia broadcasts a node into a reader's domain by reading each of its axes at
+# the reader's variable for it, as `identity_index` does.
+broadcast_index(@nospecialize(dims)) = identity_index(dims)
 
 operand(a::ValueAccess, @nospecialize(dims), reader::Domain) =
     Read(a.value, substituted(a.index, broadcast_index(dims), reader))
@@ -196,6 +196,15 @@ combined(f, terms, d) = nothing
 held_index(a::IndexAccess, @nospecialize(at), d, values, extent) = add(substitute(a.expr, at, d), -1, d)
 held_index(a::LiteralAccess, @nospecialize(at), d, values, extent) = constant(Int(a.value) - 1)
 
+# The `held` that `layout_index` asks of the index arrays of a selection, which
+# are inputs of the node.
+function held_by_inputs(inputs, input_dims, d, values)
+    function (i, axis, extent)
+        rank = length(input_dims[i.input])
+        (held_index(inputs[i.input], ntuple(j -> var(axis + j), rank), d, values, extent), rank)
+    end
+end
+
 compose(a::ValueAccess, @nospecialize(index), d) = ValueAccess(a.value, substituted(a.index, index, d))
 compose(a::LiteralAccess, @nospecialize(index), d) = a
 compose(a::IndexAccess, @nospecialize(index), d) = IndexAccess(substitute(a.expr, index, d), a.eltype)
@@ -244,14 +253,30 @@ function decided(values, o::Read, @nospecialize(index), d::Domain)
         es = map_elements(@nospecialize(x) -> position_formula(x, at, d), xs)
         any_element(isnothing, es) && return nothing
         lo, hi = affine_range(add(es[1], scale(es[2], -1), d), d)
-        f = def.f
-        holds = f === (<) ? hi < 0 : f === (<=) ? hi <= 0 : f === (>) ? lo > 0 : f === (>=) ? lo >= 0 : lo == hi == 0
-        fails = f === (<) ? lo >= 0 : f === (<=) ? lo > 0 : f === (>) ? hi <= 0 : f === (>=) ? hi < 0 : lo > 0 || hi < 0
-        f === (!=) && ((holds, fails) = (fails, holds))
-        holds ? true : fails ? false : nothing
+        holds_throughout(def.f, lo, hi) ? true : fails_throughout(def.f, lo, hi) ? false : nothing
     else
         nothing
     end
+end
+
+# Whether a comparison of two positions holds at every one, or at none, where
+# the first less the second ranges from `lo` to `hi`.
+function holds_throughout(f, lo, hi)
+    f === (<) && return hi < 0
+    f === (<=) && return hi <= 0
+    f === (>) && return lo > 0
+    f === (>=) && return lo >= 0
+    f === (==) && return lo == hi == 0
+    fails_throughout(==, lo, hi)
+end
+
+function fails_throughout(f, lo, hi)
+    f === (<) && return lo >= 0
+    f === (<=) && return lo > 0
+    f === (>) && return hi <= 0
+    f === (>=) && return hi < 0
+    f === (==) && return lo > 0 || hi < 0
+    holds_throughout(==, lo, hi)
 end
 
 # A position compared, as a formula over `d`: one of an integer type its
@@ -287,13 +312,8 @@ function covering(values, def::Pointwise, d::Domain, T, found)
     ps = listed(set)
     blocks = map(p -> p.block, ps)
     order = sortperm(blocks)
-    width = blocks[order[1]][2] - blocks[order[1]][1] + 1
-    width >= 1 || return nothing
-    for (j, k) in enumerate(order)
-        a, b = blocks[k]
-        a == lo + (j - 1) * width && b == min(a + width - 1, hi) || return nothing
-    end
-    blocks[order[end]][2] == hi || return nothing
+    width = equal_width(blocks, order, lo, hi)
+    width === nothing && return nothing
     base, next = ps[order[1]].read.index, ps[order[2]].read.index
     steps = map_elements((x, y) -> add(y, scale(x, -1), d), base, next)
     all_elements(isconstant, steps) || return nothing
@@ -302,6 +322,20 @@ function covering(values, def::Pointwise, d::Domain, T, found)
     end
     block = fdiv(add(e, -lo, d), width, d)
     Read(ps[1].read.value, map_elements((x, s) -> add(x, mul(block, s.constant, d), d), base, steps))
+end
+
+# The width of the blocks, in order, where they follow one another from `lo` to
+# `hi`, each as wide as the first but the last, which may stop at `hi`.
+function equal_width(blocks, order, lo, hi)
+    first_block = blocks[order[1]]
+    width = first_block[2] - first_block[1] + 1
+    width >= 1 || return nothing
+    for (j, k) in enumerate(order)
+        a, b = blocks[k]
+        a == lo + (j - 1) * width && b == min(a + width - 1, hi) || return nothing
+    end
+    blocks[order[end]][2] == hi || return nothing
+    width
 end
 
 """
@@ -317,16 +351,23 @@ struct Piece
     block::Tuple{Int, Int}
 end
 
+unbounded_piece(read::Read) = Piece(read, nothing, (0, -1))
+
 function Piece(read::Read, mask, d::Domain)
-    isempty(mask) && return Piece(read, nothing, (0, -1))
+    isempty(mask) && return unbounded_piece(read)
     e = Affine(0, first(mask).terms)
-    isempty(e.terms) && return Piece(read, nothing, (0, -1))
+    isempty(e.terms) && return unbounded_piece(read)
     e = e.terms[1].second < 0 ? scale(e, -1) : e
     lo, hi = affine_range(e, d)
     a, b = lo, hi
     for m in mask
-        m.terms == e.terms ? (b = min(b, -m.constant)) : m.terms == scale(e, -1).terms ? (a = max(a, m.constant)) :
-            return Piece(read, nothing, (0, -1))
+        if m.terms == e.terms
+            b = min(b, -m.constant)
+        elseif m.terms == scale(e, -1).terms
+            a = max(a, m.constant)
+        else
+            return unbounded_piece(read)
+        end
     end
     Piece(read, e, (a, b))
 end
@@ -410,8 +451,9 @@ function block_mask(values, o::Read, @nospecialize(at), d::Domain)
     end
     def.f in (<, <=, >, >=, ==) && length(def.operands) == 2 || return nothing
     a, b = map_elements(@nospecialize(x) -> position_formula(x, at, d), def.operands)
-    a === nothing || b === nothing ? nothing : def.f === (==) ?
-        [comparison_mask(<=, a, b, d); comparison_mask(>=, a, b, d)] : comparison_mask(def.f, a, b, d)
+    (a === nothing || b === nothing) && return nothing
+    def.f === (==) && return [comparison_mask(<=, a, b, d); comparison_mask(>=, a, b, d)]
+    comparison_mask(def.f, a, b, d)
 end
 block_mask(values, o::Literal{Bool}, @nospecialize(at), d::Domain) = o.value ? Affine[] : nothing
 block_mask(values, o::Operand, @nospecialize(at), d::Domain) = nothing
@@ -465,10 +507,7 @@ end
 function keyed_elements(indices, k, inputs, input_dims, n, values)
     dims = input_dims[k]
     d = Domain(dims)
-    held = function (i, axis, extent)
-        rank = length(input_dims[i.input])
-        (held_index(inputs[i.input], ntuple(j -> var(axis + j), rank), d, values, extent), rank)
-    end
+    held = held_by_inputs(inputs, input_dims, d, values)
     index, iteration = narrowing(dims, wide_axes(dims))
     key = substituted(layout_index(Select(indices), dims, n.dims, d, held), index, iteration)
     elements = narrow(operand(inputs[k], dims, d), (index, iteration))
@@ -977,10 +1016,7 @@ function lower(p::Program)
         elseif op isa Update
             written!(value!, op, inputs, input_dims, n, values)
         elseif op isa Union{Reshape, Permute, Select}
-            held = function (i, axis, extent)
-                rank = length(input_dims[i.input])
-                (held_index(inputs[i.input], ntuple(k -> var(axis + k), rank), d, values, extent), rank)
-            end
+            held = held_by_inputs(inputs, input_dims, d, values)
             taken(compose(first(inputs), layout_index(op, n.dims, first(input_dims), d, held), d), values, d)
         else
             scattered!(value!, op, inputs, input_dims, n, values)
