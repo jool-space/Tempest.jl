@@ -409,8 +409,9 @@ function recurrence_group(graph, cx::Forming, recurrence::Cycle, riders = Pair{I
     # them in: an LSTM's hidden state one step on reads its cell's.
     members = [cs; sort!([[w for w in cycle if !(w in cs) && !(w in fs) && isstored(cx, w)]; fs; stepped])]
     (; domain, places) = recurrence_places(graph, members)
-    # What the recurrence is, held by its group's kind from here on: the
-    # axes its terms leave apart are read off them once they are formed.
+    # What the recurrence is, held by its group's kind from here on, which
+    # places the members as their terms are built: the axes the terms leave
+    # apart are read off them once they are formed (see `Recurring`).
     held = Recurring(recurrence, d.axis, d.reverse, places, Int[])
     g = Group(RecurrenceKind(held), domain)
     inside = Stepping(cx, Set(w for w in cycle if !(w in members)))

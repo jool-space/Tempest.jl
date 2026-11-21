@@ -83,6 +83,12 @@ at another position (`parallel`; see
 `Tempest.Compiler.Implement.recurrence_axes`).
 The plan's verifier finds each again from the graph and the group's terms
 (see `verify_recurrences`).
+
+It is complete when `recurrence_group` returns, and not before: `parallel`
+is read off the members' terms, which are built through the group, whose
+kind places each member they load; so the kind is made with `parallel`
+empty and the axes are added once the terms are formed. Nothing reads it in
+between.
 """
 struct Recurring
     cycle::Cycle
