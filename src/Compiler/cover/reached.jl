@@ -23,9 +23,9 @@
 # And the evidence: each key of the record and of the rates file the
 # decisions read, with the value it held once they were reached or its
 # absence (see `Noted`), held against the files as they are when they are
-# replayed. A time measured since
-# for a claim they read, a calibration fitted again, a claim that failed to
-# build, each makes them a cover's to reach again.
+# replayed. A time measured since for a claim they read, a calibration fitted
+# again, a claim that failed to build, each makes them a cover's to reach
+# again.
 #
 # Only decisions the cover would reach again are replayed: those reached
 # with nothing written to the record or the rates file, a `settled` set. A
@@ -213,6 +213,18 @@ end
 # A comparison without the plans it compared, as it is kept.
 kept_comparison(c::Comparison) = Comparison(c.old, c.new, c.how, (Any[], Any[]))
 
+# The decisions of each recurrence's step as the decider planned it, by the key
+# of its decider, once for each.
+function recurrence_steps(d::Decider, p::Plan)
+    steps = Pair{String, Reached}[]
+    for g in p.groups
+        g.kind isa RecurrenceKind || continue
+        kept_step = get(d.stepped, group_identity(p, g), nothing)
+        kept_step === nothing || any(s -> first(s) == kept_step.reached.key, steps) || push!(steps, kept_step.reached.key => kept_step.reached)
+    end
+    steps
+end
+
 """
     reached(d, key, plan, considered, decisions) -> Reached
 
@@ -223,16 +235,14 @@ it was reached is the preparation's to say once it is built (see `settled`).
 function reached(d::Decider, key, p::Plan, considered, ds)
     taken = Proposal[c.proposal for c in considered if c.accepted]
     kept = Considered[Considered(c.proposal, c.implementation, kept_comparison(c.comparison), c.accepted) for c in considered]
-    steps = Pair{String, Reached}[]
-    for g in p.groups
-        key === nothing && break
-        g.kind isa RecurrenceKind || continue
-        sp = get(d.stepped, group_identity(p, g), nothing)
-        sp === nothing || any(s -> first(s) == sp.reached.key, steps) || push!(steps, sp.reached.key => sp.reached)
-    end
+    steps = key === nothing ? Pair{String, Reached}[] : recurrence_steps(d, p)
     Reached(key, d.measure, false, taken, kept, [canonical(p, g) for g in p.groups], Any[ds...], steps, length(d.wanted),
         Pair{String, Union{Nothing, Float64}}[], Pair{String, Union{Nothing, Float64}}[])
 end
+
+# Whether anything was written to the record or the rates file the decider reads,
+# since they were last marked unwritten.
+files_written(d::Decider) = written(d.record) || written(d.calibration)
 
 """
     settled(r, d) -> Reached
@@ -242,7 +252,7 @@ the record and of the rates file its deciders read, and settled where
 nothing was written to either and no claim failed to build, so that the
 cover, on the files as they now are, reaches them again.
 """
-settled(r::Reached, d::Decider) = Reached(r.key, r.how, !written(d.record) && !written(d.calibration) && isempty(d.failed),
+settled(r::Reached, d::Decider) = Reached(r.key, r.how, !files_written(d) && isempty(d.failed),
     r.taken, r.considered, r.groups, r.decisions, r.steps, r.wanted, evidence(d.record), evidence(d.calibration))
 
 """
@@ -310,6 +320,17 @@ function replay(d::Decider, r::Reached)
     Decided(p, Any[r.considered...], Any[r.decisions...], r)
 end
 
+# The decisions of a recurrence's step, replayed from those of the preparation
+# `within` that kept them, keyed as the decisions replayed were reached.
+function replayed_step(d::Decider, within::Reached)
+    key = decisions_key(d; measure = within.how)
+    i = findfirst(s -> first(s) == key, within.steps)
+    i === nothing && throw(NotReplayed())
+    replayed = replay(d, last(within.steps[i]))
+    replayed === nothing && throw(NotReplayed())
+    replayed
+end
+
 """
     reach!(d; settle = false) -> Decided
 
@@ -322,16 +343,7 @@ differ.
 """
 function reach!(d::Decider; settle = false)
     within = REPLAYING[]
-    if within !== nothing
-        # A step's decisions, keyed as the decisions replayed were reached.
-        key = decisions_key(d; measure = within.how)
-        i = findfirst(s -> first(s) == key, within.steps)
-        i === nothing && throw(NotReplayed())
-        step = last(within.steps[i])
-        replayed = replay(d, step)
-        replayed === nothing && throw(NotReplayed())
-        return replayed
-    end
+    within === nothing || return replayed_step(d, within)
     key = decisions_key(d)
     stored = key === nothing ? nothing : replayable(d, key)
     stored === nothing && return covered!(d, key; settle = settle && key !== nothing)
@@ -367,7 +379,7 @@ process would reach, and replay (see `settled`).
 function covered!(d::Decider, key; settle = false)
     found = cover_once!(d, key)
     for _ in 2:(settle ? SETTLES : 1)
-        (written(d.record) || written(d.calibration)) && isempty(d.failed) || break
+        files_written(d) && isempty(d.failed) || break
         unwritten!(d.record)
         unwritten!(d.calibration)
         forget_decisions!(d)
