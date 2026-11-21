@@ -56,6 +56,9 @@ tile_scatter(a::Bytes, lanes, x; kws...) = ct.scatter(a, lanes, convert(ct.Tile{
 # The element type a buffer reaches kernels as.
 kernel_eltype(T) = T === Bool ? UInt8 : T
 
+# The tile of each axis a view spans, one where it does not.
+spanned_tiles(v, tiles) = map((s, t) -> s ? t : 1, v.spans, tiles)
+
 # A view's offset per block, if it has one, is one more axis of unit stride
 # after the others, loaded at that offset with extent one. A view that ends
 # before its group does (see `view_limits`) has the positions it has.
@@ -73,7 +76,7 @@ counted(v, @nospecialize(indices)) = map_elements((n, i) -> n == 0 ? i : :(Int32
 # `at` is the one-based offset per block of a view that has one.
 Base.@nospecializeinfer function load_nd(sym, v, @nospecialize(tiles), @nospecialize(indices), @nospecialize(at = nothing))
     indices = counted(v, indices)
-    full = map((s, t) -> s ? t : 1, v.spans, tiles)
+    full = spanned_tiles(v, tiles)
     extra, one = v.dynamic === nothing ? ((), ()) : ((at,), (1,))
     any(v.spans) || return :(reshape($(tile_load)($sym; index = (Int32(1), $(extra...)), shape = (1, $(one...))), $full))
     order = storage_order(v)
@@ -89,7 +92,7 @@ end
 # block's offset, put back in the groups' order, each group's lanes merged
 # into its tile axis, those of a group it extends along filled out first.
 function load_nd(sym, v::LocalView, tiles, @nospecialize(indices), at)
-    full = map((s, t) -> s ? t : 1, v.spans, tiles)
+    full = spanned_tiles(v, tiles)
     spanned = [l for l in v.lanes if l[3] != 0]
     isempty(spanned) && return :(reshape($(tile_load)($sym; index = (Int32(1), $at), shape = (1, 1)), $full))
     order = sortperm([l[3] for l in spanned])
@@ -108,10 +111,12 @@ end
 # A value as a tile: a constant term is a number when the kernel is generated.
 tile_of(x) = x isa Number ? :($(ct.Tile)($x)) : x
 
+converted_tile(T, x) = :(convert($(ct.Tile){$T}, $x))
+
 # With `add`, the tile is added into the view atomically rather than stored.
 Base.@nospecializeinfer function store_nd(sym, v, @nospecialize(tiles), @nospecialize(indices), @nospecialize(value); add = false)
     indices = counted(v, indices)
-    full = map((s, t) -> s ? t : 1, v.spans, tiles)
+    full = spanned_tiles(v, tiles)
     tile = :($(ct.broadcast_to)($(tile_of(value)), $full))
     put(index, tile) = add ? :($(ct.atomic_store_add)($sym, $index, $tile)) : :($(tile_store)($sym; index = $index, tile = $tile))
     any(v.spans) || return put(:((Int32(1),)), :(reshape($tile, (1,))))
@@ -213,15 +218,18 @@ function load_view(c::Context, v, index)
     view === nothing ? local_view(c.g, v, index, c.s.tiling) : view
 end
 
+# A tile of one lane along every tile axis.
+unit_shape(c::Context) = ntuple(_ -> 1, length(c.s.tiling))
+
 # Positions. Domain variable `n` at the tile of block indices `indices`: the
 # lanes of its tile axis, their collapsed index decoded into the axes of the
 # axis's group; an Int32 tile over the tile axes, zero outside the tiling.
 function variable_tile(c::Context, n, @nospecialize(indices))
-    ones = ntuple(_ -> 1, length(c.s.tiling))
+    ones = unit_shape(c)
     i = findfirst(ax -> n in ax.axes, c.s.tiling)
     i === nothing && return :($(ct.broadcast_to)($(ct.Tile)(Int32(0)), $ones))
     ax = c.s.tiling[i]
-    lanes = :(reshape($(ct.arange)($(ax.tile)), $(Base.setindex(ones, ax.tile, i))))
+    lanes = :(reshape($(ct.arange)($(ax.tile)), $(lane_shape(length(ones), i, ax.tile))))
     decode(c, ax, n, :($lanes .+ (($(indices[i]) - Int32(1)) * Int32($(ax.tile)) - Int32(1))); tile = true)
 end
 
@@ -241,14 +249,14 @@ end
 # A formula as an Int32 tile; an index it reads from a value is loaded by
 # kernel `k`.
 index_tile(k, c::Context, e::Affine, @nospecialize(indices)) =
-    foldl(e.terms; init = :($(ct.broadcast_to)($(ct.Tile)(Int32($(e.constant))), $(ntuple(_ -> 1, length(c.s.tiling)))))) do x, (atom, n)
+    foldl(e.terms; init = :($(ct.broadcast_to)($(ct.Tile)(Int32($(e.constant))), $(unit_shape(c))))) do x, (atom, n)
         :($x .+ Int32($n) .* $(index_tile(k, c, atom, indices)))
     end
 index_tile(k, c::Context, a::Var, @nospecialize(indices)) = variable_tile(c, a.n, indices)
 index_tile(k, c::Context, a::Div, @nospecialize(indices)) = :(fld.($(index_tile(k, c, a.e, indices)), Int32($(a.d))))
 index_tile(k, c::Context, a::Mod, @nospecialize(indices)) = :(mod.($(index_tile(k, c, a.e, indices)), Int32($(a.d))))
 index_tile(k, c::Context, a::Indirect, @nospecialize(indices)) =
-    :(convert($(ct.Tile){Int32}, $(load_tile(k, c, Load(a.value, a.index), indices))))
+    converted_tile(Int32, load_tile(k, c, Load(a.value, a.index), indices))
 
 # A load as a tile: a view of its buffer or, when its formula reads an index
 # from a value (a gather) or it is such an index and no view, the buffer's
@@ -368,6 +376,8 @@ over_tiles(f, args) = :($f.($(map(as_typed, args)...)))
 as_typed(x::Number) = :($(Ref)($x))
 as_typed(x) = x
 
+apply_tiles(t::Apply, args) = t.f isa Cast ? converted_tile(t.eltype, only(args)) : over_tiles(t.f, args)
+
 # Statements for `roots`, each subterm once, at the tile of block indices
 # `indices` (one per tile axis). `names` maps terms already in scope (loads
 # hoisted out of a loop, reductions) to their symbols.
@@ -393,10 +403,10 @@ Base.@nospecializeinfer function emit_tiles!(k::TileKernel, statements, c::Conte
         elseif t isa Ix
             x = index_tile(k, c, t.expr, indices)
             T = term_eltype(t, c.g)
-            T === Int32 ? x : :(convert($(ct.Tile){$T}, $x))
+            T === Int32 ? x : converted_tile(T, x)
         elseif t isa Apply
             args = map_elements(a -> names[a], t.args)
-            t.f isa Cast ? :(convert($(ct.Tile){$(t.eltype)}, $(only(args)))) : over_tiles(t.f, args)
+            apply_tiles(t, args)
         else
             error("no tile lowering for $(typeof(t))")
         end
@@ -406,7 +416,7 @@ Base.@nospecializeinfer function emit_tiles!(k::TileKernel, statements, c::Conte
         P === nothing && continue
         if t isa Apply && !any_element(a -> names[a] isa Vector, t.args)
             args = map_elements(a -> in_plane(c, names, a, P), t.args)
-            matrix[] = t.f isa Cast ? :(convert($(ct.Tile){$(t.eltype)}, $(only(args)))) : over_tiles(t.f, args)
+            matrix[] = apply_tiles(t, args)
         end
         matrix[] === nothing && continue
         m = gensym(:m)
@@ -562,14 +572,22 @@ function as_accumulator(st, x, A, T, shape)
     name
 end
 
+# A tile of `lanes` along tile axis `axis` of `rank`, one along the others.
+lane_shape(rank, axis, lanes) = ntuple(q -> q == axis ? lanes : 1, rank)
+
+# Whether each of `lanes` along `shape`'s axis, in the block `block` of tiles of
+# that many, lies inside `extent`.
+lanes_inside(lanes, extent, shape, block) = :(reshape($(ct.arange)($lanes), $shape) .<= Int32($extent) - ($block - Int32(1)) * Int32($lanes))
+
+conjoined(masks) = foldl((a, b) -> :($a .& $b), masks)
+
 # A mask of the lanes of tile `t` along the swept axis the schedule tiles
 # inside the domain.
 function valid_mask!(st, c::Context, t)
     p = sweep_axis(c.s)
     T, E = c.s.tiling[p].tile, c.s.tiling[p].extent
-    shape = ntuple(i -> i == p ? T : 1, length(c.s.tiling))
     name = gensym(:valid)
-    push!(st, :($name = reshape($(ct.arange)($T), $shape) .<= Int32($E) - ($t - Int32(1)) * Int32($T)))
+    push!(st, :($name = $(lanes_inside(T, E, lane_shape(length(c.s.tiling), p, T), t))))
     name
 end
 
@@ -577,12 +595,10 @@ end
 # domain along tile axes `axes`.
 function inside(c::Context, axes, @nospecialize(indices))
     n = length(c.s.tiling)
-    terms = map(axes) do i
+    conjoined(map(axes) do i
         T, E = c.s.tiling[i].tile, c.s.tiling[i].extent
-        shape = ntuple(q -> q == i ? T : 1, n)
-        :(reshape($(ct.arange)($T), $shape) .<= Int32($E) - ($(indices[i]) - Int32(1)) * Int32($T))
-    end
-    foldl((a, b) -> :($a .& $b), terms)
+        lanes_inside(T, E, lane_shape(n, i, T), indices[i])
+    end)
 end
 
 # A mask of the tile's lanes inside the domain, along every tile axis.
@@ -671,7 +687,7 @@ function add_boxes!(k, st, c::Context, r, x, valid, dense, @nospecialize(indices
     for lane in Iterators.product((1:shape[i] for i in unrolled)...)
         point = ntuple(i -> i in unrolled ? lane[findfirst(==(i), unrolled)] : 1, n)
         part = isempty(unrolled) ? elements : begin
-            mask = foldl((a, b) -> :($a .& $b), (:(reshape($(ct.arange)($(shape[i])), $(ntuple(q -> q == i ? shape[i] : 1, n))) .== Int32($(point[i]))) for i in unrolled))
+            mask = conjoined(:(reshape($(ct.arange)($(shape[i])), $(lane_shape(n, i, shape[i]))) .== Int32($(point[i]))) for i in unrolled)
             :(sum(ifelse.($mask, $elements, $(zero(val.eltype))); dims = $(Tuple(unrolled))))
         end
         index = map(eachindex(dense)) do d
@@ -804,7 +820,7 @@ function as_rows(c::Context, v, T, value)
     c.s.sketch === :product && T <: AbstractFloat && !(value isa Number) || return value
     rows = tile(c)[1]
     rows > 1 && !v.spans[1] && v.spans[3] || return value
-    full = map((s, t) -> s ? t : 1, v.spans, tile(c))
+    full = spanned_tiles(v, tile(c))
     :(maximum($(ct.broadcast_to)($value, $(Base.setindex(full, rows, 1))); dims = 1))
 end
 
