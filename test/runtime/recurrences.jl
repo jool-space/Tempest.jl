@@ -120,12 +120,12 @@
         # its lanes, as the graph says them when asked again.
         held = g.kind.recurring
         cycle = held.cycle
-        @test (held.axis, held.parallel, held.inner) == (3, [2], [1, 4])
+        @test (held.axis, held.parallel) == (3, [2]) && C.Implement.recurrence_axes(C.group_view(p, g)).inner == [1, 4]
         @test cycle.states == C.recurrence_states(p.graph, g.outputs) && cycle.from == [C.carried_from(p.graph, c) for c in cycle.states]
         @test cycle.values == C.recurrence_cycle(p.graph, cycle.states, cycle.from)
         @test cycle.lies == C.lying(p.graph, cycle.states, cycle.values)
         @test held.places == C.recurrence_places(p.graph, g.outputs).places && all(m -> C.placement(p.graph, g, m) == held.places[m], g.outputs)
-        @test cycle.lanes == [2] && !held.reverse && isempty(held.riders)
+        @test cycle.lanes == [2] && !held.reverse
         @test g.domain == (3, 2, 5, 4) && length(g.outputs) == 3 && p.stored[last(g.outputs)] == stores
     end
     # The reversed loop's group keeps the forward's axes: a map of what it

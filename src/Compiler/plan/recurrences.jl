@@ -57,6 +57,45 @@ carried_pairs(graph) = [(c, carried_from(graph, c)) for (c, v) in enumerate(grap
 last_position(state::Carried, steps) = state.reverse ? 0 : steps - 1
 
 """
+A sum over a recurrence's steps of what they compute, riding them: each
+step adds its part as the steps run, as a weight's gradient adds each
+step's while its operands are fresh. It is a fold of the recurrence's group,
+complete only after the steps.
+"""
+struct Summed end
+
+"""
+A value along a recurrence's steps, at its axis `axis` there, riding them:
+each step writes its own, as a recurrent network's output at each step. It
+is a member of the recurrence's group.
+"""
+struct Along
+    axis::Int
+end
+
+"""
+A value of a recurrence's last step alone, riding the steps: the last
+writes it, what the steps leave, as the state after a loop. It is a member
+of the recurrence's group that lies along none of its steps (see
+`last_step`).
+"""
+struct AtLast end
+
+"""
+How a value meets a recurrence's steps: along them (`Along`), at their last
+(`AtLast`), or, for a value riding them, summed over them (`Summed`). A union,
+as a group's kinds are (see `GroupKind`): each way says by a method whether
+the group takes the value as a fold or as a member (`folded`), whether the
+steps can compute it so (`fits_steps`), and, to the cover, where it is
+offered and how `explain` words it (`offered`, `ridden`).
+"""
+const Meeting = Union{Summed, Along, AtLast}
+
+Base.show(io::IO, ::Summed) = print(io, "summed")
+Base.show(io::IO, a::Along) = print(io, "along ", a.axis)
+Base.show(io::IO, ::AtLast) = print(io, "at the last")
+
+"""
 Whether a value riding a recurrence's steps is one of its group's folds,
 complete after the steps and read by nothing in the group, rather than a
 member a step writes. Only a run a step at a time computes a recurrence's
@@ -372,7 +411,7 @@ function recurrence_group(graph, cx::Forming, recurrence::Cycle, riders = Pair{I
     (; domain, places) = recurrence_places(graph, members)
     # What the recurrence is, held by its group's kind from here on: the
     # axes its terms leave apart are read off them once they are formed.
-    held = Recurring(recurrence, d.axis, d.reverse, places, collect(Pair{Int, Meeting}, riders), Int[], Int[])
+    held = Recurring(recurrence, d.axis, d.reverse, places, Int[])
     g = Group(RecurrenceKind(held), domain)
     inside = Stepping(cx, Set(w for w in cycle if !(w in members)))
     append!(g.outputs, members)
@@ -397,9 +436,7 @@ function recurrence_group(graph, cx::Forming, recurrence::Cycle, riders = Pair{I
         g.terms[r] = operand_term(graph, inside, g, fold.operand, identity_index(fold.iteration), Domain(fold.iteration), memo)
         g.phase[r] = 0
     end
-    (; parallel, inner) = Implement.recurrence_axes(held.axis, length(values[c].dims), g.domain, g.outputs, g.terms, places)
-    append!(held.parallel, parallel)
-    append!(held.inner, inner)
+    append!(held.parallel, Implement.recurrence_axes(held.axis, length(values[c].dims), g.domain, g.outputs, g.terms, places).parallel)
     g
 end
 

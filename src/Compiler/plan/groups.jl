@@ -50,45 +50,6 @@ struct ScanKind end
 struct PointwiseKind end
 
 """
-A sum over a recurrence's steps of what they compute, riding them: each
-step adds its part as the steps run, as a weight's gradient adds each
-step's while its operands are fresh. It is a fold of the recurrence's group,
-complete only after the steps.
-"""
-struct Summed end
-
-"""
-A value along a recurrence's steps, at its axis `axis` there, riding them:
-each step writes its own, as a recurrent network's output at each step. It
-is a member of the recurrence's group.
-"""
-struct Along
-    axis::Int
-end
-
-"""
-A value of a recurrence's last step alone, riding the steps: the last
-writes it, what the steps leave, as the state after a loop. It is a member
-of the recurrence's group that lies along none of its steps (see
-`last_step`).
-"""
-struct AtLast end
-
-"""
-How a value meets a recurrence's steps: along them (`Along`), at their last
-(`AtLast`), or, for a value riding them, summed over them (`Summed`). A union,
-as a group's kinds are (see `GroupKind`): each way says by a method whether
-the group takes the value as a fold or as a member (`folded`), whether the
-steps can compute it so (`fits_steps`), and, to the cover, where it is
-offered and how `explain` words it (`offered`, `ridden`).
-"""
-const Meeting = Union{Summed, Along, AtLast}
-
-Base.show(io::IO, ::Summed) = print(io, "summed")
-Base.show(io::IO, a::Along) = print(io, "along ", a.axis)
-Base.show(io::IO, ::AtLast) = print(io, "at the last")
-
-"""
 A recurrence as the index graph has it, a cycle: its carried states, the
 value each is carried from, in the states' order, and the cycle's values,
 those that read a state and that a value a state is carried from reads,
@@ -116,11 +77,10 @@ members, prices it, runs it, steps it, explains it and offers rides on its
 steps reads one account of it: its `cycle` (see `Cycle`), its states in the
 group's order; the state's axis its steps run along, and whether they run
 from its last position (`reverse`); where the group keeps each member, its
-index over the group's domain (`places`; see `recurrence_places`); the
-values riding its steps, each with how it meets them (`riders`; see
-`Meeting`); and, of the domain's axes, those along which no term reads what
-the group computes at another position (`parallel`) and those a step
-computes whole (`inner`; see `Tempest.Compiler.Implement.recurrence_axes`).
+index over the group's domain (`places`; see `recurrence_places`); and, of
+the domain's axes, those along which no term reads what the group computes
+at another position (`parallel`; see
+`Tempest.Compiler.Implement.recurrence_axes`).
 The plan's verifier finds each again from the graph and the group's terms
 (see `verify_recurrences`).
 """
@@ -129,9 +89,7 @@ struct Recurring
     axis::Int
     reverse::Bool
     places::Dict{Int, Tuple{Vararg{Affine}}}
-    riders::Vector{Pair{Int, Meeting}}
     parallel::Vector{Int}
-    inner::Vector{Int}
 end
 
 """

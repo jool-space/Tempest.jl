@@ -203,12 +203,9 @@ function verify_recurrences(p::Plan)
         (held.cycle.states, held.cycle.from, held.cycle.values, held.axis, held.reverse) == (states, from, cycle, carry.axis, carry.reverse) ||
             invalid(3, kernel_name(p, k), " holds another recurrence than its members'")
         held.places == places || invalid(3, kernel_name(p, k), " holds its members at other places than they lie at")
-        (; parallel, inner) = Implement.recurrence_axes(carry.axis, length(values[first(states)].dims), g.domain, g.outputs, g.terms, places)
-        (held.parallel, held.inner) == (parallel, inner) || invalid(3, kernel_name(p, k), " holds other axes apart than its terms leave")
+        held.parallel == Implement.recurrence_axes(carry.axis, length(values[first(states)].dims), g.domain, g.outputs, g.terms, places).parallel ||
+            invalid(3, kernel_name(p, k), " holds other axes apart than its terms leave")
         riders = [[m for m in g.outputs if !(m in cycle)]; g.reductions]
-        meets = Dict(held.riders)
-        sort!(collect(keys(meets))) == sort(riders) && length(meets) == length(held.riders) ||
-            invalid(3, kernel_name(p, k), " holds other values riding its steps than its members outside its cycle and its folds")
         # The recurrence as the graph has it, found again, by which each rider is judged.
         found = Cycle(graph, states, from, cycle)
         (found.lies, found.lanes) == (held.cycle.lies, held.cycle.lanes) || invalid(3, kernel_name(p, k), " holds other lanes than its cycle lies along")
@@ -219,7 +216,6 @@ function verify_recurrences(p::Plan)
             summed = r in g.reductions
             (rider === nothing || folded(rider.how) != summed) &&
                 invalid(3, value_name(p, r), summed ? ", a fold of " : ", a member of ", kernel_name(p, k), " outside its cycle, does not ride its steps")
-            rider.how == meets[r] || invalid(3, kernel_name(p, k), " holds ", value_name(p, r), " as meeting its steps ", meets[r], " where it meets them ", rider.how)
             for u in rider.between
                 p.stored[u] || p.owner[u] > 0 || continue
                 invalid(3, value_name(p, u), ", which ", value_name(p, r), " reads at each step of ", kernel_name(p, k), ", is ",
