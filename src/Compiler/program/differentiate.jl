@@ -50,11 +50,9 @@ function's, and for one recorded whole, whose code cannot be differentiated.
 """
 function stated_derivatives(f, @nospecialize(y::Traced), @nospecialize(xs::Union{Traced, Number}...))
     applicable(derivatives_given_output, y, f, xs...) || return nothing
-    # One row of partials for each of the function's results; a scalar
-    # function has one.
-    rows = derivatives_given_output(y, f, xs...)
-    length(rows) == 1 || return nothing
-    map(d -> d isa AbstractZero ? nothing : d, only(rows))
+    partials_by_result = derivatives_given_output(y, f, xs...)
+    length(partials_by_result) == 1 || return nothing
+    map(d -> d isa AbstractZero ? nothing : d, only(partials_by_result))
 end
 stated_derivatives(f, y, xs...) = nothing
 
@@ -757,21 +755,19 @@ function pull!(tape, cotangents, range, keep, shifts = BitSet(), at = Dict{Int, 
     for id in reverse(range)
         n = tape.nodes[id]
         (keep[id] && haskey(cotangents, id)) || continue
-        # The rule reads the node and its inputs where they are read anew.
-        read = Node(n.op, map(i -> get(at, i, i), n.inputs), n.dims, n.eltype, n.scalar)
+        read_anew = Node(n.op, map(i -> get(at, i, i), n.inputs), n.dims, n.eltype, n.scalar)
         contributions = if n.op isa Loop
             # A recurrence's results pull back together, at the first of them
             # the pass reaches: every reader of any of them comes after them all.
             loops = [j for j in range if keep[j] && haskey(cotangents, j) && tape.nodes[j].op isa Loop &&
                 tape.nodes[j].op.body === n.op.body && tape.nodes[j].inputs == n.inputs]
             any(>(id), loops) ? map(_ -> nothing, n.inputs) :
-                loop_pullback(read, Dict(tape.nodes[j].op.result => cotangents[j] for j in loops), tape)
+                loop_pullback(read_anew, Dict(tape.nodes[j].op.result => cotangents[j] for j in loops), tape)
         else
-            pullback(n.op, read, get(at, id, id), cotangents[id], tape)
+            pullback(n.op, read_anew, get(at, id, id), cotangents[id], tape)
         end
         for (input, c) in zip(n.inputs, contributions)
             (c === nothing || input in shifts) && continue
-            # A constant operand has no cotangent.
             tape.nodes[input].op isa Constant && continue
             differentiable(tape.nodes[input].eltype) || continue
             cotangents[input] = plus(get(cotangents, input, nothing), unbroadcast(tape, c, input))
