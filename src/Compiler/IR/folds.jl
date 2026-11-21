@@ -364,9 +364,12 @@ scan_elements(f::Fold, x, axes, reverse, exclusive) = in_sequence(f, x, axes, re
 # A sum along one axis keeps Base's `cumsum`, which sums a vector pairwise
 # where its type rounds. Integers wrap rather than round, and are summed in
 # sequence, by `+`, which keeps their type where `cumsum` widens it.
-scan_elements(f::SumFold, x, axes, reverse, exclusive) =
-    length(axes) == 1 && !reverse && !exclusive && !(Base.ArithmeticStyle(eltype(x)) isa Base.ArithmeticWraps) ?
-    cumsum(x; dims = only(axes)) : in_sequence(f, x, axes, reverse, exclusive)
+function scan_elements(f::SumFold, x, axes, reverse, exclusive)
+    along_one_axis = length(axes) == 1 && !reverse && !exclusive
+    rounds = !(Base.ArithmeticStyle(eltype(x)) isa Base.ArithmeticWraps)
+    along_one_axis && rounds && return cumsum(x; dims = only(axes))
+    in_sequence(f, x, axes, reverse, exclusive)
+end
 
 # Elements combined one after another, as Base's `accumulate` combines them.
 function in_sequence(f::Fold, x, axes, reverse, exclusive)
