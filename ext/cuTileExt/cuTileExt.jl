@@ -549,6 +549,19 @@ fits(c) = held_bytes(c) <= HELD_BYTES && (recomputing(c.g) ? recomputing_fits(c)
     all(a -> loadable(c, Load(a.value, a.index); index = true), key_atoms(c.g)) &&
     all(r -> fold_tiles(c, r) !== nothing, partial_folds(c)) && storable(c))
 
+# Of a schedule and its refinement (see `refined`), the one the generator
+# takes, as a context: the schedule where it fits, but its refinement where
+# that fits and views what the schedule reads backward element by element,
+# along a piece the refinement's grid binds and counts from the end; nothing
+# when neither fits.
+function preferred(c, fits = fits)
+    fitting = fits(c)
+    by_element = fitting && reads_backward_by_element(c)
+    fitting && !by_element && return c
+    r = Context(c.g, refined(c))
+    fits(r) && !(by_element && reads_backward_by_element(r)) ? r : by_element ? c : nothing
+end
+
 # The values a kernel of the group stores through a view (see
 # `store_values!`): its outputs and the folds it keeps, but no fold by key,
 # which is stored at its keys; of a recurrence, the outputs something else
@@ -716,12 +729,8 @@ function scan_claims(g::GroupView)
     expressible(g) && !recomputing(g) || return Claim[]
     n(axes) = prod(k -> g.domain[k], axes; init = 1)
     maximum(n, (R, 1:(first(R) - 1), (last(R) + 1):length(g.domain))) < typemax(Int32) ÷ 2 || return Claim[]
-    c = Context(g, scan_schedule(g, R))
-    if !fits(c)
-        c = Context(g, refined(c))
-        fits(c) || return Claim[]
-    end
-    [Claim(c.s)]
+    c = preferred(Context(g, scan_schedule(g, R)))
+    c === nothing ? Claim[] : [Claim(c.s)]
 end
 
 # The scanned axes one tile axis, swept; the axes before them, which vary
@@ -760,9 +769,8 @@ function recomputing_claims(target, g::GroupView, A, B, C, reduced)
         axes = [TileAxis(collect(swept), n(swept), ts, true), TileAxis(collect(kept), n(kept), tk, false)]
         tiling = reduced == 1 ? axes : reverse(axes)
         isempty(C) || push!(tiling, TileAxis(collect(C), n(C), 1, false))
-        c = Context(g, TileSchedule(ts >= n(swept) ? :resident : :streamed, tiling, 1, nothing, 0, target.precision))
-        recomputing_fits(c) || (c = Context(g, refined(c)); recomputing_fits(c)) || continue
-        push!(found, Claim(c.s))
+        c = preferred(Context(g, TileSchedule(ts >= n(swept) ? :resident : :streamed, tiling, 1, nothing, 0, target.precision)), recomputing_fits)
+        c === nothing || push!(found, Claim(c.s))
     end
     found
 end
@@ -912,14 +920,15 @@ function claimed(generator::cuTileGenerator, target::CUDATarget, g::GroupView)
     maximum(axes -> prod(k -> g.domain[k], axes; init = 1), (A, B, C)) < typemax(Int32) ÷ 2 || return Claim[]
     recomputing(g) && return recomputing_claims(target, g, A, B, C, reduced)
     s = default_schedule(g, A, B, C, reduced)
-    c = Context(g, s)
+    c = preferred(Context(g, s))
+    c === nothing && return Claim[]
     # A schedule that reads a value a tile at a time reads again, from tile to
     # tile, what a view of whole axes reads once: its refinement, which cuts
     # the kept axes where a view does not chain, is a claim too. The two
     # compute alike; the first moves the fewer bytes, rereads counted.
-    schedules = !fits(c) ? [refined(c)] : tile_at_a_time(c) ? [s, refined(c)] : [s]
+    schedules = c.s !== s ? [c.s] : tile_at_a_time(c) ? [s, refined(c)] : [s]
     tiles(x) = [(ax.axes, ax.tile) for ax in x.tiling]
-    schedules = [x for (i, x) in enumerate(schedules) if (x === s || fits(Context(g, x))) && !any(y -> tiles(y) == tiles(x), schedules[1:(i - 1)])]
+    schedules = [x for (i, x) in enumerate(schedules) if (x === c.s || fits(Context(g, x))) && !any(y -> tiles(y) == tiles(x), schedules[1:(i - 1)])]
     isempty(schedules) && return Claim[]
     # A pointwise kernel writes its outputs and scatters its folds by key; a
     # group with another fold, one over no axes say, is not one.
