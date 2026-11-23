@@ -334,13 +334,38 @@ indirect_atoms(a::Indirect) = [a]
 # axis, which no strided view may express.
 wraps(t::Load) = any(e -> any(a -> a.first isa Union{Div, Mod}, e.terms), t.index)
 
+# A formula that runs backward along an axis of the domain, as a read of an
+# array reversed or stepped down an axis does. A view tiles an axis forward
+# and reads backward only along an axis the grid binds a position at a time
+# (see `view_of`).
+backward(t::Load) = any(e -> any(((a, k),) -> a isa Var && k < 0, e.terms), t.index)
+
+# Whether every position `t` reads in the domain lies inside its value: a view
+# ends at the value's extent (see `view_limits`), addresses computed lane by
+# lane do not.
+function within(g::GroupView, t::Load)
+    val = g.values[t.value]
+    val.scalar && return true
+    d = Domain(g.domain)
+    all(p -> ((lo, hi) = affine_range(t.index[p], d); 0 <= lo && hi < val.dims[p]), eachindex(t.index))
+end
+
 # Whether the generator loads `t` element by element: its formula gathers, or
-# wraps and is no view.
-elementwise(c::Context, t::Load) = gathers(t) || wraps(t) && load_view(c, t.value, t.index) === nothing
+# it is no view and wraps or runs backward inside its value. Hand-written
+# kernels read a reversed array so, at addresses counted down lane by lane;
+# Inkling's short convolutions read their taps reversed along the lag they sum.
+elementwise(c::Context, t::Load) = gathers(t) ||
+    (wraps(t) || backward(t) && within(c.g, t)) && load_view(c, t.value, t.index) === nothing
+
+# Whether a schedule loads some value backward element by element, which a
+# schedule binding its axis to the grid views (see `preferred`).
+reads_backward_by_element(c::Context) =
+    any(l -> !gathers(l) && backward(l) && load_view(c, l.value, l.index) === nothing, (l for m in members(c.g) for l in loads(c.g.terms[m])))
 
 # Whether the generator can load `t`: as a view, or element by element when
-# it gathers, wraps or, as the `index` of a gather, it is no view. Int32 lanes
-# address the buffer, and the indices are integers it loads in turn.
+# it gathers, wraps, runs backward or, as the `index` of a gather, it is no
+# view. Int32 lanes address the buffer, and the indices are integers it loads
+# in turn.
 function loadable(c::Context, t::Load; index = false)
     !gathers(t) && load_view(c, t.value, t.index) !== nothing && return true
     (index || elementwise(c, t)) && storage_length(c.g.values[t.value]) < typemax(Int32) || return false
