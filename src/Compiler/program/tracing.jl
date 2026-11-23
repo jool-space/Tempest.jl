@@ -145,6 +145,16 @@ function constant!(tape::Tape, x::AbstractArray{<:Number})
     record!(tape, Constant(collect(x)), (), size(x), eltype(x))
 end
 
+# A tuple of numbers read at a traced position, a model's flags at a layer's
+# index say, is a constant vector of the program read there. Base's method for
+# a position of another type than `Int` converts it and reads again, which for
+# a traced position recurses until the stack overflows.
+Base.getindex(t::Tuple{Vararg{Number}}, i::Traced{<:Integer}) = TracedArray(i.tape, constant!(i.tape, collect(t)))[i]
+Base.getindex(::Tuple, ::Traced{<:Integer}) = throw(ArgumentError(TUPLE_AT_TRACED))
+
+const TUPLE_AT_TRACED = "a tuple read at a traced position is a constant vector of the program, which holds numbers: \
+    choose among arrays at a traced position by `ifelse`, or select from them stacked"
+
 # A host array of traced numbers, as a comprehension, `map` over a range or
 # `[a, b]` makes, is trace-time organisation of the numbers it holds, as a
 # vector of traced arrays is (see `nested`): never data, which a handle means
