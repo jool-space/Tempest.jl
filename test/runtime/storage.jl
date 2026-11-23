@@ -96,6 +96,45 @@ end
     @test outputs(execute!(ex))[:, [7, 2, 5]] == v && x == unwritten
 end
 
+# A write through a view of an argument, by each spelling Julia has for one,
+# is the write on the argument at the positions the view's elements hold
+# there: compiled, its plan is the plan of the write on the argument, a cache
+# written at a token's positions is written there in place, and what the
+# function returns and leaves in the argument is what it does eagerly. Each
+# spelling beside the same write on the argument, and two of them under a
+# gradient.
+@testset "writes through views" begin
+    K, k, at = data(4, 6, 3), data(4, 2; scale = 0.3), Int32[5, 2]
+    spellings = [
+        ((K, k, at) -> (Kp = view(K, :, :, 2); Kp[:, at] = k; sum(Kp)), (K, k, at) -> (K[:, at, 2] = k; sum(K[:, :, 2]))),
+        ((K, k, at) -> (view(view(K, :, :, 2), :, 2:5)[:, at .- 1] = k; sum(K)), (K, k, at) -> (K[:, at, 2] = k; sum(K))),
+        ((K, k, at) -> (selectdim(K, 3, 3)[:, at] .= k; sum(K)), (K, k, at) -> (K[:, at, 3] .= k; sum(K))),
+        ((K, k, at) -> (@view(K[2, :, 3])[at] = k[1, :]; sum(K)), (K, k, at) -> (K[2, at, 3] = k[1, :]; sum(K))),
+        ((K, k, at) -> (view(K, :, at, :)[:, 1, 2] = k[:, 1]; sum(K)), (K, k, at) -> (K[:, at[1], 2] = k[:, 1]; sum(K))),
+        ((K, k, at) -> (PermutedDimsArray(view(K, :, :, 2), (2, 1))[at, :] = permutedims(k); sum(K)), (K, k, at) -> (K[:, at, 2] = k; sum(K))),
+        ((K, k, at) -> (Kp = view(K, :, :, 2); s = sum(Kp); Kp[:, at[1]] = k[:, 1]; Kp[:, at[2]] = k[:, 2]; (s, sum(abs2, Kp))),
+            (K, k, at) -> (s = sum(K[:, :, 2]); K[:, at[1], 2] = k[:, 1]; K[:, at[2], 2] = k[:, 2]; (s, sum(abs2, K[:, :, 2])))),
+        ((K, k, at) -> (Kp = view(K, :, :, 2); Kp[:, at] .+= k; sum(K)), (K, k, at) -> (K[:, at, 2] .+= k; sum(K))),
+        ((K, k, at) -> (copyto!(view(K, :, 4, 1), 2, k, 3, 2); sum(K)), (K, k, at) -> (K[2:3, 4, 1] = k[3:4]; sum(K))),
+        ((K, k, at) -> sum(p -> (Kp = view(K, :, :, p); Kp[:, at] = k .* p; sum(Kp)), 1:3),
+            (K, k, at) -> sum(p -> (K[:, at, p] = k .* p; sum(K[:, :, p])), 1:3)),
+    ]
+    gradients = [map(f -> (K, k, at) -> T.gradient((K, k) -> f(K, k, at), K, k), s) for s in spellings[[1, end]]]
+    compiled(f) = T.compile(f, copy(K), k, at; target = T.CPUTarget(), measure = :none, capture = false)
+    for (through_view, on_argument) in [spellings; gradients]
+        c = compiled(through_view)
+        @test sprint(explain, c) == sprint(explain, compiled(on_argument))
+        mine, theirs = copy(K), copy(K)
+        @test agree(C.leaves(c(mine, k, at)), C.leaves(through_view(theirs, k, at))) && mine ≈ theirs
+    end
+    # Those written at the token's positions alone, which read nothing they
+    # write over, are written in place.
+    for (f, _) in spellings[1:7]
+        storage = compiled(f).executable.storage
+        @test !isempty(storage.overwrites) && isempty(storage.staged)
+    end
+end
+
 # A training step as one program: an MLP's gradient, then Adam's update.
 # Prepared with its parameters and Adam's state replacing themselves, it runs
 # step after step with only the batch bound, writing every parameter and

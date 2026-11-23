@@ -26,33 +26,87 @@ Base.fill(@nospecialize(v::Traced), dims::Tuple{}) = TracedArray(v.tape, filled(
 Base.fill(@nospecialize(v::Traced), dims::Integer...) = fill(v, Dims(dims))
 
 """
-    write!(x, contents)
+    write!(x, contents, indices = nothing)
 
-Make node `contents`, of the shape and element type of `x`, the contents of
-`x`: the array that owns its memory (`x`, or the parent of the layouts that
-make `x`) takes the contents written through those layouts, and every layout
-made from it reads them.
+Make node `contents` the contents of `x`, or with `indices`, a selection's
+integers, ranges and arrays of integers, traced or not, one per axis of `x`,
+the elements of `x` they select: the array that owns its memory (`x`, or the
+parent of the layouts that make `x`) takes the contents written through those
+layouts, and every layout made from it reads them.
 """
-function write!(@nospecialize(x::TracedArray), contents::Int)
+function write!(@nospecialize(x::TracedArray), contents::Int, indices = nothing)
     owner = x
     while owner.layout !== nothing
         owner = owner.layout.parent
     end
     isempty(owner.tape.steps) || owner.id > last(owner.tape.steps) || throw(ArgumentError(STEP_WRITE))
     while x.layout !== nothing
-        (; parent, op, inputs) = x.layout
-        contents = written_through(op, parent, inputs, contents)
-        x = parent
+        indices, contents = written_through(x.layout.op, x, indices, contents)
+        x = x.layout.parent
     end
-    x.id = contents
+    x.id = indices === nothing ? contents : written(x, indices, contents)
     moved!(x)
     x
 end
 
-# A layout's parent with the layout's elements replaced by node `c`.
-written_through(::Reshape, p, inputs, c) = record!(p.tape, Reshape(), (c,), p.dims, eltype(p))
-written_through(op::Permute, p, inputs, c) = record!(p.tape, Permute(Tuple(invperm(op.perm))), (c,), p.dims, eltype(p))
-written_through(op::Select, p, inputs, c) = update(p, op.indices, inputs, c)
+# The contents of `x` with the elements `indices` select replaced by node `c`.
+written(x, indices, c) = update(x, index_inputs(x.tape, indices)..., c)
+
+# A write of node `c` into layout `x`, at `indices` or whole, as a write into
+# its parent: `(indices, c)` there. Elements of a selection or a permutation
+# are its parent's at positions a selection of the parent names, and are
+# written there as the same write on the parent writes them: in place of
+# those positions alone, where the layout's contents written back whole would
+# copy them and write over all of the layout. Elements of a reshape at a
+# selection are no selection of its parent's, so a reshape is written whole.
+function written_through(op::Select, x, indices, c)
+    selected = map(i -> i isa IndexInput ? TracedArray(x.tape, x.layout.inputs[i.input - 1]) : i, op.indices)
+    (indices === nothing ? selected : composed(selected, indices), c)
+end
+
+function written_through(op::Permute, x, indices, c)
+    p, back = x.layout.parent, invperm(op.perm)
+    indices === nothing && return (nothing, record!(p.tape, Permute(Tuple(back)), (c,), p.dims, eltype(p)))
+    at = ntuple(k -> get(indices, k, 1), ndims(x))
+    # The written elements' axes, a block an index, in the parent's order.
+    widths = map(i -> i isa Integer ? 0 : ndims(i), at)
+    starts = cumsum((0, widths...))
+    order = reduce(vcat, [starts[k] .+ (1:widths[k]) for k in back]; init = Int[])
+    dims = p.tape.nodes[c].dims
+    issorted(order) || (c = record!(p.tape, Permute(Tuple(order)), (c,), map(a -> dims[a], Tuple(order)), eltype(p)))
+    (map(a -> at[a], Tuple(back)), c)
+end
+
+function written_through(::Reshape, x, indices, c)
+    indices === nothing || (c = written(x, indices, c))
+    p = x.layout.parent
+    (nothing, record!(p.tape, Reshape(), (c,), p.dims, eltype(p)))
+end
+
+# A selection by `outer`, then by `inner` of what it selects, as one
+# selection: along each axis, the outer index read at the inner indices along
+# the axes it keeps, which an integer keeps none of. Inner indices may leave
+# out trailing axes of extent one, as Base's do, each at its one position.
+function composed(outer, inner)
+    indices, j = Any[], 0
+    for o in outer
+        n = o isa Integer ? 0 : o isa AbstractRange ? 1 : ndims(o)
+        push!(indices, o isa Integer ? o : read_at(o, ntuple(k -> get(inner, j + k, 1), n)))
+        j += n
+    end
+    Tuple(indices)
+end
+
+# An index read at indices along its axes: itself where they take each
+# position; a range, where they are traced, a constant of the program read
+# at them.
+function read_at(o, at)
+    all(k -> at[k] isa AbstractRange && at[k] == 1:size(o, k), eachindex(at)) && return o
+    o isa AbstractRange || return index_array(o[at...])
+    i = only(at)
+    i isa TracedArray || return selection_index(o[i])
+    index_array(TracedArray(i.tape, constant!(i.tape, o))[i])
+end
 
 # The layouts made from `x` read its new contents. A layout nothing holds any
 # more is dropped.
@@ -205,8 +259,7 @@ function Base.setindex!(@nospecialize(x::TracedArray), v, I...)
             many locations is not supported; perhaps use broadcasting `.=` instead?"))
         converted(x.tape, v, T)
     end
-    indices, inputs = index_inputs(x.tape, indices)
-    write!(y, update(y, indices, inputs, contents))
+    write!(y, contents, indices)
     x
 end
 
@@ -271,9 +324,10 @@ function Base.copyto!(@nospecialize(dest::TracedArray), d::Integer, src::Abstrac
     checkbounds(dest, d:(d + n - 1))
     elements = vec(src)[s:(s + n - 1)]
     tape, T = dest.tape, eltype(dest)
-    flat = ndims(dest) == 1 ? dest : TracedArray(tape, record!(tape, Reshape(), (dest.id,), (length(dest),), T))
-    written = update(flat, (linear_range(d:(d + n - 1)),), (), converted(tape, elements, T))
-    write!(dest, ndims(dest) == 1 ? written : record!(tape, Reshape(), (written,), dest.dims, T))
+    at = (linear_range(d:(d + n - 1)),)
+    ndims(dest) == 1 && (write!(dest, converted(tape, elements, T), at); return dest)
+    flat = TracedArray(tape, record!(tape, Reshape(), (dest.id,), (length(dest),), T))
+    write!(dest, record!(tape, Reshape(), (update(flat, at, (), converted(tape, elements, T)),), dest.dims, T))
     dest
 end
 
