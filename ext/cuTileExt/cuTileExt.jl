@@ -583,14 +583,20 @@ storable(c) = all(m -> output_view(c, m) !== nothing, written(c.g))
 """
 What a block of a sweep holds of what a step loads: each load of the
 group's terms (not of the folds it recomputes, which sweep tiles of their
-own) with the bytes it reads in one run, contiguous (see `run_bytes`), and
-its tile's bytes; none for a schedule that does not sweep in steps.
+own) with the bytes it reads in one run, contiguous (see `run_bytes`, and
+`gathered_run_bytes` for a load that gathers), and its tile's bytes; none
+for a schedule that does not sweep in steps.
 """
 function step_loads(c)
     found = Tuple{Load, Pair{Float64, Float64}}[]
     c.s.sketch in (:streamed, :split) || return found
     for t in subterms([c.g.terms[m] for m in members(c.g) if haskey(c.g.terms, m)])
-        t isa Load && !gathers(t) && mentions_within(t, length(c.g.domain)) || continue
+        t isa Load && mentions_within(t, length(c.g.domain)) || continue
+        if gathers(t)
+            lanes = prod(spanned_shape(c, t); init = 1)
+            push!(found, (t, gathered_run_bytes(c, t) => Float64(lanes * sizeof(c.g.values[t.value].eltype))))
+            continue
+        end
         v = load_view(c, t.value, t.index)
         lanes = v isa View ? prod(i -> v.spans[i] ? spanned_lanes(c, v, i) : 1, eachindex(v.spans); init = 1) :
             v isa LocalView ? prod(l -> l[3] != 0 ? l[2] : 1, v.lanes; init = 1) : 0
@@ -628,6 +634,20 @@ function run_bytes(c, t::Load, v)
         end
     end
     Float64(run * sizeof(c.g.values[t.value].eltype))
+end
+
+# The bytes a load that gathers reads at a time, contiguous: lane by lane,
+# along the tile axis whose innermost axis its address steps one element at
+# a time, the index it reads held there, as a gathered expert's weights are
+# along their sum; one element where none does. A gathered sweep's steps
+# were priced as reading nothing, and Inkling's expert products, a step of
+# 128 rows by 32 of the sum, 64 bytes of each row, estimated best of their
+# tiles and took 1.28 times as long as 16 rows by 256.
+function gathered_run_bytes(c, t::Load)
+    e = address(c.g.values[t.value], t.index, Domain(c.g.domain))
+    unit = findfirst(ax -> coefficient(e, first(ax.axes)) == 1, c.s.tiling)
+    lanes = unit === nothing ? 1 : min(c.s.tiling[unit].tile, c.g.domain[first(c.s.tiling[unit].axes)])
+    Float64(lanes * sizeof(c.g.values[t.value].eltype))
 end
 
 # What a block holds of a step, the toolchain's: tileiras holds a step's

@@ -267,6 +267,29 @@ end
     end
 end
 
+@testset "unmeasured, a gathered matrix-vector product steps as its estimate ranks" begin
+    # A mixture of experts' gate and up products for one token: each chosen
+    # expert's weights in BFloat16, gathered by its index, times the token.
+    # A gather's steps are priced by the runs and the tile it reads, as a
+    # view's are, so the first claim's 32 columns, 64 bytes of each row, do
+    # not estimate best, and a longer step is chosen.
+    w = BFloat16s.BFloat16.(data(2560, 1152, 12; scale = 0.01))
+    experts, x = [3, 9, 1, 12, 5, 7, 11, 2], single(data(2560, 1))
+    p = trace((w, e, x) -> Einops.@einsum(w[:, :, e], x, "i o k, i t -> o k t"), w, experts, x)
+    target = T.CUDATarget(T.cuTileGenerator())
+    dir = mktempdir()
+    rates = C.rates_path(target)
+    isfile(rates) && (mkpath(joinpath(dir, "tuning")); cp(rates, joinpath(dir, "tuning", basename(rates))))
+    ext = Base.get_extension(Tempest, :cuTileExt)
+    step(o) = (s = o.claim.schedule; s.tiling[ext.sweep_axis(s)].tile)
+    withenv("TEMPEST_CACHE" => dir) do
+        ex = prepare(p, CuArray(w), CuArray(experts), CuArray(x); target, measure = :none)
+        d = only(d for d in ex.decisions if d !== nothing && d.choice.implementation isa ext.cuTileGenerator)
+        @test d.how === :estimated && step(d.choice) > 32
+        @test agree(C.leaves(outputs(execute!(ex))), [interpret(p, w, experts, x)]; rtol = 1.0e-2)
+    end
+end
+
 @testset "a streamed column swept again searches its step" begin
     # A softmax over columns longer than a tile holds writes each column
     # after the log-sum-exp it reads, sweeping the column again, and the
