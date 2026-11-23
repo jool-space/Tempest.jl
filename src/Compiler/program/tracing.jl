@@ -797,10 +797,37 @@ end
 "Of two (element, linear index) pairs, the one an extreme keeps: the larger or the smaller, the earlier of equals."
 struct Better{largest} end
 function (::Better{largest})(a, b) where {largest}
-    precedes, follows = largest ? (lesser(a[1], b[1]), lesser(b[1], a[1])) : (greater(a[1], b[1]), greater(b[1], a[1]))
-    t = precedes | (!follows & (b[2] < a[2]))
+    t = comes_first(InOrder(extreme_order(largest)), b, a)
     (ifelse(t, b[1], a[1]), ifelse(t, b[2], a[2]))
 end
+
+# The order whose first element each extreme finds: `findmax` the greatest by
+# `isless`, `findmin` the least by `isgreater`.
+extreme_order(largest) = largest ? Base.Order.Reverse : Base.Order.ReverseOrdering(Base.Order.Lt(Base.isgreater))
+
+"""
+Whether pair `a` of an element and its index comes before pair `b` where
+`precedes` orders the elements: its element precedes, or neither does and its
+index is the earlier. Base's stable order, in which every pair has a place of
+its own: an extreme keeps the first pair, and an order statistic counts the
+pairs before each.
+"""
+comes_first(precedes, a, b) = precedes(a[1], b[1]) | (!precedes(b[1], a[1]) & (a[2] < b[2]))
+
+"Base's ordering of elements, `precedes(order, x, y)`, as a function."
+struct InOrder{O <: Base.Order.Ordering}
+    order::O
+end
+(o::InOrder)(x, y) = precedes(o.order, x, y)
+
+# Base's orderings in the comparisons a kernel runs: `isless` and `isgreater`
+# as `lesser` and `greater`, and a function the user gives as it traces.
+precedes(::Base.Order.ForwardOrdering, x, y) = lesser(x, y)
+precedes(o::Base.Order.ReverseOrdering, x, y) = precedes(o.fwd, y, x)
+precedes(o::Base.Order.By, x, y) = precedes(o.order, o.by(x), o.by(y))
+precedes(::Base.Order.Lt{typeof(isless)}, x, y) = lesser(x, y)
+precedes(::Base.Order.Lt{typeof(Base.isgreater)}, x, y) = greater(x, y)
+precedes(o::Base.Order.Ordering, x, y) = Base.Order.lt(o, x, y)
 
 # Base's `isless`, in which NaN is the greatest, and its `isgreater`, the
 # order `findmin` keeps, in which NaN is the least; -0.0 precedes 0.0 in
@@ -811,10 +838,89 @@ lesser(x, y) = ifelse(x != x, false, (y != y) | (x < y) | ((x == y) & (inv(x) < 
 greater(x, y) = ifelse(x != x, false, (y != y) | (y < x) | ((x == y) & (inv(y) < inv(x))))
 lesser(x::Integer, y::Integer) = x < y
 greater(x::Integer, y::Integer) = y < x
-# BFloat16s compares through the bits, which a kernel's tiles cannot: in
-# Float32, which holds each exactly.
-lesser(x::BFloat16, y::BFloat16) = lesser(Float32(x), Float32(y))
-greater(x::BFloat16, y::BFloat16) = greater(Float32(x), Float32(y))
+# BFloat16s compares through the bits, which a kernel's tiles cannot, and
+# its comparisons of arrays, the interpreter's, are instructions LLVM cannot
+# select on aarch64 with SVE: in Float32, which holds each exactly.
+const BFloat16Element = Union{BFloat16, Traced{BFloat16}}
+lesser(x::BFloat16Element, y::BFloat16Element) = lesser(Float32(x), Float32(y))
+greater(x::BFloat16Element, y::BFloat16Element) = greater(Float32(x), Float32(y))
+
+# Order statistics, Base's sorts and partial sorts of slices, are ranks: an
+# element's rank is the count of its slice's pairs that come first (see
+# `comes_first`), a fold of a broadcast of the comparisons of every two
+# positions, as a product is, n² for a slice of n with no branch on an element.
+# The extremes' fold widened to the k best pairs would give one number a slice
+# where k are wanted, and merge 2k numbers in k² comparisons a step, k = n for
+# a sort. The values are the elements the ranked positions select, so that the
+# derivative of a selection gives each its cotangent.
+
+"""
+The rank of each element of `x` in its slice along axis `d` by `order`: how
+many of the slice's elements come before it in Base's stable sort, from 0, so
+that a slice's ranks are a permutation.
+"""
+function ranks(@nospecialize(x::TracedArray), d, order)
+    s = size(x)
+    xi = reshape(x, (s[1:d]..., 1, s[(d + 1):end]...))
+    xj = reshape(x, (s[1:(d - 1)]..., 1, s[d:end]...))
+    before = ComesFirst(InOrder(order)).(xj, along(d + 1, s[d]), xi, along(d, s[d]))
+    reshape(count(before; dims = d + 1), s)
+end
+
+"Whether the element `xj` at `j` comes before `xi` at `i`."
+struct ComesFirst{P}
+    precedes::P
+end
+(c::ComesFirst)(xj, j, xi, i) = comes_first(c.precedes, (xj, j), (xi, i))
+
+"Positions `1:n` along axis `d` of a broadcast."
+along(d, n) = reshape(1:n, (ntuple(_ -> 1, d - 1)..., n))
+
+"The position along axis `d` of the element of each rank in `wanted`, from 1: the one whose rank it is."
+function ranked(rank, d, wanted)
+    s = size(rank)
+    r = reshape(rank, (s[1:d]..., 1, s[(d + 1):end]...))
+    k = reshape(wanted .- 1, (ntuple(_ -> 1, d)..., length(wanted)))
+    at = sum(ifelse.(r .== k, along(d, s[d]), 0); dims = d)
+    reshape(at, (s[1:(d - 1)]..., length(wanted), s[(d + 1):end]...))
+end
+
+# Base's keywords. `alg` and `scratch` choose how Base sorts: an algorithm
+# that is not stable may give equal elements in any order, the stable one
+# among them.
+sort_order(; lt = isless, by = identity, rev::Union{Bool, Nothing} = nothing, order::Base.Order.Ordering = Base.Order.Forward,
+    alg = nothing, scratch = nothing) = Base.Order.ord(lt, by, rev, order)
+
+# A vector is sorted along its one axis; an array of more is sorted along the
+# axis `dims` names, which Base asks for.
+function sorted_axis(@nospecialize(x::TracedArray), dims)
+    dims === nothing && ndims(x) == 1 && return 1
+    dims === nothing && throw(UndefKeywordError(:dims))
+    dims isa Integer && 1 <= dims <= ndims(x) || throw(ArgumentError("dimension out of range: sorting along $dims of an array of $(ndims(x))"))
+    Int(dims)
+end
+
+# Positions as Base gives them: along a vector, and into an array of more
+# axes, linear indices.
+function Base.sortperm(@nospecialize(x::TracedArray); dims = nothing, kw...)
+    d = sorted_axis(x, dims)
+    at = ranked(ranks(x, d, sort_order(; kw...)), d, 1:size(x, d))
+    ndims(x) == 1 && return at
+    s = size(x)
+    broadcast((i...) -> linear_index(i, s), ntuple(e -> e == d ? at : along(e, s[e]), length(s))...)
+end
+
+Base.sort(x::TracedArray{<:Any, 1}; kw...) = x[sortperm(x; kw...)]
+Base.sort(@nospecialize(x::TracedArray); dims, kw...) = x[sortperm(x; dims, kw...)]
+Base.sort!(x::TracedArray{<:Any, 1}; kw...) = (x .= sort(x; kw...); x)
+Base.sort!(@nospecialize(x::TracedArray); dims, kw...) = (x .= sort(x; dims, kw...); x)
+
+function Base.partialsortperm(x::TracedArray{<:Any, 1}, k::Union{Integer, OrdinalRange}; kw...)
+    checkbounds(x, k)
+    at = ranked(ranks(x, 1, sort_order(; kw...)), 1, k isa Integer ? (k:k) : k)
+    k isa Integer ? at[1] : at
+end
+Base.partialsort(x::TracedArray{<:Any, 1}, k::Union{Integer, OrdinalRange}; kw...) = x[partialsortperm(x, k; kw...)]
 
 "The Cartesian index into an array of size `dims` at a linear index."
 struct CartesianAt{dims} end
