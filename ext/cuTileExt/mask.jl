@@ -328,11 +328,7 @@ function block_read(k, c::Context, a::Indirect, @nospecialize(indices), coeffici
         i in axes || push!(axes, i)
         lanes |= c.s.tiling[i].tile > 1
     end
-    if !lanes
-        flat = argument!(k, flat_spec(c, a.value))
-        at = block_scalar(c, address(c.g.values[a.value], a.index, Domain(c.g.domain)), indices)
-        return :(Int32($flat[Int32(1) + $at]))
-    end
+    lanes || return block_scalar(k, c, a, indices)
     sort!(axes)
     counts = tile_counts(c, axes)
     key = (:extreme, a, coefficient > 0, axes, counts)

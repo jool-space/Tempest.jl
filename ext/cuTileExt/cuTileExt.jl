@@ -234,8 +234,10 @@ end
 # address does not chain within a group, depends on an axis outside the
 # groups, or is not affine. The groups numbered in `scalar` are bound by the
 # grid, one index per block: the address may depend on them through any
-# formula, which becomes the view's offset per block, as does the part of the
-# address over such a group that does not chain.
+# formula, an index read at them among them, which becomes the view's offset
+# per block, as does the part of the address over such a group that does not
+# chain. So a block of slots bucketed by expert reads its expert's weights as
+# a strided tile a matrix product takes, where a gather read them lane by lane.
 Base.@nospecializeinfer function view_of(g::GroupView, v, @nospecialize(index), @nospecialize(groups...); scalar = ())
     domain = Domain(g.domain)
     limits = view_limits(g, v, index, groups)
@@ -263,17 +265,18 @@ Base.@nospecializeinfer function view_of(g::GroupView, v, @nospecialize(index), 
     if !isempty(rest)
         dynamic = Affine(0, Tuple(rest))
         bound = reduce(vcat, (groups[i] for i in scalar); init = Int[])
-        isempty(indirect_values(dynamic)) || return nothing
+        all(a -> read_per_block(g, a), indirect_atoms(dynamic)) || return nothing
         all(k -> k in bound || g.domain[k] == 1 || !mentions(dynamic, k), eachindex(g.domain)) || return nothing
         lo, hi = affine_range(dynamic, domain)
         # A formula that falls below zero, a position counted back from the
-        # end as a reversed axis's, takes the address's constant with it.
-        if lo < 0 && lo + e.constant >= 0
+        # end as a reversed axis's, takes the address's constant with it, as
+        # does a formula past a constant below zero, a one-based index's.
+        if (lo < 0 || e.constant < 0) && lo + e.constant >= 0
             lo, hi = lo + e.constant, hi + e.constant
             dynamic = Affine(e.constant, dynamic.terms)
             e = Affine(0, e.terms)
         end
-        lo >= 0 || return nothing
+        lo >= 0 && hi < typemax(Int32) || return nothing
         reach = hi + 1
     end
     for k in 1:length(g.domain)
@@ -286,6 +289,20 @@ Base.@nospecializeinfer function view_of(g::GroupView, v, @nospecialize(index), 
     all(i -> limits[i] == 0 || reversed[i] == 0 && strides[i] > 0, eachindex(limits)) || return nothing
     View(v, e.constant, Tuple(strides), Tuple(map(!=(0), strides)), dynamic, reach, Tuple(reversed), Tuple(limits))
 end
+
+# The step an offset per block moves in: every offset is a multiple of it,
+# which the view states as its last axis's stride, so that the compiler knows
+# each tile's alignment. Inkling's experts bucketed in blocks at 16 tokens,
+# each block's expert a 2304×2304 BFloat16 matrix, took 11.1 ms for their
+# gate and up products with the offset at a stride of one element, and 4.4
+# at its alignment.
+offset_align(e::Affine) = max(1, gcd(e.constant, map(t -> t.second, e.terms)...))
+
+# An index a block reads once from its buffer, at a formula of the axes the
+# grid binds (see `block_scalar`), into an Int32 offset.
+read_per_block(g::GroupView, a::Indirect) =
+    g.values[a.value].stored && g.values[a.value].eltype <: Integer && storage_length(g.values[a.value]) < typemax(Int32) &&
+    typemin(Int32) <= a.lo && a.hi <= typemax(Int32) && all(b -> read_per_block(g, b), indirect_atoms(a.index))
 
 """
 A load's view of one tile at a time, where no view of whole groups reads it
@@ -382,9 +399,7 @@ function lane_view(g::GroupView, v, e, tiling, splits)
     lo, hi = affine_range(dynamic, d)
     lo >= 0 && hi < typemax(Int32) || return nothing
     lanes = [(i, n, s) for ((i, n, _), s) in zip(lanes, strides)]
-    align = gcd(dynamic.constant, map(t -> t.second, dynamic.terms)...)
-    align == 0 && (align = 1)
-    LocalView(v, lanes, ntuple(i -> any(l -> l[1] == i && l[3] != 0, lanes), G), dynamic, hi + 1, align)
+    LocalView(v, lanes, ntuple(i -> any(l -> l[1] == i && l[3] != 0, lanes), G), dynamic, hi + 1, offset_align(dynamic))
 end
 
 const TILE_TYPES = Union{Float32, Float16, BFloat16, Bool, Int32, Int64}
@@ -592,12 +607,12 @@ function step_loads(c)
     c.s.sketch in (:streamed, :split) || return found
     for t in subterms([c.g.terms[m] for m in members(c.g) if haskey(c.g.terms, m)])
         t isa Load && mentions_within(t, length(c.g.domain)) || continue
-        if gathers(t)
+        v = load_view(c, t.value, t.index)
+        if v === nothing && gathers(t)
             lanes = prod(spanned_shape(c, t); init = 1)
             push!(found, (t, gathered_run_bytes(c, t) => Float64(lanes * sizeof(c.g.values[t.value].eltype))))
             continue
         end
-        v = load_view(c, t.value, t.index)
         lanes = v isa View ? prod(i -> v.spans[i] ? spanned_lanes(c, v, i) : 1, eachindex(v.spans); init = 1) :
             v isa LocalView ? prod(l -> l[3] != 0 ? l[2] : 1, v.lanes; init = 1) : 0
         push!(found, (t, run_bytes(c, t, v) => Float64(lanes * sizeof(c.g.values[t.value].eltype))))

@@ -137,3 +137,29 @@ const KEYED_READS = [
         @test agree(filter(!isnothing, C.leaves(outputs(execute!(ex)))), filter(!isnothing, C.leaves(interpret(p, args...))); rtol = 1.0e-5)
     end
 end
+
+# An operand selected by an index the grid binds, one key per block: the
+# weights of each block of slots bucketed by expert, or of each request's
+# adapter. A block reads the index once and its operand as a strided tile at
+# the key's offset, which a matrix product takes, where a gather would load
+# it lane by lane. The keys repeat, skip, and one is the last.
+chosen = Int32[3, 1, 3, 5, 2, 5]
+const KEYED_VIEWS = [
+    ("a product per block of slots, its expert's weights", (W, X, k) -> @einsum(W[:, :, k], X, "i o b, i m b -> o m b"),
+     (data(64, 48, 5; scale = 0.1), data(64, 32, 6), chosen), true),
+    ("a product per request, its adapter's matrix", (A, x, k) -> @einsum(A[:, :, k], x, "i o b, i b -> o b"),
+     (data(256, 48, 5; scale = 0.1), data(256, 6), chosen), false),
+]
+
+@testset "views keyed per block on cuTile" begin
+    ext = Base.get_extension(Tempest, :cuTileExt)
+    @testset "$name" for (name, f, args, product) in KEYED_VIEWS
+        args = map(single, args)
+        p = trace(f, args...)
+        ex = prepare(p, map(CuArray, args)...; target = T.CUDATarget(T.cuTileGenerator()))
+        built = only(ex.kernels)
+        @test !(built isa C.FloorKernels) && (built.schedule.sketch === :product) == product
+        @test !any(t -> occursin("gather", string(ext.source(t))), built.kernels)
+        @test agree(C.leaves(outputs(execute!(ex))), C.leaves(interpret(p, args...)); rtol = 1.0e-4)
+    end
+end
