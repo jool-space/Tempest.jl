@@ -1107,6 +1107,15 @@ Base.@nospecializeinfer function applied(c, @nospecialize(roots))
     (sorted(streaming), sorted(swept), sorted(inner))
 end
 
+# The times loads `ts` of value `val` read each element they reach: through a
+# gather, each block reads its key apart from the others that do.
+function reads_apart(ts, val, domain)
+    any(gathers, ts) || return 1.0
+    run = sector_elements(val.eltype)
+    reached = reached_elements(ts, val.dims, domain; run)
+    iszero(reached) ? 1.0 : reached_elements(ts, val.dims, domain; run, shared = false) / reached
+end
+
 # The blocks along kept tile axis `ax` that read what one of them reads
 # through load `t`: those that differ only in axes `t` does not mention. A
 # tile covering the innermost of several axes and part of the next leaves
@@ -1286,8 +1295,14 @@ function estimated(::cuTileGenerator, claim::Claim, target, g::GroupView)
         ts = [l for (_, l) in loads_of(v)]
         isempty(ts) ? typemax(Int) : reached_elements(ts, g.values[v].dims, domain; run = sector_elements(g.values[v].eltype))
     end
+    # Through a gather, each block reads its key's elements apart from the
+    # others that do, from memory, unless a product's tiles share them:
+    # Inkling's experts at 64 tokens, each (token, expert) pair's rows a
+    # streamed sweep's blocks, read 512 experts of 128 and took 35.6 ms,
+    # priced at 11.5 for reading each expert once and at 33.9 for each pair's.
+    apart(v) = s.sketch === :product ? 1.0 : reads_apart([l for (_, l) in loads_of(v)], g.values[v], domain)
     elements(k, a) = k.name != INITIAL_STATES && a.buffer isa Int && a.buffer in keyed ? combined(a.buffer) :
-        a.buffer isa Int ? min(reachable(a, sector_elements(element(a))), reach_of(a.buffer)) : reachable(a)
+        a.buffer isa Int ? min(reachable(a, sector_elements(element(a))), reach_of(a.buffer)) * apart(a.buffer) : reachable(a)
     map(enumerate(kernels)) do (i, kernel)
         moved(a) = elements(kernel, a) * sizeof(element(a)) * (i == main && a.buffer isa Int ? share(a.buffer) : 1.0)
         bytes = sum(a -> a.buffer isa Int ? moved(a) : 0.0, kernel.args; init = 0.0)

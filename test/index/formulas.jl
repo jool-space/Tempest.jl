@@ -23,3 +23,22 @@
     @test foldl((a, b) -> IR.add(a, b, d), digits) == i
     @test IR.is_affine(foldl((a, b) -> IR.add(a, b, d), reverse(digits)))
 end
+
+# What a gather reaches: keys drawn from a span repeat, so the positions it
+# reaches are those that many keys drawn alike reach, where the blocks reading
+# a key share it; each visit where they read it apart. A formula's positions
+# are those it visits.
+@testset "the positions a gather reaches" begin
+    d = IR.Domain((64, 8, 16)) # rows of an expert, 8 chosen of 128 by each of 16 tokens
+    chosen = IR.Indirect(1, (IR.var(2), IR.var(3)), 0, 127)
+    weights = IR.Load(2, (IR.var(1), IR.Affine(0, (chosen => 1,))))
+    shared = IR.reached_elements((weights,), (64, 128), d)
+    @test shared == 64 * round(Int, 128 * (1 - (1 - 1 / 128)^128))
+    @test IR.reached_elements((weights,), (64, 128), d; shared = false) == 64 * 128
+    @test IR.reached_elements((IR.Load(2, (IR.var(1), IR.var(3))),), (64, 128), d) == 64 * 16
+    # Axes gathered through one index are reached together: each pair's slot
+    # among 16 slots of 384 blocks is one visit, not one along each axis.
+    slot = IR.Affine(0, (IR.Indirect(1, (IR.var(2), IR.var(3)), 0, 6143) => 1,))
+    outputs = IR.Load(3, (IR.var(1), IR.fmod(slot, 16, d), IR.fdiv(slot, 16, d)))
+    @test IR.reached_elements((outputs,), (64, 16, 384), d; shared = false) == 64 * 128
+end

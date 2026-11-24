@@ -226,27 +226,45 @@ end
 loads(t::Term) = [s for s in subterms((t,); nested = true) if s isa Load]
 
 """
-    reached_elements(ts, dims, domain; run = 1)
+    reached_elements(ts, dims, domain; run = 1, shared = true)
 
 The elements of a value of `dims` that loads `ts` of it reach over `domain`:
 along each axis, the span of the positions their indices take there, one
 where they are held, as a slice's index is, and no more than the positions
-each index visits, one for each point of the domain's axes it mentions,
-those an index it gathers through mentions among them: a table's rows
-gathered at 64 tokens are 64, wherever in the table they lie. Along the
-first axis, whose elements lie side by side, a position reached brings in
-`run` of them, the elements memory moves at once. Every element where an
-index mentions a variable past the domain's, as the body of a fold
+each index visits, one for each point of the domain's axes it mentions. The
+axes a load gathers along are reached together, at the points of the
+domain's axes their indices mention, those an index they gather through
+mentions among them: a table's rows gathered at 64 tokens are 64, wherever
+in the table they lie. Those points are keys that repeat: of the positions
+the gathered axes span, those that as many keys drawn alike reach (see
+`distinct_keys`), when the blocks that read one key share it (`shared`), as
+a product's tiles do through the cache; otherwise every visit reads its own.
+Along the first axis, whose elements lie side by side, a position reached
+brings in `run` of them, the elements memory moves at once. Every element
+where an index mentions a variable past the domain's, as the body of a fold
 recomputed inside does.
 """
-function reached_elements(ts, dims, d::Domain; run = 1)
+function reached_elements(ts, dims, d::Domain; run = 1, shared = true)
     length(d) < 63 && all(t -> mentions_within(t, length(d)), ts) || return prod(dims; init = 1)
-    prod(eachindex(dims); init = 1) do k
+    gathered = [k for k in eachindex(dims) if any(t -> !isempty(indirect_values(t.index[k])), ts)]
+    spans = map(eachindex(dims)) do k
         ranges = [affine_range(t.index[k], d) for t in ts]
-        visited = sum(t -> visited_positions(t.index[k], d), ts; init = 0.0) * (k == 1 ? run : 1)
-        Int(min(Float64(dims[k]), Float64(maximum(last, ranges) - minimum(first, ranges) + 1), visited))
+        min(Float64(dims[k]), Float64(maximum(last, ranges) - minimum(first, ranges) + 1))
     end
+    brought(k) = k == 1 ? run : 1
+    reached_along(k) = Int(min(spans[k], brought(k) * sum(t -> visited_positions(t.index[k], d), ts; init = 0.0)))
+    direct = prod(reached_along, setdiff(eachindex(dims), gathered); init = 1)
+    isempty(gathered) && return direct
+    span = prod(k -> spans[k], gathered; init = 1.0)
+    points(t) = visited_positions(mapreduce(k -> variables(t.index[k]), |, gathered), d)
+    visits = brought(first(gathered)) * sum(points, ts; init = 0.0)
+    direct * round(Int, shared ? distinct_keys(span, visits) : visits)
 end
+
+# The positions of `span` that `n` keys drawn alike from it reach, on average:
+# Inkling's 16 tokens choose 8 of 128 experts each, 128 keys, and reach about
+# 81 experts (73 for one seeded draw), where every key distinct counts 128.
+distinct_keys(span, n) = span <= 1 ? min(span, n) : span * -expm1(n * log1p(-1 / span))
 
 "The bytes memory moves at once: a sector."
 const SECTOR_BYTES = 32
@@ -256,7 +274,8 @@ sector_elements(::Type{T}) where {T} = max(1, SECTOR_BYTES ÷ sizeof(T))
 
 # The positions an index takes over domain `d` at most: one for each point
 # of the axes it mentions.
-visited_positions(e, d::Domain) = prod(n -> Float64(d.extents[n]), mentioned_axes(variables(e), length(d)); init = 1.0)
+visited_positions(e, d::Domain) = visited_positions(variables(e), d)
+visited_positions(bits::UInt64, d::Domain) = prod(n -> Float64(d.extents[n]), mentioned_axes(bits, length(d)); init = 1.0)
 mentioned_axes(bits::UInt64, n) = (k for k in 1:n if bits & variable_bit(k) != 0)
 
 """
