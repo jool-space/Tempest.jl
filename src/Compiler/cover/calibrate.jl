@@ -90,10 +90,11 @@ regime_class(regime, class) = regime in (:streamed, :stepped) ? :any : class
 The seconds per position of a scalar function `f` applied in `regime` in a
 kernel whose products are of `class`, measured on first need and kept in the
 rates file. Streamed: the time of a fold over eight applications of the
-function beyond that of the fold alone, per application, the same for every
-class. Swept: the time a product's factor computed by the function adds to
-the product. Inner: the same for a product that recomputes the fold the
-function is applied to. Stepped: the time a matrix-vector product's vector
+function, each to the one before (see `applied_repeatedly`), beyond that of
+the fold alone, per application, the same for every class. Swept: the time
+a product's factor computed by those eight applications adds to the
+product, per application. Inner: the same for a product that recomputes the
+fold they are applied to. Stepped: the time a matrix-vector product's vector
 computed by the function in each step adds to that product's sweep, per
 step and application, the same for every class. A function priced where other work hides it, or that
 adds less than a timing can tell, measures as nothing, which is what it
@@ -190,8 +191,7 @@ end
 function applied_references(regime, class, f)
     if regime === :streamed
         x = zeros(Float32, APPLIED_SHAPE)
-        chain(x) = foldl((y, _) -> apply_chain(f, y), 1:APPLIED_TIMES; init = x)
-        return ((x -> sum(x; dims = 1), (x,), false), (x -> sum(chain(x); dims = 1), (x,), false))
+        return ((x -> sum(x; dims = 1), (x,), false), (x -> sum(applied_repeatedly(f, x); dims = 1), (x,), false))
     end
     if regime === :stepped
         w, x = stepped_reference(first(STEPPED_SUMS))
@@ -200,10 +200,10 @@ function applied_references(regime, class, f)
     T = class in (:Float16, :BFloat16) ? getfield(@__MODULE__, class) : Float32
     if regime === :swept
         a, b = zeros(T, SWEEP_SHAPES[1]), zeros(T, SWEEP_SHAPES[2])
-        return (((a, b) -> a * b, (a, b), false), ((a, b) -> a * apply_chain(f, b), (a, b), false))
+        return (((a, b) -> a * b, (a, b), false), ((a, b) -> a * applied_repeatedly(f, b), (a, b), false))
     end
     a, b, c = map(dims -> zeros(T, dims), RECOMPUTED_SHAPES)
-    (((a, b, c) -> (a * b) * c, (a, b, c), true), ((a, b, c) -> apply_chain(f, a * b) * c, (a, b, c), true))
+    (((a, b, c) -> (a * b) * c, (a, b, c), true), ((a, b, c) -> applied_repeatedly(f, a * b) * c, (a, b, c), true))
 end
 
 # Seconds per position from the two references' times: streamed, the time
@@ -237,6 +237,15 @@ apply_chain(f, y) = f.(y)
 apply_chain(f::Union{typeof(*), typeof(+), typeof(-), typeof(/), typeof(max), typeof(min)}, y) = f.(y, 1.5f0)
 apply_chain(::typeof(^), y) = y .^ 3
 apply_chain(c::Cast{T}, y) where {T} = Float32.(c.(y)) .+ 1.5f0
+
+# Applied once, a function inside a product adds less than two timings of
+# the product differ by, and was priced at nothing: on the GB10 an
+# exponential added 5.1% to the product that recomputes a fold and a root
+# 4.9%, the margin being 5% (see `added_seconds`), and 90 of that regime's
+# 95 prices were nothing. Qwen3.5-4B's gradient computed a factor of some
+# 330 functions inside each of 24 products on those prices, 6.4 ms each
+# for the 179 μs estimated.
+applied_repeatedly(f, y) = foldl((z, _) -> apply_chain(f, z), 1:APPLIED_TIMES; init = y)
 
 """
 The memory of `package` on the decider's target, or of the floor's kernels
