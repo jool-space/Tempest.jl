@@ -273,6 +273,50 @@ function shifted_maps(p::Plan)
     found
 end
 
+# The maps a fold's sweep recomputes at more positions than they have, at
+# each block of an axis they do not vary along, as a product recomputes the
+# activation its operand reads for each block of the rows it writes; and the
+# conversions each reads through, so that it may be stored narrower: each a
+# proposal to store it (see `Store`). A map read once is recomputed where it
+# is read, and no rule of the planner's stores it: Inkling's experts
+# recomputed their softcapped activation in each of the down product's 18
+# blocks of rows, 4957 μs, where stored it takes 2208.
+function revisited_maps(p::Plan)
+    values = p.graph.values
+    found = Set{Int}()
+    unstored_map(v) = values[v].definition isa Pointwise && !p.stored[v]
+    for g in p.groups
+        g.kind isa ReductionKind || continue
+        for r in g.reductions
+            d = values[r].definition
+            d isa Reduction || continue
+            sweep = Domain(d.iteration)
+            pending = Tuple{Int, Tuple{Vararg{Affine}}}[(o.value, o.index) for o in reads(d) if unstored_map(o.value)]
+            # Each map at each index once: a map read along many paths, as
+            # `x * sigmoid(x)` reads `x` twice, is as many.
+            seen = Set(pending)
+            while !isempty(pending)
+                v, at = pop!(pending)
+                if all(k -> d.iteration[k] == 1 || any(e -> mentions(e, k), at), eachindex(d.iteration))
+                    for o in reads(values[v].definition)
+                        unstored_map(o.value) || continue
+                        next = (o.value, substituted(o.index, at, sweep))
+                        next in seen || (push!(seen, next); push!(pending, next))
+                    end
+                    continue
+                end
+                push!(found, v)
+                while values[v].definition.f isa Cast && only(values[v].definition.operands) isa Read
+                    v = only(values[v].definition.operands).value
+                    unstored_map(v) || break
+                    push!(found, v)
+                end
+            end
+        end
+    end
+    sort!(collect(found))
+end
+
 """
     proposals(d, base) -> [(proposal, implementation or nothing)]
 
@@ -282,7 +326,8 @@ candidates, the planner's joins of a stored value into a kernel that reads
 it, its maps recomputed where they are read shifted, its folds recomputed
 where an implementation recomputes folds, its maps stored apart from a
 kernel that applies a function an implementation cannot lower or a claim
-on which failed to build, and its sums riding a recurrence's steps.
+on which failed to build, or that a fold's sweep recomputes at each block,
+and its sums riding a recurrence's steps.
 """
 function proposals(d::Decider, base::Plan)
     found = Tuple{Proposal, Union{Nothing, Implementation}}[]
@@ -316,6 +361,11 @@ function proposals(d::Decider, base::Plan)
             push!(proposed, Store(v))
         end
     end
+    for v in revisited_maps(base)
+        Store(v) in proposed && continue
+        push!(found, (Store(v), nothing))
+        push!(proposed, Store(v))
+    end
     measures(d) && foreach(((v, within, how),) -> push!(found, (Ride(v, within, how), nothing)), rides(base))
     found
 end
@@ -328,7 +378,8 @@ implementations make, the planner's own joins of a stored value into the
 kernel that reads it, the planner's own recomputing of a fold where it is
 read (see `recomputable_folds`), where an implementation recomputes folds,
 and its own storing apart of each map of a kernel that applies a function an
-implementation cannot lower, or that a claim failed to build (see `Store`).
+implementation cannot lower, or that a claim failed to build, and of each
+map a fold's sweep recomputes at more positions than it has (see `Store`).
 Proposals are accepted greedily by estimated gain over the plan, then by
 their values, each when its proposer claims the group it forms (any claim,
 or the floor, for a join; a claim of an implementation that recomputes folds,

@@ -234,8 +234,11 @@ explain(io, q::RecomputeMaps, c, why) =
 A map stored apart rather than recomputed in the kernels that read it: a
 proposal of the planner's own, for each map of a kernel that applies a scalar
 function an implementation cannot lower (see `lowers`), or that a claim
-failed to build. Stored apart, the map runs in a kernel of its own, and the
-rest of the kernel may be claimed.
+failed to build, and for each map a fold's sweep recomputes at more
+positions than it has (see `revisited_maps`). Stored apart, the map is
+computed once, outside the kernels that read it: the rest of such a kernel
+may be claimed, and a sweep reads the map where it computed it at each
+block.
 """
 struct Store <: Proposal
     value::Int
@@ -250,7 +253,7 @@ function key_text(io, p::Plan, q::Store)
     print(io, " || store ", describe(d), " ")
     join(io, (sprint(show_operand, o) for o in operands(d)), ", ")
 end
-explain(io, q::Store, c, why) = c.accepted && println(io, "%", q.value, " is stored apart, in a kernel of its own", why)
+explain(io, q::Store, c, why) = c.accepted && println(io, "%", q.value, " is stored apart rather than recomputed where it is read", why)
 
 """
 A value computed from a recurrence's steps, computed as they run rather

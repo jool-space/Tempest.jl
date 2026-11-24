@@ -188,13 +188,18 @@ C.build(::CostlyLibrary, target, b::C.Binding, _) = (() -> host_product(b), "cos
     @test only(last.(proposed((w, x) -> Float32.(w) * Float32.(BFloat16.(tanh.(Float32.(x)))), single(w), h))) == [string("pointwise(", BFloat16, ")")]
     target = T.CPUTarget(HostLibrary())
     # A factor read elsewhere too is stored already, the product bare: the
-    # library claims it where it is, and nothing is proposed.
+    # library claims it where it is, and nothing is proposed. A factor read
+    # once the planner proposes to store apart too, as a product recomputes
+    # it for each block of its rows (see `revisited_maps`): where the product
+    # has no work after it, either proposal reaches the plan the library
+    # claims.
+    stores_factor(q) = q isa C.Store || q isa C.Candidate && !isempty(q.stored)
     for (f, apart) in (((w, x) -> w * tanh.(x), true), ((w, x) -> tanh.(w * tanh.(x) .+ 1), true),
             ((w, x) -> (y = tanh.(x); (w * y, sum(y; dims = 1))), false))
         p = trace(f, w, x)
         ex = prepare(p, w, x; target)
         text = sprint(explain, ex)
-        @test occursin("host product", text) && occursin("stored apart to be read as its factors", text) == apart
+        @test occursin("host product", text) && any(c -> c.accepted && stores_factor(c.proposal), ex.considered) == apart
         @test agree(C.leaves(outputs(execute!(ex))), C.leaves(interpret(p, w, x)))
     end
     # A factor that reads another product's result is kept a kernel of its
