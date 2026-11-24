@@ -20,8 +20,8 @@ abstract type FormLaw end
 
 The forms other than the program's own that `law` gives value `id` of
 `graph`, their values added to `b`, which rebuilds the graph and holds the
-new id of each value before `id` (`b.ids`): each a value of `id`'s extents,
-read whole. Nothing where the law gives `id` none.
+new id of each value before `id` (`b.ids`): each a value of `id`'s extents
+and element type, read whole. Nothing where the law gives `id` none.
 """
 function forms! end
 
@@ -54,8 +54,8 @@ function with_forms(graph::IndexGraph, laws)
         for law in laws
             forms = forms!(law, b, graph, id)
             forms === nothing && continue
-            all(o -> o.index == whole && b.values[o.value].dims == v.dims, forms) ||
-                throw(ArgumentError("a form of $(law_name(law)) is not a value of the extents $(v.dims) read whole"))
+            all(o -> o.index == whole && (b.values[o.value].dims, b.values[o.value].eltype) == (v.dims, v.eltype), forms) ||
+                throw(ArgumentError("a form of $(law_name(law)) is not a value of the extents $(v.dims) and type $(v.eltype) read whole"))
             site = add!(b, OneOf(0, law_name(law), [Read(own, whole); forms]), v.dims, v.eltype, v.scalar)
             push!(applied, site => own)
             return site

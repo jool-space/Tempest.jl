@@ -133,10 +133,10 @@ Carried(init, from, axis) = Carried(init, from, axis, false)
 
 """
 A value the program computes in any one of several forms that law `law`
-holds equal, each a value of its extents read whole, the program's own
-first: a site, at which the planner computes one (see `resolved`). The
-values of sites whose forms share values are one site, `site`, and compute
-the form of one number (see `with_forms`).
+holds equal, each a value of its extents and element type read whole, the
+program's own first: a site, at which the planner computes one (see
+`resolved`). The values of sites whose forms share values are one site,
+`site`, and compute the form of one number (see `with_forms`).
 """
 struct OneOf <: Definition
     site::Int

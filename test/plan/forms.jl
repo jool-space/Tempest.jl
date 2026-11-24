@@ -24,6 +24,8 @@ end
     @test formed.values[site].definition.site == 1 && length(formed.values[site].definition.forms) == 2
     @test only(formed.results).value == site
     @test C.with_forms(graph, []) === graph && C.resolved(graph, Dict(1 => 2)) === graph
+    narrower = Respelled(lowered(right, single(A), single(B), single(x)))
+    @test occursin("not a value of the extents (6,) and type Float64", message(() -> C.with_forms(graph, [narrower])))
     @test C.site_forms(formed) == Dict(1 => ("Respelled", 2))
     choice = site_values(formed)
     @test maximum(choice.unchosen) < minimum(choice.chosen) && maximum(choice.chosen) < site
