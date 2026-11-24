@@ -163,3 +163,34 @@ const KEYED_VIEWS = [
         @test agree(C.leaves(outputs(execute!(ex))), C.leaves(interpret(p, args...)); rtol = 1.0e-4)
     end
 end
+
+# Pairs bucketed by expert into blocks of slots, those past the last
+# expert's masked: the mask's integer, the end of the last expert's slots, is
+# computed by a scan, which the kernels of the products do not read, so it
+# bounds no sweep. Its integers in Int32, whose formulas a mask may hold.
+function bucketed(W1, W2, X, chosen, bm)
+    E, key = size(W1, 3), vec(chosen)
+    P = length(key)
+    NB = cld(P, bm) + E
+    hits = Int32.(key .== reshape(Int32.(1:E), 1, :))
+    padded = cld.(vec(reduce(+, hits; dims = 1)), Int32(bm)) .* Int32(bm)
+    ends = accumulate(+, padded)
+    slot = (ends .- padded)[key] .+ getindex.(Ref(accumulate(+, hits; dims = 1)), 1:P, key)
+    pair_of = fill!(similar(slot, NB * bm), 0)
+    pair_of[slot] = Int32(1):Int32(P)
+    block_key = min.(1 .+ vec(sum(ends .<= reshape((0:(NB - 1)) .* bm, 1, :); dims = 1)), E)
+    live = reshape((0:(NB - 1)) .* bm, 1, 1, NB) .< reshape(ends[E:E], 1, 1, 1)
+    slots = reshape(ifelse.(reshape(pair_of, 1, :) .> 0, X[:, cld.(max.(pair_of, 1), size(chosen, 1))], 0.0f0), size(X, 1), bm, NB)
+    h = tanh.(@einsum(W1[:, :, block_key], ifelse.(live, slots, 0.0f0), "i o b, i m b -> o m b"))
+    y = @einsum(W2[:, :, block_key], ifelse.(live, h, 0.0f0), "o i b, o m b -> i m b")
+    reshape(y, size(y, 1), NB * bm)[:, slot]
+end
+
+@testset "blocks masked by an integer a scan computes on cuTile" begin
+    chosen = Int32[3 1 3 2 3 3 1 2; 1 3 2 3 1 2 3 3]
+    args = (single(data(64, 48, 4; scale = 0.1)), single(data(48, 64, 4; scale = 0.1)), single(data(64, 8)), chosen)
+    p = trace((W1, W2, X, c) -> bucketed(W1, W2, X, c, 16), args...)
+    ex = prepare(p, map(CuArray, args)...; target = T.CUDATarget(T.cuTileGenerator()))
+    @test !any(k -> k isa C.FloorKernels, ex.kernels)
+    @test agree(C.leaves(outputs(execute!(ex))), C.leaves(interpret(p, args...)); rtol = 1.0e-4)
+end
