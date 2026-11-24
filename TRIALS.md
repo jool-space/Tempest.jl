@@ -879,6 +879,25 @@ and the entry closes with the numbers where they do not. `HELD_BYTES` then
 stands trial against what the built kernel reports it holds, where tileiras
 reports it.
 
+Standing after the second step, on an A6000 of tetrizzle, 24 November: the
+scaled counts lose, and are not landed (branch `device-limits-scaled`,
+41ca12f). Nothing measured, both trees on one calibration, two sittings
+(`~/dev/jool/challengers/device-limits-2026-11-24` there). Heat, GPT-2's
+small shape and the 4B at 64 tokens plan alike; node, the LSTM, GPT-2's
+full shape and the 4B at 16 tokens plan otherwise and run alike, node's full
+shape 13.31 and 13.34 ms against 13.24 and 12.77 the widest apart. The 4B at
+one token takes 16.28 and 16.07 ms against 14.94 and 14.86: its down
+projections, 2560 rows summed over 9216 and over 4096, split eight ways
+where 80 tiles of 32 rows fall under the scaled `SPLIT_KEPT_BLOCKS` (112
+there), and take 105 and 53 μs where the GB10's counts stream them in 81 and
+34. The streamed tiles are offered beside the split (`stepped_variants`),
+estimated 86 and 34 to 39 μs against its 104 and 50 to 66; but unmeasured a
+variant takes the first claim's place only where its estimate is lower by
+more than the fitted error (`standing` in `src/Compiler/cover/choose.jl`,
+cuTile's memory error 1.32 there), so the split stood. A count of blocks is
+not a multiple of the multiprocessors; it decides the first claim, which
+stands within the estimate's error on every device.
+
 **A model written once.** Qwen3.5-4B's decode and prefill were run by Vallmo
 (`~/dev/jool/Vallmo`): 1,883 lines of cuTile kernels written by hand
 (`src/kernels`, speculative decoding's apart) under a model that calls them.
