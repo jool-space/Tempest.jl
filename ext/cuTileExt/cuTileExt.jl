@@ -1116,6 +1116,11 @@ function reads_apart(ts, val, domain)
     iszero(reached) ? 1.0 : reached_elements(ts, val.dims, domain; run, shared = false) / reached
 end
 
+# Whether load `t` gathers by keys that only `axes` of an `n`-axis domain
+# move: every index it gathers through mentions no other axis.
+keyed_along(t, axes, n) = gathers(t) &&
+    all(e -> isempty(indirect_values(e)) || all(a -> a in axes || !mentions(e, a), 1:n), t.index)
+
 # The blocks along kept tile axis `ax` that read what one of them reads
 # through load `t`: those that differ only in axes `t` does not mention. A
 # tile covering the innermost of several axes and part of the next leaves
@@ -1296,11 +1301,19 @@ function estimated(::cuTileGenerator, claim::Claim, target, g::GroupView)
         isempty(ts) ? typemax(Int) : reached_elements(ts, g.values[v].dims, domain; run = sector_elements(g.values[v].eltype))
     end
     # Through a gather, each block reads its key's elements apart from the
-    # others that do, from memory, unless a product's tiles share them:
-    # Inkling's experts at 64 tokens, each (token, expert) pair's rows a
-    # streamed sweep's blocks, read 512 experts of 128 and took 35.6 ms,
-    # priced at 11.5 for reading each expert once and at 33.9 for each pair's.
-    apart(v) = s.sketch === :product ? 1.0 : reads_apart([l for (_, l) in loads_of(v)], g.values[v], domain)
+    # others that do, from memory: Inkling's experts at 64 tokens, each
+    # (token, expert) pair's rows a streamed sweep's blocks, read 512 experts
+    # of 128 and took 35.6 ms, priced at 11.5 for reading each expert once
+    # and at 33.9 for each pair's. A product's tiles share what they read
+    # through the cache within one position of the axes its grid binds a
+    # position per block, and only there: keyed at those axes, its blocks
+    # read their keys apart too. Inkling's experts' gate and up rows, 160
+    # blocks of 16 slots each reading the expert its key names, 160 keys
+    # drawn alike, took 8.0 ms, priced at 3.7 for the 91 experts they reach
+    # and at 6.3 for each block's.
+    per_block = s.sketch === :product ? [a for ax in s.tiling[4:end] if !ax.reduced for a in ax.axes] : nothing
+    keyed_apart(t) = per_block === nothing || keyed_along(t, per_block, length(g.domain))
+    apart(v) = reads_apart([l for (_, l) in loads_of(v) if keyed_apart(l)], g.values[v], domain)
     elements(k, a) = k.name != INITIAL_STATES && a.buffer isa Int && a.buffer in keyed ? combined(a.buffer) :
         a.buffer isa Int ? min(reachable(a, sector_elements(element(a))), reach_of(a.buffer)) * apart(a.buffer) : reachable(a)
     map(enumerate(kernels)) do (i, kernel)
