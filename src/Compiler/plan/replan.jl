@@ -24,7 +24,7 @@ end
 
 function Planned(graph::IndexGraph, i::Inputs)
     tally!(:plans)
-    s = storing(graph; i.recompute, i.store, i.ride)
+    s = storing(graph; i.recompute, i.store, i.ride, i.forms)
     grounds = Grounds(graph, s)
     p, first, second = passes(grounds, s, i, Recording)
     Planned(p, i, grounds, first, second)
@@ -38,12 +38,15 @@ each kernel whose forming read nothing that differs is taken as `p` formed
 it, and the rest form again (see `Replay`). Crosschecking (see
 `crosschecking`), it is compared with the plan formed whole, and where they
 differ it throws, naming the first kernel that differs and what forming it
-whole read that the kernel taken had not.
+whole read that the kernel taken had not. A change of the forms computed is
+planned whole: what forming shares (`Grounds`), the values that run and
+read each, is of one resolution of the graph's sites.
 """
 function replanned(p::Planned, change::Inputs)
-    tally!(:plans)
     i = merge(p.inputs, change)
-    s = storing(p.grounds.source; i.recompute, i.store, i.ride)
+    i.forms == p.inputs.forms || return Planned(p.grounds.source, i)
+    tally!(:plans)
+    s = storing(p.grounds.source; i.recompute, i.store, i.ride, i.forms)
     plan, first, second = passes(p.grounds, s, i, Recording, p)
     q = Planned(plan, i, p.grounds, first, second)
     if crosschecking()

@@ -1,0 +1,57 @@
+# A law's forms beside the program's own (see `Tempest.Compiler.with_forms`):
+# the graph holds every form, numbered once, and the planner is given the
+# form computed at each site, the program's own where it is given none. The
+# forms not chosen are read by nothing that runs: no kernel computes them
+# and nothing stores them.
+include("../fixtures/laws.jl")
+
+left(A, B, x) = (A * B) * x
+right(A, B, x) = A * (B * x)
+canonical_groups(p) = [C.canonical(p, g) for g in p.groups]
+
+# The values only form 2 of site 1 of two forms computes, and those only form 1 does.
+function site_values(graph)
+    live, some, every = C.form_values(graph, 1, 2)
+    (; chosen = findall(live[2] .& .!every), unchosen = findall(some .& .!live[2]))
+end
+
+@testset "a site's forms, planned" begin
+    A, B, x = data(6, 6; scale = 0.3), data(6, 6; scale = 0.2), data(6)
+    graph = lowered(left, A, B, x)
+    formed = C.with_forms(graph, [Respelled(lowered(right, A, B, x))])
+    site = findfirst(v -> v.definition isa C.OneOf, formed.values)
+    @test count(v -> v.definition isa C.OneOf, formed.values) == 1
+    @test formed.values[site].definition.site == 1 && length(formed.values[site].definition.forms) == 2
+    @test only(formed.results).value == site
+    @test C.with_forms(graph, []) === graph && C.resolved(graph, Dict(1 => 2)) === graph
+    @test C.site_forms(formed) == Dict(1 => ("Respelled", 2))
+    choice = site_values(formed)
+    @test maximum(choice.unchosen) < minimum(choice.chosen) && maximum(choice.chosen) < site
+    own = C.plan(graph)
+    for (form, unchosen) in ((1, choice.chosen), (2, choice.unchosen))
+        p = C.plan(formed; forms = (1 => form,))
+        @test agree(C.execute(p, A, B, x), [left(A, B, x)])
+        @test all(v -> p.owner[v] == 0 && !p.stored[v], [unchosen; site])
+        form == 1 && @test canonical_groups(p) == canonical_groups(own)
+        form == 2 && @test canonical_groups(p) == canonical_groups(C.plan(lowered(right, A, B, x)))
+    end
+    # A change of forms plans whole, as near another plan.
+    near = C.Planned(formed, C.Inputs(; recompute = C.recomputable_folds(formed)))
+    whole = C.plan(formed; recompute = C.recomputable_folds(formed), forms = (1 => 2,))
+    @test canonical_groups(C.replanned(near, C.Inputs(; forms = (1 => 2,))).plan) == canonical_groups(whole)
+end
+
+# Sites whose forms share values are one site: both results' forms read one
+# vector doubled, computed for both or for neither.
+@testset "sites whose forms share values" begin
+    A, x = data(5, 5; scale = 0.4), data(5)
+    both(A, x) = (A * x, A' * x)
+    formed = C.with_forms(lowered(both, A, x), [Doubled([lowered((A, y) -> 0.5 .* (A * y), A, x), lowered((A, y) -> 0.5 .* (A' * y), A, x)])])
+    @test [v.definition.site for v in formed.values if v.definition isa C.OneOf] == [1, 1]
+    choice = site_values(formed)
+    for form in 1:2
+        p = C.plan(formed; forms = (1 => form,))
+        @test agree(C.execute(p, A, x), collect(both(A, x)))
+        @test all(v -> p.owner[v] == 0 && !p.stored[v], form == 1 ? choice.chosen : choice.unchosen)
+    end
+end
