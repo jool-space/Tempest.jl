@@ -2,11 +2,12 @@
 # decides again some of what those before it did, so their order in
 # `storing` is the policy.
 
-# What `plan` decides before it forms kernels. The values in `store` are
+# What `plan` decides before it forms kernels, of `graph` with each site in
+# the form `forms` chooses (see `resolved`). The values in `store` are
 # stored as those a gather reads are; each in `ride` rides the steps of a
 # recurrence that reaches it (`NotAGroup` where none can carry it).
-function storing(graph::IndexGraph; recompute = (), store = (), ride = ())
-    graph = with_stored_results(graph)
+function storing(graph::IndexGraph; recompute = (), store = (), ride = (), forms = Dict{Int, Int}())
+    graph = with_stored_results(resolved(graph, forms))
     live = running_values(graph)
     users = readers(graph)
     recurring = recurrences(graph)

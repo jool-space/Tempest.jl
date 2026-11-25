@@ -8,25 +8,28 @@
 
 """
 What the planner is given: the sets of values fixed as groups, in order, the
-folds recomputed where they are read, the maps stored apart, and the sums
-riding their recurrence's steps, in order (see `plan`). Inputs compose by
-`merge`, the sets and sums of each after those before: what each of the
-cover's proposals changes (see `change`).
+folds recomputed where they are read, the maps stored apart, the sums
+riding their recurrence's steps, in order, and the form computed at each
+site, by its number (see `plan`). Inputs compose by `merge`, the sets and
+sums of each after those before and the forms of each over those before:
+what each of the cover's proposals changes (see `change`).
 """
 struct Inputs
     fixed::Vector{Vector{Int}}
     recompute::Set{Int}
     store::Set{Int}
     ride::Vector{Int}
+    forms::Dict{Int, Int}
 end
 
-Inputs(; fixed = Vector{Int}[], recompute = (), store = (), ride = ()) =
-    Inputs(collect(Vector{Int}, fixed), Set{Int}(recompute), Set{Int}(store), collect(Int, ride))
+Inputs(; fixed = Vector{Int}[], recompute = (), store = (), ride = (), forms = ()) =
+    Inputs(collect(Vector{Int}, fixed), Set{Int}(recompute), Set{Int}(store), collect(Int, ride), Dict{Int, Int}(forms))
 
-Base.merge(a::Inputs, b::Inputs) = Inputs([a.fixed; b.fixed], a.recompute ∪ b.recompute, a.store ∪ b.store, [a.ride; b.ride])
+Base.merge(a::Inputs, b::Inputs) =
+    Inputs([a.fixed; b.fixed], a.recompute ∪ b.recompute, a.store ∪ b.store, [a.ride; b.ride], merge(a.forms, b.forms))
 
 """
-    plan(graph::IndexGraph; fixed = [], recompute = (), store = (), ride = ()) -> Plan
+    plan(graph::IndexGraph; fixed = [], recompute = (), store = (), ride = (), forms = ()) -> Plan
 
 Decide what is stored and form the kernels. Each set of values in `fixed`, a
 candidate an implementation proposed, forms a group of its own, its folds
@@ -34,12 +37,14 @@ stored; the planner groups the rest around them. Each value in `recompute` is
 recomputed where it is read instead of stored, and each map in `store` is
 stored rather than recomputed where it is read. Each sum in `ride` rides the
 steps of the recurrence whose cycle it reads (see `riding`): a fold of its
-group, the values between computed at each step and not stored.
+group, the values between computed at each step and not stored. Each site
+`s => k` in `forms` is computed in its `k`th form, and every other in the
+program's own (see `resolved`).
 """
-function plan(graph::IndexGraph; fixed = Vector{Int}[], recompute = (), store = (), ride = ())
+function plan(graph::IndexGraph; fixed = Vector{Int}[], recompute = (), store = (), ride = (), forms = ())
     tally!(:plans)
-    i = Inputs(; fixed, recompute, store, ride)
-    s = storing(graph; i.recompute, i.store, i.ride)
+    i = Inputs(; fixed, recompute, store, ride, forms)
+    s = storing(graph; i.recompute, i.store, i.ride, i.forms)
     first(passes(Grounds(graph, s), s, i, Plain))
 end
 

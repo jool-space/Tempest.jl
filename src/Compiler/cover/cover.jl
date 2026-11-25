@@ -282,9 +282,10 @@ candidates, the planner's joins of a stored value into a kernel that reads
 it, its maps recomputed where they are read shifted, its folds recomputed
 where an implementation recomputes folds, its maps stored apart from a
 kernel that applies a function an implementation cannot lower or a claim
-on which failed to build, and its sums riding a recurrence's steps.
+on which failed to build, and its sums riding a recurrence's steps. Its
+sites are in the forms `forms` chooses, as they are in `base`.
 """
-function proposals(d::Decider, base::Plan)
+function proposals(d::Decider, base::Plan; forms = Dict{Int, Int}())
     found = Tuple{Proposal, Union{Nothing, Implementation}}[]
     # Each proposal once, by what it is and by the values it fixes, found by
     # a lookup rather than by a pass over the proposals before it, as many as
@@ -304,7 +305,7 @@ function proposals(d::Decider, base::Plan)
     end
     foreach(q -> push!(found, (q, nothing)), shifted_maps(base))
     if any_recomputes_folds(d.target)
-        for v in sort!(collect(recomputable_folds(d.graph, d.kept; pinned = d.pinned)))
+        for v in sort!(collect(recomputable_folds(d.graph, d.kept; pinned = d.pinned, forms)))
             push!(found, (Recompute(v), nothing))
         end
     end
@@ -329,7 +330,9 @@ kernel that reads it, the planner's own recomputing of a fold where it is
 read (see `recomputable_folds`), where an implementation recomputes folds,
 and its own storing apart of each map of a kernel that applies a function an
 implementation cannot lower, or that a claim failed to build (see `Store`).
-Proposals are accepted greedily by estimated gain over the plan, then by
+The forms of the graph's sites are chosen first (see `forms_first`), and
+the rest is proposed and taken in the plan of those chosen. Proposals are
+accepted greedily by estimated gain over the plan, then by
 their values, each when its proposer claims the group it forms (any claim,
 or the floor, for a join; a claim of an implementation that recomputes folds,
 for a fold recomputed). Proposals alike in the starting plan (`proposal_key`)
@@ -348,16 +351,20 @@ function cover(d::Decider)
     # The generator's plan (see `generator_plan`), with how it formed its
     # kernels: a trial forms again only those its proposals reach.
     based = Planned(d.graph, Inputs(d))
+    first_round = forms_first(d, based)
+    forms_taken = Proposal[c.proposal for c in first_round if c.accepted]
+    isempty(forms_taken) || (based = replanned(based, change(forms_taken)))
+    computed = based.inputs.forms
     base = based.plan
     clock = lap!(:cover_start, clock)
     search!(d, base)
     clock = lap!(:cover_search, clock)
-    proposed = proposals(d, base)
+    proposed = proposals(d, base; forms = computed)
     clock = lap!(:cover_proposals, clock)
     # What the starting plan stores: a set that does not form one group
     # there, where a trial would first form it, is not tried. A set holding a
     # pinned fold changes what is stored.
-    start = storing(d.graph; recompute = d.pinned, ride = d.rides)
+    start = storing(d.graph; recompute = d.pinned, ride = d.rides, forms = computed)
     unowned = zeros(Int, length(start.stored))
     function forms(set)
         isdisjoint(set, d.pinned) || return true
@@ -434,7 +441,7 @@ function cover(d::Decider)
     edit_keys = [get!(() -> edit_key(known, base, trials[r[4]]), edits, r[4]) for r in ranked]
     clock = lap!(:cover_edits, clock)
     near(q) = Set(j for v in fixes(q) for j in neighbours(base, a, v))
-    current, considered, taken, done = based, Considered[], Proposal[], Set{Int}()
+    current, considered, taken, done = based, first_round, Proposal[], Set{Int}()
     kept = Set(group_identity(base, g) for g in base.groups)
     # Those around which an edit taken already changed a group are priced
     # again in the current plan, by the first of them; the rest keep their
@@ -540,6 +547,41 @@ function search_ahead!(d::Decider, base::Plan, keyed, trials, pricing)
     nothing
 end
 
+"""
+    forms_first(d, based) -> considered
+
+The cover's first round: each form of each site but the program's own (see
+`sites`) planned whole, as a change of forms is (see `replanned`), and
+compared with the generator's plan `based` on the groups that differ, which
+are the site's. Forms alike in the generator's plan (`proposal_key`), a site
+in each of identical layers, are planned and priced once. Each site takes
+its cheapest form that is cheaper than the program's own, priced against
+the generator's plan, so the order sites are weighed in changes nothing,
+and the cover takes the rest in the plan of the forms chosen. Every form
+compared is returned, taken or not.
+"""
+function forms_first(d::Decider, based::Planned)
+    choices = sites(d.graph)
+    isempty(choices) && return Considered[]
+    base = based.plan
+    a = Around(base, Vector{Int}[])
+    places = Places()
+    keyed = [(q, proposal_key(base, a, q, places)) for q in choices]
+    firsts = Dict{ProposalKey, Proposal}()
+    foreach(((q, k),) -> get!(firsts, k, q), keyed)
+    planned = Dict(k => Threads.@spawn(replanned(based, change(q)).plan) for (k, q) in firsts)
+    tally!(:trials, length(planned))
+    known = IdDict{Plan, Tuple{Vector{GroupIdentity}, Set{GroupIdentity}}}()
+    compared = Dict(k => compare(d, fetch_result(t), base, known) for (k, t) in planned)
+    # Each site's form of the largest gain, where one gains.
+    best = Dict{Int, Tuple{Float64, Choose}}()
+    for (q, k) in keyed
+        gain = compared[k].old - compared[k].new
+        gain > first(get(best, q.site, (0.0, q))) && (best[q.site] = (gain, q))
+    end
+    [Considered(q, nothing, compared[k], haskey(best, q.site) && last(best[q.site]) == q) for (q, k) in keyed]
+end
+
 each_value_fixed_once(proposals) = allunique(Iterators.flatten(fixes(x) for x in proposals))
 
 """
@@ -553,7 +595,7 @@ function plan_taking(d::Decider, proposals)
     each_value_fixed_once(proposals) || return nothing
     i = inputs(d, proposals)
     try
-        plan(d.graph; fixed = i.fixed, i.recompute, i.store, i.ride)
+        plan(d.graph; fixed = i.fixed, i.recompute, i.store, i.ride, i.forms)
     catch e
         e isa NotAGroup || rethrow()
         nothing

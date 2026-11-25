@@ -4,8 +4,9 @@
 # (`Candidate`); the planner's own proposals join a stored value into the
 # group of a kernel that reads it (`Join`), recompute a fold where it is
 # read (`Recompute`) or maps in the one kernel that reads them
-# (`RecomputeMaps`), store a map apart (`Store`), and sum as a recurrence's
-# steps run what they compute (`Ride`). A proposal is data, the values it is
+# (`RecomputeMaps`), store a map apart (`Store`), sum as a recurrence's
+# steps run what they compute (`Ride`), and compute a site in another form
+# than the program's own (`Choose`). A proposal is data, the values it is
 # about by their places in the program's index graph, equal and hashed by
 # what it holds.
 #
@@ -140,8 +141,8 @@ explain(io, q::Recompute, c, why) = c.accepted && println(io, "%", q.value, " is
 # layer stored both, 201 MB each: 19.1 ms a layer's step, against 12.4 with
 # both recomputed.
 # Whether recomputing pays is the cover's decision, by cost.
-function recomputable_folds(graph, kept = Set{Int}(); pinned = Set{Int}())
-    s = storing(graph)
+function recomputable_folds(graph, kept = Set{Int}(); pinned = Set{Int}(), forms = Dict{Int, Int}())
+    s = storing(graph; forms)
     graph, results, materialized = s.graph, s.results, s.materialized
     values = graph.values
     users = readers(graph)
@@ -343,6 +344,51 @@ function rides(p::Plan)
             rider !== nothing && offered(rider.how, p, r) || continue
             push!(found, (r, rider.between, rider.how))
             push!(taken, r)
+        end
+    end
+    found
+end
+
+"""
+A site computed in its form `form` rather than the program's own (see
+`OneOf`), the forms of law `law`: a proposal of the planner's own, for each
+form of each site but the program's own (see `sites`). It is about the
+values of the forms it leaves unchosen, which no plan with it taken
+computes, so that no proposal about one of them is taken with it, and the
+values of the form it chooses are any other proposal's to be about. The
+values only it computes (`chosen`) are its key's, as a stored map's
+definition is a storing's.
+"""
+struct Choose <: Proposal
+    site::Int
+    form::Int
+    law::String
+    chosen::Vector{Int}
+    unchosen::Vector{Int}
+end
+
+change(q::Choose) = Inputs(; forms = (q.site => q.form,))
+fixes(q::Choose) = q.unchosen
+key_text(io, ::Plan, q::Choose) = print(io, " || form ", q.form, " of ", q.law, " computing ", join(map(v -> "%$v", q.chosen), " "))
+explain(io, q::Choose, c, why) =
+    c.accepted && println(io, "site ", q.site, " is computed in form ", q.form, " of ", q.law, " rather than the program's own", why)
+
+"""
+    sites(graph) -> Vector{Choose}
+
+Each form of each site of `graph` but the program's own, in the order of
+the sites' numbers, as a proposal to compute it (see `Choose`): the values
+that run with that form and not with every form, and those that run with
+another and not with it, the others in the program's own.
+"""
+function sites(graph::IndexGraph)
+    found = Choose[]
+    forms = site_forms(graph)
+    for site in sort!(collect(keys(forms)))
+        law, count = forms[site]
+        live, some, every = form_values(graph, site, count)
+        for k in 2:count
+            push!(found, Choose(site, k, law, findall(live[k] .& .!every), findall(some .& .!live[k])))
         end
     end
     found

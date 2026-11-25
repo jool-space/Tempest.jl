@@ -1,0 +1,160 @@
+# A law that is a choice does not replace the values it matches: it adds its
+# forms beside them, and their readers read a site (`OneOf`), whose form the
+# planner is given (see `Inputs`). The graph holding every form is numbered
+# once, so every plan of every choice is a plan of one graph, and what the
+# planner is given names its values alike whichever forms are chosen; a
+# plan computes the forms chosen, and the others are read by nothing that
+# runs. A law applied during covering instead renumbers the graph with each
+# rewrite taken, and every proposal pending and every decision kept would be
+# remapped by it.
+
+"""
+A law that gives a value forms other than the program's own, each equal to
+it, any of which the planner may compute in its place (see `forms!`); a
+relative fold's law is another (`IR.Law`).
+"""
+abstract type FormLaw end
+
+"""
+    forms!(law, b::Builder, graph, id) -> Vector{Read} or nothing
+
+The forms other than the program's own that `law` gives value `id` of
+`graph`, their values added to `b`, which rebuilds the graph and holds the
+new id of each value before `id` (`b.ids`): each a value of `id`'s extents
+and element type, read whole. Nothing where the law gives `id` none.
+"""
+function forms! end
+
+# A law by its name, as a site and its proposals name it.
+law_name(law::FormLaw) = string(nameof(typeof(law)))
+
+"""
+    with_forms(graph, laws) -> IndexGraph
+
+`graph` with each value a law gives other forms made a site: the value as
+the program computes it, then each form's values, then a value that is one
+of them (`OneOf`), which the value's readers, results among them, read. A
+value takes the forms of the first law that gives it any. A law applies to
+the program's values, never to the forms another gives, so that a site
+holds one law's forms of one value; a state is the recurrence's, and has
+none. Sites whose forms share values, as two products would read one
+bucketing of their rows, are one site: chosen apart, the values they share
+would be paid for in each choice and computed for one.
+"""
+function with_forms(graph::IndexGraph, laws)
+    isempty(laws) && return graph
+    # Each site value, and the program's own value of it: the values between
+    # are its other forms'.
+    applied = Pair{Int, Int}[]
+    rebuilt, _ = rebuild(graph) do b, id
+        v = graph.values[id]
+        own = add!(b, remap(v.definition, b.ids), v.dims, v.eltype, v.scalar)
+        v.definition isa Carried && return own
+        whole = identity_index(v.dims)
+        for law in laws
+            forms = forms!(law, b, graph, id)
+            forms === nothing && continue
+            all(o -> o.index == whole && (b.values[o.value].dims, b.values[o.value].eltype) == (v.dims, v.eltype), forms) ||
+                throw(ArgumentError("a form of $(law_name(law)) is not a value of the extents $(v.dims) and type $(v.eltype) read whole"))
+            site = add!(b, OneOf(0, law_name(law), [Read(own, whole); forms]), v.dims, v.eltype, v.scalar)
+            push!(applied, site => own)
+            return site
+        end
+        own
+    end
+    # A rewrite's note on a value is on the program's own form of it.
+    owns = Dict(applied)
+    map!(((v, note),) -> get(owns, v, v) => note, rebuilt.rewrites, rebuilt.rewrites)
+    numbered_sites!(rebuilt, applied)
+end
+
+# Each site value of `graph` given its number, the sites whose forms read
+# what another's added being one, numbered in the order of their first.
+function numbered_sites!(graph::IndexGraph, applied)
+    values = graph.values
+    made = zeros(Int, length(values))
+    for (a, (site, own)) in enumerate(applied)
+        made[(own + 1):(site - 1)] .= a
+    end
+    parent = collect(eachindex(applied))
+    root(a) = parent[a] == a ? a : (parent[a] = root(parent[a]))
+    for (a, (site, own)) in enumerate(applied), w in (own + 1):(site - 1), o in operands(values[w].definition), r in read_values(o)
+        made[r] == 0 || made[r] == a || (parent[root(made[r])] = root(a))
+    end
+    numbers = Dict{Int, Int}()
+    for (a, (site, _)) in enumerate(applied)
+        v = values[site]
+        d = v.definition
+        values[site] = Value(OneOf(get!(numbers, root(a), length(numbers) + 1), d.law, d.forms), v.dims, v.eltype, v.scalar)
+    end
+    shapes = Dict{Int, Tuple{String, Int}}()
+    for v in values
+        d = v.definition
+        d isa OneOf && get!(shapes, d.site, (d.law, length(d.forms))) != (d.law, length(d.forms)) &&
+            throw(ArgumentError("site $(d.site) is of values whose forms share values but whose laws or counts of forms differ"))
+    end
+    graph
+end
+
+"""
+    resolved(graph, forms) -> IndexGraph
+
+`graph` with each site computed in the form `forms` chooses for it by its
+number, and in form 1, the program's own, where it chooses none: each
+reader of a site's value, results and the states carried from it among
+them, reads that form instead, and the site's value becomes that form's,
+read by nothing. The ids stay the same, so that what the planner is given
+names the values of every resolution alike; the forms not chosen are read
+by nothing that runs. A reader reads the form, not the site's value made
+a copy of it, which a site read in several places would store.
+"""
+function resolved(graph::IndexGraph, forms)
+    any(v -> v.definition isa OneOf, graph.values) || return graph
+    values = copy(graph.values)
+    ids = collect(eachindex(values))
+    for (id, v) in enumerate(values)
+        d = v.definition
+        d isa OneOf || continue
+        chosen = remap(d.forms[get(forms, d.site, 1)], ids)
+        ids[id] = chosen.value
+        values[id] = Value(Pointwise(identity, (chosen,)), v.dims, v.eltype, v.scalar)
+    end
+    rerouted(o) = any(r -> ids[r] != r, read_values(o))
+    for (id, v) in enumerate(values)
+        d = v.definition
+        if d isa Carried && (rerouted(d.init) || rerouted(d.from))
+            values[id] = Value(Carried(remap(d.init, ids), remap(d.from, ids), d.axis, d.reverse), v.dims, v.eltype, v.scalar)
+        elseif !(d isa Carried) && any(rerouted, operands(d))
+            values[id] = Value(remap(d, ids), v.dims, v.eltype, v.scalar)
+        end
+    end
+    IndexGraph(values, graph.arguments, Operand[remap(o, ids) for o in graph.results], graph.result_dims, graph.result_scalar,
+        graph.result_eltype, graph.rewrites, graph.backward, graph.devices)
+end
+
+"""
+    site_forms(graph) -> Dict(site => (law, forms))
+
+Each site of `graph` by its number: the law that gives its forms and how
+many it has, the program's own among them.
+"""
+function site_forms(graph::IndexGraph)
+    found = Dict{Int, Tuple{String, Int}}()
+    for v in graph.values
+        d = v.definition
+        d isa OneOf && (found[d.site] = (d.law, length(d.forms)))
+    end
+    found
+end
+
+"""
+    form_values(graph, site, count) -> Vector{BitVector}, BitVector, BitVector
+
+What runs of `graph` with `site` in each of its `count` forms and every
+other site in the program's own (see `running_values`), and the values that
+run in some of them and in all.
+"""
+function form_values(graph::IndexGraph, site, count)
+    live = [running_values(resolved(graph, Dict(site => k))) for k in 1:count]
+    live, reduce(.|, live), reduce(.&, live)
+end
