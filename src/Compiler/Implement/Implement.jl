@@ -28,7 +28,7 @@ library's graph, they keep in a table a lock guards.
 abstract type Implementation end
 
 """
-    Work(bytes; reread = 0, passed = 0, flops = 0, recomputed = 0, factor = Float32, blocks = Inf, split = false, applied = [], swept = [], inner = [], steps = 0, step_runs = [], stepped = [], refold_steps = 0)
+    Work(bytes; reread = 0, rereading = 0, passed = 0, flops = 0, recomputed = 0, factor = Float32, blocks = Inf, split = false, applied = [], swept = [], inner = [], steps = 0, step_runs = [], stepped = [], refold_steps = 0)
 
 One launch's work, which Tempest prices (see the manual's page
 [A launch's work](@ref)):
@@ -36,6 +36,9 @@ One launch's work, which Tempest prices (see the manual's page
 - `bytes`: bytes moved;
 - `reread`: bytes it reads again, what its blocks read of an argument beyond
   the first time;
+- `rereading`: the bytes of the arguments it reads again, each once: the
+  blocks the device runs at once read again their share of them, from the
+  cache where that share fits it, from memory where not;
 - `passed`: bytes it passes to or takes from another of its claim's
   launches, partial results in a workspace, as a split sum's parts;
 - `flops`, `factor`: flops of products whose factors are of type `factor`;
@@ -61,6 +64,7 @@ functions alone.
 struct Work
     bytes::Float64
     reread::Float64
+    rereading::Float64
     passed::Float64
     flops::Float64
     recomputed::Float64
@@ -76,10 +80,10 @@ struct Work
     refold_steps::Float64
 end
 
-Work(bytes; reread = 0.0, passed = 0.0, flops = 0.0, recomputed = 0.0, factor = Float32, blocks = Inf, split = false,
+Work(bytes; reread = 0.0, rereading = 0.0, passed = 0.0, flops = 0.0, recomputed = 0.0, factor = Float32, blocks = Inf, split = false,
     applied = Pair{Any, Float64}[], swept = Pair{Any, Float64}[], inner = Pair{Any, Float64}[], steps = 0.0, step_runs = Pair{Float64, Float64}[],
     stepped = Pair{Any, Float64}[], refold_steps = 0.0) =
-    Work(bytes, reread, passed, flops, recomputed, factor, blocks, split, applied, swept, inner, steps, step_runs, stepped, refold_steps)
+    Work(bytes, reread, rereading, passed, flops, recomputed, factor, blocks, split, applied, swept, inner, steps, step_runs, stepped, refold_steps)
 
 """
     package_of(implementation) -> Symbol

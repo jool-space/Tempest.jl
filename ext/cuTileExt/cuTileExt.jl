@@ -1228,6 +1228,8 @@ function estimated(::cuTileGenerator, claim::Claim, target, g::GroupView)
         push!(get!(() -> Tuple{Int, Load}[], loading, t.value), (m, t))
     end
     loads_of(v) = get(loading, v, Tuple{Int, Load}[])
+    recomputed_loads = Set{Load}(l for m in members(g) if haskey(g.terms, m) for t in subterms((g.terms[m],); nested = true) if t isa Recomputed
+        for l in loads(t.body))
     function share(v)
         f = 0.0
         for (m, t) in loads_of(v)
@@ -1246,9 +1248,15 @@ function estimated(::cuTileGenerator, claim::Claim, target, g::GroupView)
     # A load is read again by every tile along a kept axis its index does not
     # mention, and by every block a split sweep gives a part of the swept axes
     # when it mentions none of them: a value is read as often as its most
-    # read load is. A product's tiles reuse what they read through the cache,
-    # by design, and are priced on their line.
+    # read load is. A product's tiles reuse what they read of its factors
+    # through the cache, by design, and are priced on their line; a fold it
+    # recomputes, each block sweeps for its own tile, reading its operands
+    # again: Inkling's experts at 512 tokens, the gate and up product
+    # recomputed inside the down product by each of its 18 blocks of rows,
+    # were priced at 16.8 ms for reading the experts once and took 348, and
+    # so priced were chosen over storing the gate and up product, 24.0.
     kept = [ax for ax in s.tiling if !ax.reduced]
+    rereading_loads(v) = s.sketch === :product ? [t for (_, t) in loads_of(v) if t in recomputed_loads] : [t for (_, t) in loads_of(v)]
     # The blocks that read what one block reads through load `t`.
     function readers(t)
         along = prod(ax -> reading_blocks(t, ax, g.domain), kept; init = 1)
@@ -1256,11 +1264,10 @@ function estimated(::cuTileGenerator, claim::Claim, target, g::GroupView)
         along * split
     end
     function times_read(v)
-        s.sketch === :product && return 1
         # Its own: the product's `n` above is a variable of `estimated`, and
         # assigned here it would be shared, and boxed.
         local n = 1
-        for (_, t) in loads_of(v)
+        for t in rereading_loads(v)
             n = max(n, readers(t))
         end
         n
@@ -1274,10 +1281,9 @@ function estimated(::cuTileGenerator, claim::Claim, target, g::GroupView)
     domain = Domain(g.domain)
     reached_at(t) = reached_elements((t,), g.values[t.value].dims, domain; run = sector_elements(g.values[t.value].eltype))
     function rereads(v)
-        s.sketch === :product && return 0.0
         local n = prod(g.values[v].dims; init = 1)
         again = 0.0
-        for t in unique(l for (_, l) in loads_of(v))
+        for t in unique(rereading_loads(v))
             again += reached_at(t) / n * (readers(t) - 1)
         end
         min(again, times_read(v) - 1)
@@ -1321,8 +1327,9 @@ function estimated(::cuTileGenerator, claim::Claim, target, g::GroupView)
         bytes = sum(a -> a.buffer isa Int ? moved(a) : 0.0, kernel.args; init = 0.0)
         passed = sum(a -> a.buffer isa Int ? 0.0 : moved(a), kernel.args; init = 0.0)
         reread = i == main ? sum(a -> a.buffer isa Int ? moved(a) * rereads(a.buffer) : 0.0, kernel.args; init = 0.0) : 0.0
+        rereading = i == main ? sum(a -> a.buffer isa Int && rereads(a.buffer) > 0 ? moved(a) : 0.0, kernel.args; init = 0.0) : 0.0
         blocks = prod(kernel.grid; init = 1)
-        i == main ? Work(bytes; reread, passed, flops, recomputed, factor, blocks, split = s.splits > 1, applied = streaming, swept, inner, steps,
+        i == main ? Work(bytes; reread, rereading, passed, flops, recomputed, factor, blocks, split = s.splits > 1, applied = streaming, swept, inner, steps,
             step_runs, stepped, refold_steps) :
             Work(bytes; passed, blocks)
     end
