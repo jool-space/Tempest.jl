@@ -7,8 +7,8 @@
 # nothing only the forms left unchosen compute; the cover's plan is the
 # graph's where the cover keeps every program's own form; and the decisions
 # the cover kept replay with no trial. The stage's result is the largest
-# error of those plans' results against the graph interpreted, or an error
-# saying what differs.
+# error of those plans' results against the program interpreted, or an
+# error saying what differs.
 isdefined(@__MODULE__, :Twin) || include(joinpath(@__DIR__, "..", "fixtures", "laws.jl"))
 isdefined(@__MODULE__, :canonical_plan) || include(joinpath(@__DIR__, "..", "fixtures", "canonical.jl"))
 
@@ -60,7 +60,7 @@ function twinned_error(program, args, rng)
     own = own_ids(formed, graph)
     ids(vs) = own[vs]
     twin = decider_of(formed, d, ids)
-    reference = C.interpret(graph, args...)
+    reference = filter(!isnothing, C.leaves(C.interpret(program, args...)))
     # In the program's own forms.
     given, twin_given = C.Inputs(d), C.Inputs(twin)
     base = C.plan(graph; given.recompute, given.ride)
@@ -93,11 +93,12 @@ function twinned_error(program, args, rng)
             err = max(err, chosen_error(decided.plan, formed, chosen, args, reference))
         end
         C.store_reached(C.settled(decided.reached, twin))
+        # Each decider replays, the preparation's and each of its recurrences' steps'.
         withenv("TEMPEST_CROSSCHECK" => "false") do
             before = C.reached_counts()
             again, counts, _ = C.tallied(() -> C.reach!(decider_of(formed, d, ids)))
             after = C.reached_counts()
-            (after.replayed - before.replayed, after.covered - before.covered, counts[:trials]) == (1, 0, 0) ||
+            after.replayed > before.replayed && (after.covered - before.covered, counts[:trials]) == (0, 0) ||
                 error("the decisions kept of a graph with forms are not replayed with no trial")
             again.reached.taken == decided.reached.taken && canonical_plan(again.plan) == canonical_plan(decided.plan) ||
                 error("the decisions kept of a graph with forms replay another plan")
