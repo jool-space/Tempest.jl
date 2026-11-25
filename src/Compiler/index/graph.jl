@@ -145,6 +145,15 @@ struct OneOf <: Definition
 end
 
 """
+A value of a site that the forms chosen leave unread, in a graph resolved
+for its forms (see `resolved`): the site's own value, read through the form
+chosen instead, or a value only forms left unchosen compute. It computes
+nothing and reads nothing, so that what walks a resolved graph sees of its
+sites is what runs.
+"""
+struct Unchosen <: Definition end
+
+"""
 `operand`, whose value lives on another device than what it reads: a
 crossing between devices, a copy (see `with_devices`) of one span of what it
 reads in storage (see `storage_span`), all of it or a range of its last axis
@@ -263,6 +272,7 @@ end
 operands(d::Union{Reduction, Scan, Crossed}) = Operand[d.operand]
 operands(d::Carried) = Operand[d.init]
 operands(d::OneOf) = Operand[d.forms...]
+operands(::Unchosen) = Operand[]
 # A fold by key reads its key's positions, as a gather reads its indices, and
 # the contents it starts from.
 function operands(d::Keyed)
@@ -344,6 +354,7 @@ describe(d::Scan) = "scan($(scan_summary(d.fold, d.axes, d.reverse, d.exclusive)
 describe(d::Crossed) = string("crossed from ", sprint(show_operand, d.operand))
 describe(d::Carried) = string("carried along ", d.axis, " from ", sprint(show_operand, d.from), d.reverse ? " one on" : " one back")
 describe(d::OneOf) = string("one of ", join((sprint(show_operand, o) for o in d.forms), ", "), " by ", d.law, " at site ", d.site)
+describe(::Unchosen) = "a site's value the forms chosen leave unread"
 describe(d::Keyed) = "reduce($(fold_name(d.fold)) by key [$(join(map(string, d.key), ", "))] of $(d.iteration)" *
     (d.into === nothing ? ")" : string(" into ", sprint(show_operand, d.into), ")"))
 
