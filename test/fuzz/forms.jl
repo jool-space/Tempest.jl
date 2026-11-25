@@ -3,9 +3,9 @@
 # computes given a twin (see `Twin`). In the program's own forms it plans as
 # the graph without forms does, compared in canonical form (see
 # `canonical_plan`); in its twins, every site's and some sites' drawn, the
-# plan verifies, computes what the graph does, and computes and stores
+# plan verifies, computes what the program does, and computes and stores
 # nothing only the forms left unchosen compute; the cover's plan is the
-# graph's where the cover keeps every program's own form; and the decisions
+# graph's where the cover keeps every program's own form, and the decisions
 # the cover kept replay with no trial. The stage's result is the largest
 # error of those plans' results against the program interpreted, or an
 # error saying what differs.
@@ -50,18 +50,34 @@ function chosen_error(p, formed, forms, args, reference)
     leaves_err(C.execute(p, args...), reference)
 end
 
+# Planned in the tables of the preparation set up (see `in_tables`), as
+# `prepare` plans: outside them, seed 153's gradient took past five minutes
+# to cover, where it prepares in seconds.
+function twinned_error(program, args, rng)
+    s = C.setup(program; target = T.CPUTarget())
+    d = s.decider
+    graph = d.graph
+    reference = filter(!isnothing, C.leaves(C.interpret(program, args...)))
+    values = twinnable(graph)
+    C.in_tables(s.tables) do
+        formed = C.with_forms(graph, [Twin(Set(values))])
+        own_forms_alike(d, formed)
+        max(twins_error(d, formed, args, reference, rng), cover_error(d, formed, args, reference))
+    end
+end
+
+# The decider of `graph`, a graph with forms of `d`'s, given what `d` is
+# given, its values by `ids`.
 decider_of(graph, d, ids = identity) = C.Decider(T.CPUTarget(), graph; recompute = Set{Int}(ids(collect(d.pinned))),
     keep = Set{Int}(ids(collect(d.kept))), ride = ids(sort!(collect(d.rides))), devices = d.devices)
 
-function twinned_error(program, args, rng)
-    d = C.setup(program; target = T.CPUTarget()).decider
+# In the program's own forms, `formed` plans as `d`'s graph, and its walks
+# propose what they do of it.
+function own_forms_alike(d, formed)
     graph = d.graph
-    formed = C.with_forms(graph, [Twin(Set(twinnable(graph)))])
     own = own_ids(formed, graph)
     ids(vs) = own[vs]
     twin = decider_of(formed, d, ids)
-    reference = filter(!isnothing, C.leaves(C.interpret(program, args...)))
-    # In the program's own forms.
     given, twin_given = C.Inputs(d), C.Inputs(twin)
     base = C.plan(graph; given.recompute, given.ride)
     planned_alike("the plan", C.plan(formed; twin_given.recompute, twin_given.ride), base)
@@ -75,22 +91,33 @@ function twinned_error(program, args, rng)
         error("in the program's own forms, the sums that may ride differ from the graph's without forms")
     isempty(sums) || planned_alike("the plan with every sum riding that may", C.plan(formed; twin_given.recompute, ride = ids(sums)),
         C.plan(graph; given.recompute, ride = sums))
-    # In its twins.
+end
+
+# Every site of `formed` in its twin, and sites drawn.
+function twins_error(d, formed, args, reference, rng)
+    given = C.Inputs(decider_of(formed, d, vs -> own_ids(formed, d.graph)[vs]))
     sites = sort!(collect(keys(C.site_forms(formed))))
     err = 0.0
     for forms in ([s => 2 for s in sites], [s => 2 for s in sites if rand(rng, Bool)])
-        p = C.plan(formed; twin_given.recompute, twin_given.ride, forms)
+        p = C.plan(formed; given.recompute, given.ride, forms)
         err = max(err, chosen_error(p, formed, forms, args, reference))
     end
-    # The cover's, kept and replayed.
+    err
+end
+
+# The cover's plan of `formed`, and its decisions kept, replayed.
+function cover_error(d, formed, args, reference)
+    own = own_ids(formed, d.graph)
+    ids(vs) = own[vs]
+    err = 0.0
     withenv("TEMPEST_REPLAY" => "true", "TEMPEST_CACHE" => mktempdir(), "TEMPEST_CROSSCHECK" => "true") do
+        twin = decider_of(formed, d, ids)
         decided = C.reach!(twin)
         chosen = [q.site => q.form for q in decided.reached.taken if q isa C.Choose]
         if isempty(chosen)
-            own_cover = C.reach!(decider_of(graph, d))
-            planned_alike("the cover's plan", decided.plan, own_cover.plan)
+            planned_alike("the cover's plan", decided.plan, C.reach!(decider_of(d.graph, d)).plan)
         else
-            err = max(err, chosen_error(decided.plan, formed, chosen, args, reference))
+            err = chosen_error(decided.plan, formed, chosen, args, reference)
         end
         C.store_reached(C.settled(decided.reached, twin))
         # Each decider replays, the preparation's and each of its recurrences' steps'.
