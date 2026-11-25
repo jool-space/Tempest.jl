@@ -1,8 +1,10 @@
 # Folds on cuTile: sizes that take several blocks, whose partial states merge,
 # a fold of the user's with a tuple state under every sketch, extremes as
 # Base finds them, on tiles and on the floor, and a fold recomputed inside
-# another's sweep, computed once.
+# another's sweep or the writes after it, computed once.
 include("../fixtures/programs.jl")
+
+loop_depth(x) = x isa Expr ? (x.head === :for) + maximum(loop_depth, x.args; init = 0) : 0
 
 # Sizes that take several blocks: full reductions merge partial states, and
 # folds over other than the swept axes (the loss, a weight gradient) merge
@@ -95,12 +97,35 @@ end
     @test occursin("cuTile recurrence", string(ex.kernels[k]))
     # Loops nest two deep: the steps, and in each the norm's sweep and then
     # the product's.
-    depth(x) = x isa Expr ? (x.head === :for) + maximum(depth, x.args; init = 0) : 0
     ext = Base.get_extension(Tempest, :cuTileExt)
-    @test depth(ext.source(only(ex.kernels[k].kernels))) == 2
+    @test loop_depth(ext.source(only(ex.kernels[k].kernels))) == 2
     g = ex.plan.groups[k]
     c = ext.Context(C.group_view(ex.plan, g), ex.decisions[k].choice.claim.schedule)
     product = only(unique(t for m in C.members(g) if haskey(g.terms, m) for t in IR.subterms((g.terms[m],)) if t isa IR.Recomputed))
     @test last(ext.fold_context(c, product).s.tiling).tile == ext.INNER_TILE
+    @test agree(C.leaves(outputs(execute!(ex))), C.leaves(interpret(p, args...)); rtol = 1.0e-4)
+end
+
+# A fold the writes after a streamed sweep recompute, which does not move
+# along the swept axis, is computed once before their steps, as before each
+# phase's sweep and as the estimate counts it: Inkling's controller norms at
+# 512 tokens, the key and value inputs' sums of squares over 2304 rows
+# recomputed in the writes after the query input's sweep, took 62.6 ms a
+# launch at every one of its 72 steps, priced at 0.30.
+@testset "a fold the writes after a streamed sweep recompute is computed once" begin
+    unit(x) = x ./ sqrt.(sum(abs2, x; dims = 1) ./ size(x, 1) .+ 1.0f-6)
+    f(x, g) = (unit(x), unit(x .* g))
+    args = (single(data(9000, 40)), single(data(9000, 40; scale = 0.7)))
+    p = trace(f, args...)
+    target = T.CUDATarget(T.cuTileGenerator())
+    graph = C.rewrite(C.lower(p); rounded = C.rounded_backward(target))
+    second_norm = last(v for (v, x) in enumerate(graph.values) if x.definition isa C.Reduction)
+    ex = prepare(p, map(CuArray, args)...; target, recompute = [second_norm], measure = :none)
+    k = only(ex.kernels)
+    @test only(k.kernels).name == "streamed"
+    # The sweep, the recomputed fold's own steps and the writes' steps, one
+    # after another.
+    ext = Base.get_extension(Tempest, :cuTileExt)
+    @test loop_depth(ext.source(only(k.kernels))) == 1
     @test agree(C.leaves(outputs(execute!(ex))), C.leaves(interpret(p, args...)); rtol = 1.0e-4)
 end

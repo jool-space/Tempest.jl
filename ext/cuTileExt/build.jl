@@ -257,6 +257,10 @@ function unsplit_kernel(c::Context, workspaces, slots)
         t = gensym(:t)
         loop = Any[]
         scope = statistics_scope()
+        # As before each phase's sweep: recomputed at every step, Inkling's
+        # controller norms at 512 tokens, two folds over 2304 rows inside the
+        # writes of a sweep of 72 steps, took 62.6 ms where priced at 0.30.
+        hoist_folds!(k, body, c, terms_of(c, [outputs; keyed_folds(c); partial]), scope, at(one32))
         emit_tiles!(k, loop, c, terms_of(c, outputs), scope, at(t)...)
         store_values!(k, loop, c, outputs, scope, at(t)...)
         scatter_tiles!(k, loop, c, keyed_folds(c), scope, at(t))
