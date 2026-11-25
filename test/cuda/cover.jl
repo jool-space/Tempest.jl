@@ -235,7 +235,8 @@ end
 @testset "unmeasured, a matrix-vector product steps as its estimate ranks" begin
     # A decoding step's down projection: 2560 outputs of weights in
     # BFloat16 kept 32 rows to a block, summing 9216 of the gate's silu
-    # times the up projection, which each step computes. Measuring nothing,
+    # times the up projection, which the cover stores apart or each step
+    # computes, as it prices them (see `revisited_maps`). Measuring nothing,
     # the first claim steps 32 along the sum, and the tile of the
     # generator's offer estimated best stands beside it among the options:
     # no variant the generator offers of it is estimated below it by more
@@ -251,7 +252,8 @@ end
     step(o) = (s = o.claim.schedule; s.tiling[ext.sweep_axis(s)].tile)
     withenv("TEMPEST_CACHE" => dir) do
         ex = prepare(p, CuArray(w), CuArray(gate), CuArray(up); target, measure = :none)
-        k = only(k for (k, d) in enumerate(ex.decisions) if d !== nothing && d.choice.implementation isa ext.cuTileGenerator)
+        product(k, d) = d !== nothing && d.choice.implementation isa ext.cuTileGenerator && !isempty(ex.plan.groups[k].reductions)
+        k = only(k for (k, d) in enumerate(ex.decisions) if product(k, d))
         d = ex.decisions[k]
         claim = only(o for o in d.options if o.implementation isa ext.cuTileGenerator && o.order == 1 && o !== d.choice)
         @test d.how === :estimated && d.choice.order == 1
