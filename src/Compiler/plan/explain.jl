@@ -40,10 +40,13 @@ It describes what Tempest decided today; what it prints may change.
 """
 function explain end
 
-# The plan's size, in a line: kernels, and values stored and recomputed.
+# The plan's size, in a line: kernels, and values stored and recomputed. A
+# value that runs nowhere is recomputed nowhere: counted, a graph with forms
+# counted those of every form left unchosen, and a lowered graph the values
+# nothing reads.
 function plan_summary(p::Plan)
     s = structure(p)
-    recomputed = count(id -> !p.stored[id], eachindex(p.graph.values))
+    recomputed = count(running_values(p.graph) .& .!p.stored)
     string(counted(s.kernels, "kernel"), "; ", counted(length(s.stored), "value"), " stored (",
         Base.format_bytes(s.bytes), "), ", recomputed, " recomputed where read")
 end
