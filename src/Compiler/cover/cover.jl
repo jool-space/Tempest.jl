@@ -305,6 +305,7 @@ function revisited_maps(p::Plan)
                     end
                     continue
                 end
+                of_recomputed_fold(p, v) && continue
                 push!(found, v)
                 while values[v].definition.f isa Cast && only(values[v].definition.operands) isa Read
                     v = only(values[v].definition.operands).value
@@ -315,6 +316,28 @@ function revisited_maps(p::Plan)
         end
     end
     sort!(collect(found))
+end
+
+# Whether map `v` reads a fold the plan recomputes, through maps it
+# recomputes: a map of the fold's term, recomputed with it where it is read
+# (see `recomputed_where_read`). Stored, it would hold what recomputing the
+# fold spares storing: attention streamed, its scores recomputed in the
+# weighted sum, stored its probabilities, two kernels and 2.6 MB where one
+# kernel stores the output alone.
+function of_recomputed_fold(p::Plan, v)
+    values = p.graph.values
+    pending, seen = [v], Set([v])
+    while !isempty(pending)
+        for o in reads(values[pop!(pending)].definition)
+            u = o.value
+            (p.stored[u] || u in seen) && continue
+            values[u].definition isa Reduction && return true
+            values[u].definition isa Pointwise || continue
+            push!(seen, u)
+            push!(pending, u)
+        end
+    end
+    false
 end
 
 """
