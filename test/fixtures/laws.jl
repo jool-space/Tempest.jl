@@ -48,3 +48,36 @@ function C.forms!(law::Doubled, b, graph, id)
     end
     [spliced!(b, law.spelling[k], [matrix, doubled])]
 end
+
+# Each value of `values`, by its id in the program's graph, computed by its
+# own definition again and passed through `identity`: a second form equal to
+# the program's own whatever it computes, a fold, a scan or a map of any
+# element type, in two values where the program's own has one.
+struct Twin <: C.FormLaw
+    values::Set{Int}
+end
+
+function C.forms!(law::Twin, b, graph, id)
+    id in law.values || return nothing
+    v = graph.values[id]
+    again = C.add!(b, C.remap(v.definition, b.ids), v.dims, v.eltype, v.scalar)
+    whole = C.identity_index(v.dims)
+    [C.Read(C.add!(b, C.Pointwise(identity, (C.Read(again, whole),)), v.dims, v.eltype, v.scalar), whole)]
+end
+
+# The values a twin may be given: those the program computes.
+twinnable(graph) = [id for (id, v) in enumerate(graph.values) if v.definition isa Union{C.Pointwise, C.Reduction, C.Scan, C.Keyed}]
+
+# Each value of `graph`, by its id, as `formed`, the graph with forms made of
+# it, numbers the program's own form of it: the values of a site's forms sit
+# between the program's own and the site (see `with_forms`).
+function own_ids(formed, graph)
+    of_forms = falses(length(formed.values))
+    for (site, v) in enumerate(formed.values)
+        v.definition isa C.OneOf || continue
+        of_forms[(first(v.definition.forms).value + 1):site] .= true
+    end
+    own = findall(!, of_forms)
+    length(own) == length(graph.values) || error("the graph with forms holds $(length(own)) values of the program's, not $(length(graph.values))")
+    own
+end

@@ -150,7 +150,7 @@ end
 # whole fold (see `fold_slice`).
 function stored_by_reads(s::Storing, id)
     d = s.graph.values[id].definition
-    d isa Union{Pointwise, Reduction, Scan, Keyed, Crossed} && !s.live[id] && return false
+    d isa Union{Pointwise, Reduction, Scan, Keyed, Crossed, Unchosen} && !s.live[id] && return false
     always_stored(s, id) && return true
     s.recomputed[id] && return false
     d isa Pointwise || return true

@@ -110,6 +110,7 @@ remap(d::Keyed, ids) = Keyed(d.fold, remap(d.operand, ids), d.iteration, map_ele
 remap(d::Union{Input, ConstantArray}, ids) = d
 remap(d::Crossed, ids) = Crossed(remap(d.operand, ids))
 remap(d::OneOf, ids) = OneOf(d.site, d.law, Read[remap(o, ids) for o in d.forms])
+remap(d::Unchosen, ids) = d
 # What a state is carried from is remapped once the graph is rebuilt (see `rebuild`).
 remap(d::Carried, ids) = Carried(remap(d.init, ids), d.from, d.axis, d.reverse)
 
@@ -127,7 +128,7 @@ function live_values(graph::IndexGraph)
     end
     for id in length(graph.values):-1:1
         d = graph.values[id].definition
-        live[id] |= !(d isa Union{Pointwise, Reduction, Scan, Keyed, Crossed, OneOf})
+        live[id] |= !(d isa Union{Pointwise, Reduction, Scan, Keyed, Crossed, OneOf, Unchosen})
         live[id] || continue
         foreach(o -> foreach(r -> live[r] = true, read_values(o)), operands(d))
     end

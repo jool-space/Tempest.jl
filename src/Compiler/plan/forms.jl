@@ -102,11 +102,16 @@ end
 `graph` with each site computed in the form `forms` chooses for it by its
 number, and in form 1, the program's own, where it chooses none: each
 reader of a site's value, results and the states carried from it among
-them, reads that form instead, and the site's value becomes that form's,
-read by nothing. The ids stay the same, so that what the planner is given
-names the values of every resolution alike; the forms not chosen are read
-by nothing that runs. A reader reads the form, not the site's value made
-a copy of it, which a site read in several places would store.
+them, reads that form instead. The ids stay the same, so that what the
+planner is given names the values of every resolution alike. The site's
+value, and each value of its forms that the forms chosen leave unread, is
+`Unchosen`, reading nothing: a walk over the graph resolved sees what runs
+of its sites alone, as one over a graph without sites sees what the program
+computes. Read by the site still, a gradient's product the result reads
+transposed was stored and copied, the site counted a second reader of it,
+where without forms the product is computed transposed. A reader reads the
+form, not the site's value made a copy of it, which a site read in several
+places would store.
 """
 function resolved(graph::IndexGraph, forms)
     any(v -> v.definition isa OneOf, graph.values) || return graph
@@ -115,9 +120,8 @@ function resolved(graph::IndexGraph, forms)
     for (id, v) in enumerate(values)
         d = v.definition
         d isa OneOf || continue
-        chosen = remap(d.forms[get(forms, d.site, 1)], ids)
-        ids[id] = chosen.value
-        values[id] = Value(Pointwise(identity, (chosen,)), v.dims, v.eltype, v.scalar)
+        ids[id] = remap(d.forms[get(forms, d.site, 1)], ids).value
+        values[id] = Value(Unchosen(), v.dims, v.eltype, v.scalar)
     end
     rerouted(o) = any(r -> ids[r] != r, read_values(o))
     for (id, v) in enumerate(values)
@@ -128,8 +132,16 @@ function resolved(graph::IndexGraph, forms)
             values[id] = Value(remap(d, ids), v.dims, v.eltype, v.scalar)
         end
     end
-    IndexGraph(values, graph.arguments, Operand[remap(o, ids) for o in graph.results], graph.result_dims, graph.result_scalar,
+    r = IndexGraph(values, graph.arguments, Operand[remap(o, ids) for o in graph.results], graph.result_dims, graph.result_scalar,
         graph.result_eltype, graph.rewrites, graph.backward, graph.devices)
+    running = running_values(r)
+    for (site, v) in enumerate(graph.values)
+        v.definition isa OneOf || continue
+        for id in first(v.definition.forms).value:site
+            running[id] || (r.values[id] = Value(Unchosen(), values[id].dims, values[id].eltype, values[id].scalar))
+        end
+    end
+    r
 end
 
 """
