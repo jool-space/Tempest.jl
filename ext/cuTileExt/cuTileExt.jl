@@ -1116,6 +1116,11 @@ function reads_apart(ts, val, domain)
     iszero(reached) ? 1.0 : reached_elements(ts, val.dims, domain; run, shared = false) / reached
 end
 
+# Whether load `t` gathers by keys that only `axes` of an `n`-axis domain
+# move: every index it gathers through mentions no other axis.
+keyed_along(t, axes, n) = gathers(t) &&
+    all(e -> isempty(indirect_values(e)) || all(a -> a in axes || !mentions(e, a), 1:n), t.index)
+
 # The blocks along kept tile axis `ax` that read what one of them reads
 # through load `t`: those that differ only in axes `t` does not mention. A
 # tile covering the innermost of several axes and part of the next leaves
@@ -1223,6 +1228,8 @@ function estimated(::cuTileGenerator, claim::Claim, target, g::GroupView)
         push!(get!(() -> Tuple{Int, Load}[], loading, t.value), (m, t))
     end
     loads_of(v) = get(loading, v, Tuple{Int, Load}[])
+    recomputed_loads = Set{Load}(l for m in members(g) if haskey(g.terms, m) for t in subterms((g.terms[m],); nested = true) if t isa Recomputed
+        for l in loads(t.body))
     function share(v)
         f = 0.0
         for (m, t) in loads_of(v)
@@ -1241,9 +1248,15 @@ function estimated(::cuTileGenerator, claim::Claim, target, g::GroupView)
     # A load is read again by every tile along a kept axis its index does not
     # mention, and by every block a split sweep gives a part of the swept axes
     # when it mentions none of them: a value is read as often as its most
-    # read load is. A product's tiles reuse what they read through the cache,
-    # by design, and are priced on their line.
+    # read load is. A product's tiles reuse what they read of its factors
+    # through the cache, by design, and are priced on their line; a fold it
+    # recomputes, each block sweeps for its own tile, reading its operands
+    # again: Inkling's experts at 512 tokens, the gate and up product
+    # recomputed inside the down product by each of its 18 blocks of rows,
+    # were priced at 16.8 ms for reading the experts once and took 348, and
+    # so priced were chosen over storing the gate and up product, 24.0.
     kept = [ax for ax in s.tiling if !ax.reduced]
+    rereading_loads(v) = s.sketch === :product ? [t for (_, t) in loads_of(v) if t in recomputed_loads] : [t for (_, t) in loads_of(v)]
     # The blocks that read what one block reads through load `t`.
     function readers(t)
         along = prod(ax -> reading_blocks(t, ax, g.domain), kept; init = 1)
@@ -1251,11 +1264,10 @@ function estimated(::cuTileGenerator, claim::Claim, target, g::GroupView)
         along * split
     end
     function times_read(v)
-        s.sketch === :product && return 1
         # Its own: the product's `n` above is a variable of `estimated`, and
         # assigned here it would be shared, and boxed.
         local n = 1
-        for (_, t) in loads_of(v)
+        for t in rereading_loads(v)
             n = max(n, readers(t))
         end
         n
@@ -1269,10 +1281,9 @@ function estimated(::cuTileGenerator, claim::Claim, target, g::GroupView)
     domain = Domain(g.domain)
     reached_at(t) = reached_elements((t,), g.values[t.value].dims, domain; run = sector_elements(g.values[t.value].eltype))
     function rereads(v)
-        s.sketch === :product && return 0.0
         local n = prod(g.values[v].dims; init = 1)
         again = 0.0
-        for t in unique(l for (_, l) in loads_of(v))
+        for t in unique(rereading_loads(v))
             again += reached_at(t) / n * (readers(t) - 1)
         end
         min(again, times_read(v) - 1)
@@ -1296,11 +1307,19 @@ function estimated(::cuTileGenerator, claim::Claim, target, g::GroupView)
         isempty(ts) ? typemax(Int) : reached_elements(ts, g.values[v].dims, domain; run = sector_elements(g.values[v].eltype))
     end
     # Through a gather, each block reads its key's elements apart from the
-    # others that do, from memory, unless a product's tiles share them:
-    # Inkling's experts at 64 tokens, each (token, expert) pair's rows a
-    # streamed sweep's blocks, read 512 experts of 128 and took 35.6 ms,
-    # priced at 11.5 for reading each expert once and at 33.9 for each pair's.
-    apart(v) = s.sketch === :product ? 1.0 : reads_apart([l for (_, l) in loads_of(v)], g.values[v], domain)
+    # others that do, from memory: Inkling's experts at 64 tokens, each
+    # (token, expert) pair's rows a streamed sweep's blocks, read 512 experts
+    # of 128 and took 35.6 ms, priced at 11.5 for reading each expert once
+    # and at 33.9 for each pair's. A product's tiles share what they read
+    # through the cache within one position of the axes its grid binds a
+    # position per block, and only there: keyed at those axes, its blocks
+    # read their keys apart too. Inkling's experts' gate and up rows, 160
+    # blocks of 16 slots each reading the expert its key names, 160 keys
+    # drawn alike, took 8.0 ms, priced at 3.7 for the 91 experts they reach
+    # and at 6.3 for each block's.
+    per_block = s.sketch === :product ? [a for ax in s.tiling[4:end] if !ax.reduced for a in ax.axes] : nothing
+    keyed_apart(t) = per_block === nothing || keyed_along(t, per_block, length(g.domain))
+    apart(v) = reads_apart([l for (_, l) in loads_of(v) if keyed_apart(l)], g.values[v], domain)
     elements(k, a) = k.name != INITIAL_STATES && a.buffer isa Int && a.buffer in keyed ? combined(a.buffer) :
         a.buffer isa Int ? min(reachable(a, sector_elements(element(a))), reach_of(a.buffer)) * apart(a.buffer) : reachable(a)
     map(enumerate(kernels)) do (i, kernel)
@@ -1308,8 +1327,9 @@ function estimated(::cuTileGenerator, claim::Claim, target, g::GroupView)
         bytes = sum(a -> a.buffer isa Int ? moved(a) : 0.0, kernel.args; init = 0.0)
         passed = sum(a -> a.buffer isa Int ? 0.0 : moved(a), kernel.args; init = 0.0)
         reread = i == main ? sum(a -> a.buffer isa Int ? moved(a) * rereads(a.buffer) : 0.0, kernel.args; init = 0.0) : 0.0
+        rereading = i == main ? sum(a -> a.buffer isa Int && rereads(a.buffer) > 0 ? moved(a) : 0.0, kernel.args; init = 0.0) : 0.0
         blocks = prod(kernel.grid; init = 1)
-        i == main ? Work(bytes; reread, passed, flops, recomputed, factor, blocks, split = s.splits > 1, applied = streaming, swept, inner, steps,
+        i == main ? Work(bytes; reread, rereading, passed, flops, recomputed, factor, blocks, split = s.splits > 1, applied = streaming, swept, inner, steps,
             step_runs, stepped, refold_steps) :
             Work(bytes; passed, blocks)
     end
