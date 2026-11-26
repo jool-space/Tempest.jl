@@ -17,4 +17,3 @@ cuTile = "0dea8319-8c4a-4662-a73d-20234d115b9a"
 LMDB = {rev = "concurrent-transactions", url = "https://github.com/AntonOresten/LMDB.jl"}
 Tempest = {path = "../../.."}
 Vallmo = {path = "../../../../Vallmo-train"}
-cuTile = {rev = "main", url = "https://github.com/JuliaGPU/cuTile.jl"}

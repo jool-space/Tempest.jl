@@ -19,7 +19,6 @@ cuTile = "0dea8319-8c4a-4662-a73d-20234d115b9a"
 [sources]
 LMDB = {rev = "concurrent-transactions", url = "https://github.com/AntonOresten/LMDB.jl"}
 Tempest = {path = ".."}
-cuTile = {rev = "main", url = "https://github.com/JuliaGPU/cuTile.jl"}
 
 [compat]
 BFloat16s = "0.6"
@@ -36,4 +35,4 @@ Statistics = "1"
 Test = "1"
 cuBLAS = "6.4"
 cuDNN = "6.4"
-cuTile = "1"
+cuTile = "1.1"
