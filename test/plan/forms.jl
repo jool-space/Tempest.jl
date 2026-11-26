@@ -79,3 +79,23 @@ include("../fixtures/canonical.jl")
     @test agree(C.execute(p, A, B), [permutedims(A * B)])
     @test C.recomputable_folds(formed; forms = Dict(s => 2 for s in sites)) ⊆ Set(findall(v -> v.definition isa C.Reduction, C.resolved(formed, Dict(s => 2 for s in sites)).values))
 end
+
+# A slice of a fold is kept where the fold keeps it only over the fold's
+# whole extent: a gradient's results are the halves of one fold over two
+# arguments concatenated, and the first half, kept at the fold's positions,
+# was written at all four in the generator's plan, which the verifier
+# refused, with forms or without (seeds 1813, 4505 and 4859 of the fuzzer).
+@testset "a part of a fold is not kept where the fold is" begin
+    halves(x, y, W) = sum((W * vcat(x, y)) .* 0.3)
+    x, y, W = data(2), data(2; scale = 0.7), data(1, 4; scale = 0.3)
+    program = trace((xs...) -> T.withgradient(halves, xs...), x, y, W)
+    reference = filter(!isnothing, C.leaves(C.interpret(program, x, y, W)))
+    graph = C.rewrite(C.lower(program))
+    formed = C.with_forms(graph, [Twin(Set(twinnable(graph)))])
+    sites = sort!(collect(keys(C.site_forms(formed))))
+    for p in (C.plan(graph), C.plan(formed), C.plan(formed; forms = [s => 2 for s in sites]))
+        @test (C.verify(p); true)
+        @test agree(C.execute(p, x, y, W), reference)
+    end
+    @test canonical_plan(C.plan(formed)) == canonical_plan(C.plan(graph))
+end

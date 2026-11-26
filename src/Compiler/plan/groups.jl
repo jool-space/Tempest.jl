@@ -280,10 +280,14 @@ restricted(::ReductionKind, graph, g::Group, r) = r in g.reductions && (d = grap
 restricted(::GroupKind, graph, g::Group, r) = false
 
 # A slice of a fold of the group: the fold read at a variable of the slice
-# along some of its axes and at constants along the others, kept where the
-# fold keeps those variables. A fold whose term does not vary along the
-# constants' axes is the same there as anywhere along them (see `kept_at`),
-# as a log-sum-exp is along the features of attention's output.
+# along some of its axes, over the fold's whole extent there, and at
+# constants along the others, kept where the fold keeps those variables. A
+# fold whose term does not vary along the constants' axes is the same there
+# as anywhere along them (see `kept_at`), as a log-sum-exp is along the
+# features of attention's output. A slice shorter than the fold along a
+# variable is a part of the fold's positions there, which the group's
+# domain does not hold: a gradient's results are the halves of one fold
+# over two arguments concatenated.
 function slice_placement(graph, g::Group, v)
     d = graph.values[v].definition
     d isa Pointwise && d.f === identity && only(d.operands) isa Read || return nothing
@@ -291,9 +295,11 @@ function slice_placement(graph, g::Group, v)
     o.value in g.reductions || return nothing
     at = placement(graph, g, o.value)
     at === nothing && return nothing
-    n = length(graph.values[v].dims)
+    dims, whole = graph.values[v].dims, graph.values[o.value].dims
+    n = length(dims)
     found = map(j -> findall(==(var(j)), o.index), 1:n)
     all(f -> length(f) == 1, found) && all(e -> e in map(var, 1:n) || isempty(e.terms), o.index) || return nothing
+    all(j -> dims[j] == whole[only(found[j])], 1:n) || return nothing
     Tuple(map(f -> at[only(f)], found))
 end
 
