@@ -336,7 +336,7 @@ end
     g = only(base.groups)
     x = C.decide(d, base, g)
     @test all(o -> o.claim.schedule.sketch === :streamed, x.options)
-    reread(o) = maximum(w -> w.reread, C.estimate(o.implementation, o.claim, target, C.group_view(base, g)))
+    reread(o) = maximum(w -> sum(x -> x.bytes, w.rereads; init = 0.0), C.estimate(o.implementation, o.claim, target, C.group_view(base, g)))
     @test all(o -> reread(o) == 63 * sizeof(q), x.options)
     # cuTile proposes the four products as one group, a product's, the
     # product by zero a kernel of its own. Whether the cover takes it is a
@@ -419,7 +419,26 @@ end
     g = only(base.groups)
     chosen = C.decide(d, base, g).choice
     work = only(C.estimate(chosen.implementation, chosen.claim, target, C.group_view(base, g)))
-    @test 0 < work.reread < sizeof(u)
+    @test 0 < sum(x -> x.bytes, work.rereads) < sizeof(u)
+end
+
+# A gather visits its keys' rows apart, block by block; the visits past the
+# rows the keys reach come back to those rows, which any block may visit,
+# and are read again from the cache where they all fit it: 64 rows of 4 KiB
+# that 65536 keys visit took 322 μs on GB10, priced at 987 when every visit
+# came from memory.
+@testset "what a gather's keys visit again" begin
+    gathered_sums(W, idx) = sum(W[:, idx]; dims = 1)
+    W, idx = single(data(1024, 64)), Int32.(rand(Xoshiro(3), 1:64, 4096))
+    target = T.CUDATarget(T.cuTileGenerator())
+    d = C.Decider(target, C.lower(trace(gathered_sums, W, idx)); measure = :none)
+    base = C.generator_plan(d)
+    g = only(base.groups)
+    chosen = C.decide(d, base, g).choice
+    work = only(C.estimate(chosen.implementation, chosen.claim, target, C.group_view(base, g)))
+    visits = only(x for x in work.rereads if x.among == 1)
+    @test visits.held <= sizeof(W)
+    @test visits.held + visits.bytes ≈ 4096 * 1024 * sizeof(Float32) rtol = 0.05
 end
 
 # A map whose kernel runs once per step of a recurrence is offered to the

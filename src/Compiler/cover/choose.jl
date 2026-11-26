@@ -344,7 +344,7 @@ floor_splits(d::Decider) = d.measure === :dry ? (items, positions, adjacent) -> 
     (items, positions, adjacent) -> floor_split(d.target, items, positions, adjacent)
 
 function choice(d::Decider, p::Plan, g::Group, view, implementation, claim, order = 0,
-        told = implementation === nothing ? Said(floor_estimate(p, g, floor_splits(d)), Any[]) : said(d.target, implementation, claim, view))
+        told = implementation === nothing ? Said(floor_estimate(p, g, floor_splits(d), floor_lanes(d.target)), Any[]) : said(d.target, implementation, claim, view))
     work = told.work
     key = choice_key(d, p, g, implementation, claim)
     memory = memory!(d, implementation === nothing ? :floor : package_name(implementation))

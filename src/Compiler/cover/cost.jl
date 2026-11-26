@@ -98,14 +98,14 @@ function seconds(w::Work, r::Rates, memory::Memory, line, price = (regime, f) ->
     share = min(1.0, w.blocks / r.blocks)
     in_steps = stepped(w)
     sectors = in_steps ? w.steps * w.blocks * sum(((run, b),) -> b / run * SECTOR_BYTES, w.step_runs; init = 0.0) : 0.0
-    # What blocks read again, other blocks along the grid read just before:
-    # it comes from the cache, at the rate of a launch whose bytes fit it,
-    # where the cache holds what the blocks the device runs at once read
-    # again, their share of it; where it does not, the cache has let go of
-    # it by the time they read it again, and it comes from memory. So do
-    # partial results one launch passes to the next, where they fit.
-    again = w.rereading * min(1.0, r.blocks / w.blocks)
-    reread = w.reread / (again <= r.cache ? r.cached : r.bandwidth)
+    # What blocks read again comes from the cache, at the rate of a launch
+    # whose bytes fit it, where the cache holds all that the blocks the
+    # device runs at once come back to, their share of each (see `Reread`);
+    # where it does not, the cache has let go of it by the time they read it
+    # again, and it comes from memory. So do partial results one launch
+    # passes to the next, where they fit.
+    held = sum(x -> x.held * min(1.0, r.blocks / x.among), w.rereads; init = 0.0)
+    reread = sum(x -> x.bytes, w.rereads; init = 0.0) / (held <= r.cache ? r.cached : r.bandwidth)
     passed = w.passed / (w.passed <= r.cache ? r.cached : r.bandwidth)
     moved = w.bytes + sectors
     memory_seconds = memory.latency + (moved / (moved <= r.cache ? memory.bandwidth : r.bandwidth) + reread + passed) / (in_steps ? 1.0 : share)
@@ -250,24 +250,56 @@ end
 # one item a thread; a fold's or a scan's item sweeps the axes it folds
 # along. A value a member loads at several positions of a point, a stencil's
 # neighbours, is read from memory once: its other loads find it in the
-# cache, where neighbouring items brought it. Where the target splits a
-# reduction's items (`split`, see `Split`), the lanes of their parts share
-# the device, and each phase of folds is a launch more.
-floor_estimate(p::Plan, g::Group, split = (items, positions, adjacent) -> nothing) = floor_estimate(g.kind, p, g, split)
-floor_estimate(::RecurrenceKind, p::Plan, g::Group, split) = recurrence_floor_estimate(p, g)
+# cache, where neighbouring items brought it. A fold a point recomputes it
+# sweeps at each of its positions, and reads its body's values again at
+# every position past the one counted (see `refold_visits`), what
+# neighbouring items read too (see `Reread`); a load whose index does not
+# move with the items' first axis is one read for the `lanes` items side by
+# side along it (see `floor_lanes`). Each column's sum of squares over 2304
+# rows recomputed at each of 2304×512 elements took 1.44 ms on GB10, priced
+# at 0.04 for reading each value once a point, at 19.9 for each lane's
+# reads, and at 0.65 for a warp's. Where the target splits a reduction's
+# items (`split`, see `Split`), the lanes of their parts share the device,
+# and each phase of folds is a launch more.
+floor_estimate(p::Plan, g::Group, split = (items, positions, adjacent) -> nothing, lanes = 1) = floor_estimate(g.kind, p, g, split, lanes)
+floor_estimate(::RecurrenceKind, p::Plan, g::Group, split, lanes) = recurrence_floor_estimate(p, g)
 
 # A crossing's work is the bytes it reads and writes; it is priced over the
 # link between its devices (see `floor_seconds`).
-function floor_estimate(::Union{ReductionKind, ScanKind, PointwiseKind, CrossingKind}, p::Plan, g::Group, split)
+function floor_estimate(::Union{ReductionKind, ScanKind, PointwiseKind, CrossingKind}, p::Plan, g::Group, split, lanes)
     points = prod(g.domain; init = 1)
     loaded(m) = unique(l.value for l in loads(g.terms[m]))
     per_point = sum(m -> sum(v -> sizeof(p.graph.values[v].eltype), loaded(m); init = 0), members(g); init = 0)
     bytes = Float64(points * per_point) + group_bytes(p, g)
+    folds = unique(t for m in members(g) for t in subterms((g.terms[m],)) if t isa Recomputed)
+    folded = unique(l.value for t in folds for l in loads(t.body))
+    held = sum(v -> Float64(value_bytes(p.graph.values[v])), folded; init = 0.0)
     # A group of maps has no primary axes: its items are its points.
-    items = prod(kept_dims(g.domain, primary_axes(p.graph, g)); init = 1)
+    kept = kept_dims(g.domain, primary_axes(p.graph, g))
+    items = prod(kept; init = 1)
     s = group_split(p.graph, g, split)
-    s === nothing && return [Work(bytes; blocks = items / 256)]
-    blocks = items * s.parts * s.lanes / 256
+    first_axis = findfirst(>(1), kept)
+    side = first_axis === nothing ? 1 : s === nothing ? lanes : s.side
+    again = points * sum(t -> refold_visits(t, p.graph, first_axis, side), folds; init = 0.0)
+    blocks = s === nothing ? items / 256 : items * s.parts * s.lanes / 256
+    rereads = again > 0 ? [Reread(again, held, blocks)] : Reread[]
+    s === nothing && return [Work(bytes; rereads, blocks)]
     phases = length(unique(g.phase[r] for r in g.reductions if primary(p.graph, g, r)))
-    [Work(bytes; blocks); [Work(0.0; blocks) for _ in 1:phases]]
+    [Work(bytes; rereads, blocks); [Work(0.0; blocks) for _ in 1:phases]]
+end
+
+# The bytes a point reads of recomputed fold `t` past the one read of each
+# value the floor counts it (see `floor_estimate`): its body's values at
+# each of its positions, a fold recomputed inside it at each of that fold's,
+# a value no load of which mentions `axis` read once by `lanes` points.
+refold_visits(t::Recomputed, graph, axis, lanes) =
+    max(0.0, fold_visits(t, graph, axis, lanes) - sum(v -> sizeof(graph.values[v].eltype), unique(l.value for l in loads(t.body)); init = 0))
+
+function fold_visits(t::Recomputed, graph, axis, lanes)
+    within = subterms((t.body,))
+    direct = [l for l in within if l isa Load]
+    shared(v) = axis === nothing || !any(l -> l.value == v && mentions(l, axis), direct)
+    read(v) = sizeof(graph.values[v].eltype) / (shared(v) ? lanes : 1)
+    prod(Float64, t.extents; init = 1.0) * (sum(read, unique(l.value for l in direct); init = 0.0) +
+        sum(f -> fold_visits(f, graph, axis, lanes), (f for f in within if f isa Recomputed); init = 0.0))
 end

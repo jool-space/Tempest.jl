@@ -323,7 +323,7 @@ function build_reference(d::Decider, among, f, args...; recomputing = false, flo
         built = Base.invokelatest(build_claim, i, c, d.target, view, buffers!(timing, p, g), resources!(d.resources, i))
         push!(launches, (package_name(i), first(built), Base.invokelatest(estimate, i, c, d.target, view)))
     end
-    floor && push!(launches, (:floor, first(build_floor(d.target, p, g, buffers!(timing, p, g))), floor_estimate(p, g, floor_splits(timing))))
+    floor && push!(launches, (:floor, first(build_floor(d.target, p, g, buffers!(timing, p, g))), floor_estimate(p, g, floor_splits(timing), floor_lanes(d.target))))
     Reference(launches)
 end
 
