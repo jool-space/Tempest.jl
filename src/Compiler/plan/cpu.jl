@@ -203,7 +203,7 @@ function run_scan!(g::Group, buffers, graph)
     end
     for m in members(g)
         val = graph.values[m]
-        buffers[m] = !(val.definition isa Reduction) ? values[m] : val.scalar ? only(values[m]) : reshape(values[m], val.dims)
+        buffers[m] = val.scalar ? only(values[m]) : val.definition isa Reduction ? reshape(values[m], val.dims) : values[m]
     end
 end
 

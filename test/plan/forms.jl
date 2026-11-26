@@ -99,3 +99,31 @@ end
     end
     @test canonical_plan(C.plan(formed)) == canonical_plan(C.plan(graph))
 end
+
+# A scan's kernel holds a scalar it computes as a scalar, as every other
+# kernel does: the twin of a loop's scalar chosen, the twin is stored and
+# written by the kernel of the scan it reads, and its reader was handed an
+# array of no dimensions on the CPU (seed 385 of the fuzzer); the program's
+# own scalar stored fails alike.
+@testset "a scan's kernel writes a scalar" begin
+    function looped(a1, a2)
+        s1, s3 = a1, a1
+        for t in 1:1
+            z = a2 .* (sum(a2) * 0.1)
+            s1 = tanh.(cumsum(z .+ z; dims = 1) .* 0.3)
+            s3 = s3 .* tanh(s1[t])
+        end
+        sum(s3) * 0.3
+    end
+    a1, a2 = fill(0.4, 1, 1), fill(-0.6, 1, 1)
+    program = trace((xs...) -> T.withgradient(looped, xs...), a1, a2)
+    reference = filter(!isnothing, C.leaves(C.interpret(program, a1, a2)))
+    graph = C.rewrite(C.lower(program))
+    scalar = only(id for (id, v) in enumerate(graph.values) if v.scalar && v.definition isa C.Pointwise && v.definition.f === tanh)
+    formed = C.with_forms(graph, [Twin(Set(twinnable(graph)))])
+    site = only(v.definition.site for v in formed.values if v.definition isa C.OneOf && v.scalar && first(v.definition.forms).value == own_ids(formed, graph)[scalar])
+    for p in (C.plan(graph; store = Set([scalar])), C.plan(formed; forms = [site => 2]))
+        @test any(g -> g.kind isa C.ScanKind && any(m -> p.graph.values[m].scalar, g.outputs), p.groups)
+        @test agree(C.execute(p, a1, a2), reference)
+    end
+end
