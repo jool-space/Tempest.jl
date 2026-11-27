@@ -644,6 +644,7 @@ function take_in_order!(cv::Covering)
         cv.kept = Set(group_identity(cv.current.plan, g) for g in cv.current.plan.groups)
         cv.current === was && continue
         empty!(cv.ahead)
+        cv.clock = lap!(:cover_loop, cv.clock)
         refind!(cv)
     end
 end
@@ -712,6 +713,7 @@ again where it moved.
 """
 function refind!(cv::Covering)
     found = proposals(cv.d, cv.current.plan; forms = cv.current.inputs.forms, choices = cv.choices)
+    cv.clock = lap!(:cover_proposals, cv.clock)
     fresh = filter(((q, _),) -> !(q in cv.proposed), found)
     isempty(fresh) && return nothing
     foreach(((q, _),) -> push!(cv.proposed, q), fresh)
