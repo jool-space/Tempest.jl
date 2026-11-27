@@ -33,23 +33,53 @@ abstract type Forming end
 # reads more.
 function ancestors(graph)
     n = length(graph.values)
-    up = [falses(n) for _ in 1:n]
+    ancestors!(graph, [falses(n) for _ in 1:n], trues(n))
+end
+
+# The ancestors of `graph`'s values, where those of each value `found` holds
+# are found already and those of the rest (`finding`) are not, found in place.
+function ancestors!(graph, found, finding)
+    ids = findall(finding)
+    carried = [(c, f) for (c, f) in carried_pairs(graph) if finding[c]]
+    grown = true
+    while grown
+        grown = false
+        for id in ids, o in operands(graph.values[id].definition), r in read_values(o)
+            found[id][r] = true
+            found[id] .|= found[r]
+        end
+        for (c, f) in carried
+            before = count(found[c])
+            found[c][f] = true
+            found[c] .|= found[f]
+            grown |= count(found[c]) > before
+        end
+    end
+    found
+end
+
+# The ancestors of `graph`'s values, given those of another graph of as many
+# values (`before`) and the values defined otherwise in `graph`: the
+# ancestors of a value are found again where it, or a value it reads, or the
+# value a state it is is carried from, has been, and are `before`'s
+# otherwise.
+function ancestors_below(graph, before, defined_otherwise)
+    again = copy(defined_otherwise)
     carried = carried_pairs(graph)
     grown = true
     while grown
         grown = false
-        for (id, v) in enumerate(graph.values), o in operands(v.definition), r in read_values(o)
-            up[id][r] = true
-            up[id] .|= up[r]
+        for (id, v) in enumerate(graph.values)
+            again[id] && continue
+            any(o -> any(r -> again[r], read_values(o)), operands(v.definition)) || continue
+            again[id] = grown = true
         end
         for (c, f) in carried
-            before = count(up[c])
-            up[c][f] = true
-            up[c] .|= up[f]
-            grown |= count(up[c]) > before
+            again[f] && !again[c] && (again[c] = grown = true)
         end
     end
-    up
+    n = length(graph.values)
+    ancestors!(graph, [again[v] ? falses(n) : before[v] for v in 1:n], again)
 end
 
 """

@@ -625,7 +625,7 @@ end
     forms_first(d, based) -> considered
 
 The cover's first round: each form of each site but the program's own (see
-`sites`) planned whole, as a change of forms is (see `replanned`), and
+`sites`) planned near the generator's plan (see `replanned`), and
 compared with the generator's plan `based` on the groups that differ, which
 are the site's. Forms alike in the generator's plan (`proposal_key`), a site
 in each of identical layers, are planned and priced once. Each site takes
