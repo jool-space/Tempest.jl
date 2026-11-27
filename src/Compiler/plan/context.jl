@@ -58,12 +58,11 @@ function ancestors!(graph, found, finding)
     found
 end
 
-# The ancestors of `graph`'s values, given those of another graph of as many
-# values (`before`) and the values defined otherwise in `graph`: the
-# ancestors of a value are found again where it, or a value it reads, or the
-# value a state it is is carried from, has been, and are `before`'s
-# otherwise.
-function ancestors_below(graph, before, defined_otherwise)
+# The values of `graph` at or below one defined otherwise than in another
+# graph of as many values (`defined_otherwise`): each such value, each value
+# that reads one, and each state carried from one. What is found of a value
+# by walking what it reads is found again of these alone.
+function defined_below(graph, defined_otherwise)
     again = copy(defined_otherwise)
     carried = carried_pairs(graph)
     grown = true
@@ -78,6 +77,13 @@ function ancestors_below(graph, before, defined_otherwise)
             again[f] && !again[c] && (again[c] = grown = true)
         end
     end
+    again
+end
+
+# The ancestors of `graph`'s values, given those of another graph of as many
+# values (`before`), found again of the values `again` holds alone (see
+# `defined_below`).
+function ancestors_below(graph, before, again)
     n = length(graph.values)
     ancestors!(graph, [again[v] ? falses(n) : before[v] for v in 1:n], again)
 end

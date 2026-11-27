@@ -103,16 +103,19 @@ end
     Grounds(before::Grounds, s) -> Grounds
 
 The grounds of what `storing` decided of `before`'s source in other forms
-(`s`), from `before`'s: the ancestors of each value no value it reads,
-directly or through others, is defined otherwise in `s` (see `redefined`)
-are `before`'s, and the rest are found again. A change of forms changes the
-definitions of the readers of the sites it changes and of the forms' values,
-and the ancestry of what reads them alone; found whole, each form tried was
-a pass over every pair of values. The two graphs number their values alike.
+(`s`), from `before`'s: the ancestors and the masks (see `masked`) of each
+value no value it reads, directly or through others, is defined otherwise
+in `s` are `before`'s, and the rest are found again (see `defined_below`). A
+change of forms changes the definitions of the readers of the sites it
+changes and of the forms' values, and what is found by walking up from what
+reads them alone: found whole, each form tried was a pass over every pair of
+values, and the masks of every value its kernels read, four fifths of a
+form's trial near the plan before. The two graphs number their values alike.
 """
 function Grounds(before::Grounds, s)
-    defined_otherwise = BitVector(a !== b for (a, b) in zip(before.graph.values, s.graph.values))
-    Grounds(before.source, s, ancestors_below(s.graph, before.up, defined_otherwise))
+    again = defined_below(s.graph, BitVector(a !== b for (a, b) in zip(before.graph.values, s.graph.values)))
+    masks_inherited!(s.graph, before.graph, again)
+    Grounds(before.source, s, ancestors_below(s.graph, before.up, again))
 end
 
 """
