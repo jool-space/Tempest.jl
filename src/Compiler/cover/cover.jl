@@ -343,17 +343,18 @@ end
 """
     proposals(d, base) -> [(proposal, implementation or nothing)]
 
-What the cover weighs against the generator's plan `base`, each with what
-proposes it, nothing for the planner's own: the implementations'
+What the cover weighs against plan `base`, the generator's or one it
+reached, each with what proposes it, nothing for the planner's own: the implementations'
 candidates, the planner's joins of a stored value into a kernel that reads
 it, its maps recomputed where they are read shifted, its folds recomputed
 where an implementation recomputes folds, its maps stored apart from a
 kernel that applies a function an implementation cannot lower or a claim
 on which failed to build, or that a fold's sweep recomputes at each block,
-and its sums riding a recurrence's steps. Its sites are in the forms `forms`
+its sums riding a recurrence's steps, and each form of each site but the
+program's own (`choices`, see `sites`). Its sites are in the forms `forms`
 chooses, as they are in `base`.
 """
-function proposals(d::Decider, base::Plan; forms = Dict{Int, Int}())
+function proposals(d::Decider, base::Plan; forms = Dict{Int, Int}(), choices = sites(d.graph))
     found = Tuple{Proposal, Union{Nothing, Implementation}}[]
     # Each proposal once, by what it is and by the values it fixes, found by
     # a lookup rather than by a pass over the proposals before it, as many as
@@ -391,6 +392,7 @@ function proposals(d::Decider, base::Plan; forms = Dict{Int, Int}())
         push!(proposed, Store(v))
     end
     measures(d) && foreach(((v, within, how),) -> push!(found, (Ride(v, within, how), nothing)), rides(base))
+    foreach(q -> push!(found, (q, nothing)), choices)
     found
 end
 
@@ -401,204 +403,324 @@ The planner's groups, with every fold stored, and the proposals: those
 implementations make, the planner's own joins of a stored value into the
 kernel that reads it, the planner's own recomputing of a fold where it is
 read (see `recomputable_folds`), where an implementation recomputes folds,
-and its own storing apart of each map of a kernel that applies a function an
+its own storing apart of each map of a kernel that applies a function an
 implementation cannot lower, or that a claim failed to build, and of each
-map a fold's sweep recomputes at more positions than it has (see `Store`).
-The forms of the graph's sites are chosen first (see `forms_first`), and
-the rest is proposed and taken in the plan of those chosen. Proposals are
-accepted greedily by estimated gain over the plan, then by
-their values, each when its proposer claims the group it forms (any claim,
-or the floor, for a join; a claim of an implementation that recomputes folds,
-for a fold recomputed). Proposals alike in the starting plan (`proposal_key`)
-are planned once. Proposals whose trials there change groups alike
-(`edit_key`) are one edit in identical layers: priced once, and taken
-together. A proposal
-is priced again in the current plan when an edit taken already changed a
-group around it. Each trial forms again only the kernels its proposals reach
-in the plan it changes (see `replanned`), and is compared with that plan on
-the groups that differ. Every proposal compared is
-returned, taken or not. Folds the decider pins are recomputed in every plan,
-and those it keeps are not proposed.
+map a fold's sweep recomputes at more positions than it has (see `Store`),
+and each form of each site but the program's own (see `sites`). Proposals
+are weighed against the plan they are found in (see `weigh!`) and taken
+greedily by estimated gain, then by their values, each when its proposer
+claims the group it forms (any claim, or the floor, for a join; a claim of
+an implementation that recomputes folds, for a fold recomputed). Proposals
+whose trials change groups alike (`edit_key`) are one edit in identical
+layers: priced once, and taken together (see `take_in_order!`). After each
+edit taken, the proposals of the plan it reached are found again, and those
+not found before are weighed in it (see `refind!`): a form's own follow-ups,
+or a map a fold's sweep recomputes only once the fold is, exist only after
+the step that makes them. Every proposal compared is returned, taken or
+not. Folds the decider pins are recomputed in every plan, and those it
+keeps are not proposed.
 """
 function cover(d::Decider)
     clock = mark()
     # The generator's plan (see `generator_plan`), with how it formed its
     # kernels: a trial forms again only those its proposals reach.
     based = Planned(d.graph, Inputs(d))
-    first_round = forms_first(d, based)
-    forms_taken = Proposal[c.proposal for c in first_round if c.accepted]
-    isempty(forms_taken) || (based = replanned(based, change(forms_taken)))
-    computed = based.inputs.forms
-    base = based.plan
-    clock = lap!(:cover_start, clock)
-    search!(d, base)
-    clock = lap!(:cover_search, clock)
-    proposed = proposals(d, base; forms = computed)
-    clock = lap!(:cover_proposals, clock)
+    cv = Covering(d, based, lap!(:cover_start, clock))
+    search!(d, based.plan)
+    cv.clock = lap!(:cover_search, cv.clock)
+    proposed = proposals(d, based.plan; forms = based.inputs.forms, choices = cv.choices)
+    foreach(((q, _),) -> push!(cv.proposed, q), proposed)
+    cv.clock = lap!(:cover_proposals, cv.clock)
+    weigh!(cv, based, proposed)
+    take_in_order!(cv)
+    # A trial planned ahead and not used is waited for, so none outlives the
+    # cover; one that failed was of a plan the cover did not price.
+    foreach(t -> try wait(t) catch end, cv.spawned)
+    lap!(:cover_loop, cv.clock)
+    cv.current.plan, cv.considered
+end
+
+"""
+A proposal weighed in the plan it was found in: its estimated gain there,
+the implementation that proposes it, nothing for the planner's own, its key
+and its edit there (see `proposal_key`, `edit_key`), and the identities of
+the groups there that a change to its values could change (`neighbours`):
+where a class taken since no longer forms one of them, it has moved, and is
+priced again in the plan then current.
+"""
+struct Weighed
+    gain::Float64
+    proposal::Proposal
+    implementation::Union{Nothing, Implementation}
+    key::ProposalKey
+    edit::String
+    around::Vector{GroupIdentity}
+end
+
+"""
+The cover as it goes: the decider, the generator's plan and what its
+storing decided (`start`, against which a set is first tried, see
+`forms_one_group`), the sites' forms as proposals (`choices`), found once;
+the plan current and the proposals taken to reach it, in order; every
+proposal compared, taken or not (`considered`), and every proposal ever
+found (`proposed`); those weighed and not yet taken or refused, in the
+order they are taken in (`pending`), each class of them by its edit
+(`classes`); the identities of the current plan's groups (`kept`); the
+comparisons by key (`priced`), the plans' group identities (`known`), the
+places of proposals (`places`) and each plan's neighbourhoods
+(`arounds`); the trials planned ahead by key and every task spawned; and
+the clock of the cover's sections.
+"""
+mutable struct Covering
+    const d::Decider
+    const based::Planned
+    const start::NamedTuple
+    const choices::Vector{Choose}
+    current::Planned
+    const taken::Vector{Proposal}
+    const considered::Vector{Considered}
+    const proposed::Set{Proposal}
+    const pending::Vector{Weighed}
+    const classes::Dict{String, Vector{Weighed}}
+    kept::Set{GroupIdentity}
+    const priced::Dict{ProposalKey, Union{Nothing, Tuple{Comparison, Union{Nothing, Implementation}}}}
+    const known::IdDict{Plan, Tuple{Vector{GroupIdentity}, Set{GroupIdentity}}}
+    const places::Places
+    const arounds::IdDict{Plan, Around}
+    const ahead::Dict{ProposalKey, Task}
+    const spawned::Vector{Task}
+    clock::Any
+end
+
+function Covering(d::Decider, based::Planned, clock)
     # What the starting plan stores: a set that does not form one group
     # there, where a trial would first form it, is not tried. A set holding a
     # pinned fold changes what is stored.
-    start = storing(d.graph; recompute = d.pinned, ride = d.rides, forms = computed)
-    unowned = zeros(Int, length(start.stored))
-    function forms(set)
-        isdisjoint(set, d.pinned) || return true
-        try
-            # Trials run on several threads at once, and forming fills the
-            # kernels' caches as it goes: each its own, the ancestors
-            # shared. One shared had its dictionaries written at once.
-            k = Kernels(start.stored, unowned, Group[], based.grounds.up, Dict{Int, Set{Int}}(), Dict{Term, Vector{Int}}(),
-                DependsWalk(length(unowned)))
-            fixed_group(start.graph, based.grounds.awaits, Plain(k), set)
-            true
-        catch e
-            e isa NotAGroup || rethrow()
-            false
-        end
-    end
-    arounds = IdDict{Plan, Around}()
-    around(p, taken) = get!(() -> Around(p, inputs(d, taken).fixed), arounds, p)
-    function trial(current::Planned, taken, qs)
-        tally!(:trials)
-        if isempty(taken)
-            sets = inputs(d, qs).fixed
-            length(sets) == 1 && !forms(only(sets)) && return nothing
-        end
-        replanned_taking(current, taken, qs)
-    end
-    # A trial's plan alone, which is what is priced: how it formed is kept
-    # only for the plans taken, which trials form near.
-    plan_of(p) = p === nothing ? nothing : p.plan
-    # A proposal's comparison with the plan it is priced in, and the
-    # implementation that claims its group: by key, once, where its kind
-    # can be priced (`priceable`).
-    priced = Dict{ProposalKey, Union{Nothing, Tuple{Comparison, Union{Nothing, Implementation}}}}()
-    known = IdDict{Plan, Tuple{Vector{GroupIdentity}, Set{GroupIdentity}}}()
-    function can_price(p, q, i)
-        p === nothing && return false
-        i === nothing || claimant(d, p, q, i) !== nothing || return false
-        priceable(d, p, q)
-    end
-    function priced_plan(p, current, q, i, can = can_price(p, q, i))
-        can || return nothing
-        (compare(d, p, current, known), i === nothing ? nothing : claimant(d, p, q, i))
-    end
-    a = around(base, Proposal[])
-    # Every proposal's trial against the starting plan, planned side by side
-    # on the threads there are: a trial is pure, and planning is most of the
-    # cover's time. Priced in order, once per key.
-    places = Places()
-    keyed = [(q, i, proposal_key(base, a, q, places)) for (q, i) in proposed]
-    firsts = Dict{ProposalKey, Proposal}()
-    foreach(((q, _, k),) -> get!(firsts, k, q), keyed)
-    clock = lap!(:cover_keys, clock)
-    planned = Dict(k => Threads.@spawn(plan_of(trial(based, Proposal[], Proposal[q]))) for (k, q) in firsts)
-    trials = Dict{ProposalKey, Union{Nothing, Plan}}(k => fetch_result(t) for (k, t) in planned)
-    # Whether each trial can be priced, by its key's first proposal as it is
-    # priced below; and what the implementations offer for the groups of
-    # those that can, found side by side as the starting plan's are (see
-    # `offer!`), as a trial is priced by the groups it differs in.
-    pricing = Dict{ProposalKey, Bool}()
-    foreach(((q, i, k),) -> haskey(pricing, k) || (pricing[k] = can_price(trials[k], q, i)), keyed)
-    offer!(d, [(trials[k], g) for k in unique(k for (_, _, k) in keyed) if pricing[k] for g in trials[k].groups])
-    clock = lap!(:cover_trials, clock)
-    search_ahead!(d, base, keyed, trials, pricing)
-    clock = lap!(:cover_search_ahead, clock)
-    ranked = Tuple{Float64, Proposal, Union{Nothing, Implementation}, ProposalKey}[]
-    for (q, i, k) in keyed
-        x = get!(() -> priced_plan(trials[k], base, q, i, pricing[k]), priced, k)
-        x === nothing || push!(ranked, (x[1].old - x[1].new, q, i, k))
-    end
-    sort!(ranked; by = r -> (-r[1], fixes(r[2])))
-    clock = lap!(:cover_pricing, clock)
-    # Each ranked proposal's edit, by which proposals alike are one class.
-    edits = Dict{ProposalKey, String}()
-    edit_keys = [get!(() -> edit_key(known, base, trials[r[4]]), edits, r[4]) for r in ranked]
-    clock = lap!(:cover_edits, clock)
-    near(q) = Set(j for v in fixes(q) for j in neighbours(base, a, v))
-    current, considered, taken, done = based, first_round, Proposal[], Set{Int}()
-    kept = Set(group_identity(base, g) for g in base.groups)
-    # Those around which an edit taken already changed a group are priced
-    # again in the current plan, by the first of them; the rest keep their
-    # price.
-    moved(m) = any(j -> !(group_identity(base, base.groups[j]) in kept), near(ranked[m][2]))
-    # The classes in order, each where its first proposal is ranked. The
-    # current plan changes only when a class is taken, and few are: the
-    # trials of the moved classes ahead are planned side by side against it,
-    # as the starting plan's are, and priced in order as they come. Those
-    # ahead of a class taken were planned against a plan no longer current,
-    # and are not used.
-    classes, first_of = Dict{Int, Vector{Int}}(), Dict{String, Int}()
-    for (m, r) in enumerate(ranked)
-        push!(get!(() -> Int[], classes, get!(first_of, edit_keys[m], m)), m)
-    end
-    order = sort!(collect(keys(classes)))
-    ahead, spawned = Dict{ProposalKey, Task}(), Task[]
-    function plan_ahead!(n)
-        c = searchsortedfirst(order, n)
-        for later in order[c:min(end, c + Threads.nthreads() - 1)]
-            part = filter(moved, classes[later])
-            isempty(part) && continue
-            q = ranked[first(part)][2]
-            key = proposal_key(current.plan, around(current.plan, taken), q, places)
-            (haskey(priced, key) || haskey(ahead, key)) && continue
-            t = let p = current, before = copy(taken)
-                Threads.@spawn plan_of(trial(p, before, Proposal[q]))
-            end
-            ahead[key] = t
-            push!(spawned, t)
-        end
-    end
-    price_ahead(q, i, key) = get!(priced, key) do
-        t = pop!(ahead, key, nothing)
-        priced_plan(t === nothing ? plan_of(trial(current, taken, Proposal[q])) : fetch_result(t), current.plan, q, i)
-    end
-    for n in eachindex(ranked)
-        n in done && continue
-        class = [m for m in n:length(ranked) if !(m in done) && edit_keys[m] == edit_keys[n]]
-        union!(done, class)
-        plan_ahead!(n)
-        was = current
-        taking = Considered[]
-        for part in (filter(!moved, class), filter(moved, class))
-            isempty(part) && continue
-            _, q, i, key = ranked[first(part)]
-            x = moved(first(part)) ? price_ahead(q, i, proposal_key(current.plan, around(current.plan, taken), q, places)) : priced[key]
-            x === nothing && continue
-            c, j = x
-            cs = [Considered(ranked[m][2], j, c, cheaper(c)) for m in part]
-            cheaper(c) ? append!(taking, cs) : append!(considered, cs)
-        end
-        isempty(taking) && continue
-        p = trial(current, taken, Proposal[c.proposal for c in taking])
-        if p === nothing
-            # Proposals alike that share values are taken one at a time, each
-            # compared with the plan as it then is; one that no longer forms
-            # a group is not compared.
-            for t in taking
-                p = trial(current, taken, Proposal[t.proposal])
-                p === nothing && continue
-                c = compare(d, p.plan, current.plan, known)
-                push!(considered, Considered(t.proposal, t.implementation, c, cheaper(c)))
-                cheaper(c) && (current = p; push!(taken, t.proposal))
-            end
-        else
-            current = p
-            append!(considered, taking)
-            append!(taken, [c.proposal for c in taking])
-        end
-        kept = Set(group_identity(current.plan, g) for g in current.plan.groups)
-        current === was || empty!(ahead)
-    end
-    # A trial planned ahead and not used is waited for, so none outlives the
-    # cover; one that failed was of a plan the cover did not price.
-    foreach(t -> try wait(t) catch end, spawned)
-    lap!(:cover_loop, clock)
-    current.plan, considered
+    start = storing(d.graph; recompute = d.pinned, ride = d.rides, forms = based.inputs.forms)
+    base = based.plan
+    Covering(d, based, start, sites(d.graph), based, Proposal[], Considered[], Set{Proposal}(), Weighed[], Dict{String, Vector{Weighed}}(),
+        Set(group_identity(base, g) for g in base.groups), Dict{ProposalKey, Union{Nothing, Tuple{Comparison, Union{Nothing, Implementation}}}}(),
+        IdDict{Plan, Tuple{Vector{GroupIdentity}, Set{GroupIdentity}}}(), Places(), IdDict{Plan, Around}(), Dict{ProposalKey, Task}(), Task[], clock)
 end
 
-# The groups by which the trials of the starting plan `base` that are priced
-# (`pricing`, by key) differ from it, searched together as the starting
-# plan's are, by a decider that measures: each stage's kernels compile side
+# The neighbourhoods of plan `p`, reached by taking `taken`.
+around(cv::Covering, p::Plan, taken) = get!(() -> Around(p, inputs(cv.d, taken).fixed), cv.arounds, p)
+
+# Whether `set` forms one group in the starting plan, or holds a pinned fold.
+function forms_one_group(cv::Covering, set)
+    isdisjoint(set, cv.d.pinned) || return true
+    try
+        # Trials run on several threads at once, and forming fills the
+        # kernels' caches as it goes: each its own, the ancestors
+        # shared. One shared had its dictionaries written at once.
+        unowned = zeros(Int, length(cv.start.stored))
+        k = Kernels(cv.start.stored, unowned, Group[], cv.based.grounds.up, Dict{Int, Set{Int}}(), Dict{Term, Vector{Int}}(), DependsWalk(length(unowned)))
+        fixed_group(cv.start.graph, cv.based.grounds.awaits, Plain(k), set)
+        true
+    catch e
+        e isa NotAGroup || rethrow()
+        false
+    end
+end
+
+# The plan `current`, reached by `taken`, with `qs` taken after them (see
+# `replanned_taking`); nothing where they cannot be taken together, or a
+# set first tried does not form one group.
+function trial(cv::Covering, current::Planned, taken, qs)
+    tally!(:trials)
+    if isempty(taken)
+        sets = inputs(cv.d, qs).fixed
+        length(sets) == 1 && !forms_one_group(cv, only(sets)) && return nothing
+    end
+    replanned_taking(current, taken, qs)
+end
+
+# A trial's plan alone, which is what is priced: how it formed is kept only
+# for the plans taken, which trials form near.
+plan_of(p) = p === nothing ? nothing : p.plan
+
+# Whether plan `p`, a trial of proposal `q` of `i`, is priced: its kind can
+# be (`priceable`), and `i`, where `q` is an implementation's, claims it.
+function can_price(cv::Covering, p, q, i)
+    p === nothing && return false
+    i === nothing || claimant(cv.d, p, q, i) !== nothing || return false
+    priceable(cv.d, p, q)
+end
+
+# The comparison of trial `p` of `q` with plan `current`, and the
+# implementation that claims its group; nothing where it is not priced.
+function priced_plan(cv::Covering, p, current, q, i, can = can_price(cv, p, q, i))
+    can || return nothing
+    (compare(cv.d, p, current, cv.known), i === nothing ? nothing : claimant(cv.d, p, q, i))
+end
+
+"""
+    weigh!(cv, at::Planned, proposed)
+
+Weigh each of `proposed`, `(proposal, implementation)` pairs found in plan
+`at`, against it, and add those priced to the cover's pending ones in order.
+Proposals alike in `at` (`proposal_key`) are planned once, the trials side
+by side on the threads there are: a trial is pure, and planning is most of
+the cover's time. What the implementations offer for the groups of the
+trials priced is found side by side too (see `offer!`), as a trial is priced
+by the groups it differs in.
+"""
+function weigh!(cv::Covering, at::Planned, proposed)
+    p = at.plan
+    a = around(cv, p, cv.taken)
+    keyed = [(q, i, proposal_key(p, a, q, cv.places)) for (q, i) in proposed]
+    firsts = Dict{ProposalKey, Proposal}()
+    foreach(((q, _, k),) -> get!(firsts, k, q), keyed)
+    cv.clock = lap!(:cover_keys, cv.clock)
+    planned = Dict(k => let before = copy(cv.taken)
+        Threads.@spawn(plan_of(trial(cv, at, before, Proposal[q])))
+    end for (k, q) in firsts)
+    trials = Dict{ProposalKey, Union{Nothing, Plan}}(k => fetch_result(t) for (k, t) in planned)
+    # Whether each trial can be priced, by its key's first proposal as it
+    # is priced below.
+    pricing = Dict{ProposalKey, Bool}()
+    foreach(((q, i, k),) -> haskey(pricing, k) || (pricing[k] = can_price(cv, trials[k], q, i)), keyed)
+    offer!(cv.d, [(trials[k], g) for k in unique(k for (_, _, k) in keyed) if pricing[k] for g in trials[k].groups])
+    cv.clock = lap!(:cover_trials, cv.clock)
+    search_ahead!(cv.d, p, keyed, trials, pricing)
+    cv.clock = lap!(:cover_search_ahead, cv.clock)
+    ranked = Tuple{Float64, Proposal, Union{Nothing, Implementation}, ProposalKey}[]
+    for (q, i, k) in keyed
+        x = get!(() -> priced_plan(cv, trials[k], p, q, i, pricing[k]), cv.priced, k)
+        x === nothing || push!(ranked, (x[1].old - x[1].new, q, i, k))
+    end
+    cv.clock = lap!(:cover_pricing, cv.clock)
+    edits = Dict{ProposalKey, String}()
+    near(q) = Set(j for v in fixes(q) for j in neighbours(p, a, v))
+    for (gain, q, i, k) in ranked
+        edit = get!(() -> edit_key(cv.known, p, trials[k]), edits, k)
+        push!(cv.pending, Weighed(gain, q, i, k, edit, [group_identity(p, p.groups[j]) for j in near(q)]))
+    end
+    # In order of gain, then of values; those weighed before first where
+    # alike.
+    sort!(cv.pending; by = w -> (-w.gain, fixes(w.proposal)))
+    empty!(cv.classes)
+    foreach(w -> push!(get!(() -> Weighed[], cv.classes, w.edit), w), cv.pending)
+    cv.clock = lap!(:cover_edits, cv.clock)
+    nothing
+end
+
+# Whether a class taken changed a group around `w` since it was weighed.
+moved(cv::Covering, w::Weighed) = any(id -> !(id in cv.kept), w.around)
+
+# The key of `w`'s proposal in the current plan.
+current_key(cv::Covering, w::Weighed) = proposal_key(cv.current.plan, around(cv, cv.current.plan, cv.taken), w.proposal, cv.places)
+
+"""
+    take_in_order!(cv)
+
+Take the pending classes in order, each where its first proposal is pending:
+those of a class whose groups around are as they were weighed keep their
+price, and those moved are priced again in the current plan, by the first
+of them. The current plan changes only when a class is taken, and few are:
+the trials of the moved classes ahead are planned side by side against it,
+and priced in order as they come. Those planned ahead of a class taken were
+planned against a plan no longer current, and are not used. After a class
+is taken, proposals are found again (see `refind!`).
+"""
+function take_in_order!(cv::Covering)
+    while !isempty(cv.pending)
+        class = pop!(cv.classes, first(cv.pending).edit)
+        plan_ahead!(cv, class)
+        filter!(w -> w.edit != first(class).edit, cv.pending)
+        was = cv.current
+        taking = Considered[]
+        for part in (filter(w -> !moved(cv, w), class), filter(w -> moved(cv, w), class))
+            isempty(part) && continue
+            w = first(part)
+            x = moved(cv, w) ? price_ahead(cv, w) : cv.priced[w.key]
+            x === nothing && continue
+            c, j = x
+            cs = [Considered(v.proposal, j, c, cheaper(c)) for v in part]
+            cheaper(c) ? append!(taking, cs) : append!(cv.considered, cs)
+        end
+        isempty(taking) && continue
+        take_class!(cv, taking)
+        cv.kept = Set(group_identity(cv.current.plan, g) for g in cv.current.plan.groups)
+        cv.current === was && continue
+        empty!(cv.ahead)
+        refind!(cv)
+    end
+end
+
+# Take the proposals of one class, `taking`, each compared cheaper: together
+# where they form a plan together, and otherwise one at a time, each
+# compared with the plan as it then is; one that no longer forms a group is
+# not compared.
+function take_class!(cv::Covering, taking)
+    p = trial(cv, cv.current, cv.taken, Proposal[c.proposal for c in taking])
+    if p === nothing
+        for t in taking
+            p = trial(cv, cv.current, cv.taken, Proposal[t.proposal])
+            p === nothing && continue
+            c = compare(cv.d, p.plan, cv.current.plan, cv.known)
+            push!(cv.considered, Considered(t.proposal, t.implementation, c, cheaper(c)))
+            cheaper(c) && (cv.current = p; push!(cv.taken, t.proposal))
+        end
+    else
+        cv.current = p
+        append!(cv.considered, taking)
+        append!(cv.taken, [c.proposal for c in taking])
+    end
+    nothing
+end
+
+# Plan side by side, against the current plan, the trial of the first moved
+# proposal of each of the classes from `class` on, as many as there are
+# threads, that is not priced or planned already.
+function plan_ahead!(cv::Covering, class)
+    upcoming = [class]
+    for w in cv.pending
+        length(upcoming) >= Threads.nthreads() && break
+        any(c -> first(c).edit == w.edit, upcoming) || push!(upcoming, cv.classes[w.edit])
+    end
+    for later in upcoming
+        k = findfirst(w -> moved(cv, w), later)
+        k === nothing && continue
+        q = later[k].proposal
+        key = current_key(cv, later[k])
+        (haskey(cv.priced, key) || haskey(cv.ahead, key)) && continue
+        t = let p = cv.current, before = copy(cv.taken)
+            Threads.@spawn plan_of(trial(cv, p, before, Proposal[q]))
+        end
+        cv.ahead[key] = t
+        push!(cv.spawned, t)
+    end
+end
+
+# The comparison of moved `w`'s trial with the current plan, by its key there.
+function price_ahead(cv::Covering, w::Weighed)
+    get!(cv.priced, current_key(cv, w)) do
+        t = pop!(cv.ahead, current_key(cv, w), nothing)
+        p = t === nothing ? plan_of(trial(cv, cv.current, cv.taken, Proposal[w.proposal])) : fetch_result(t)
+        priced_plan(cv, p, cv.current.plan, w.proposal, w.implementation)
+    end
+end
+
+"""
+    refind!(cv)
+
+The proposals of the current plan not found before, weighed in it (see
+`weigh!`). Proposals are data, so one found again in a plan an edit taken
+changed is the one found before, which keeps its weighing and is priced
+again where it moved.
+"""
+function refind!(cv::Covering)
+    found = proposals(cv.d, cv.current.plan; forms = cv.current.inputs.forms, choices = cv.choices)
+    fresh = filter(((q, _),) -> !(q in cv.proposed), found)
+    isempty(fresh) && return nothing
+    foreach(((q, _),) -> push!(cv.proposed, q), fresh)
+    weigh!(cv, cv.current, fresh)
+end
+
+# The groups by which the trials of plan `base` that are priced (`pricing`,
+# by key) differ from it, searched together as the starting plan's are, by a
+# decider that measures: each stage's kernels compile side
 # by side for every trial, rather than group by group as each trial is
 # priced. `keyed` holds each proposal with its key, `trials` each key's plan.
 function search_ahead!(d::Decider, base::Plan, keyed, trials, pricing)
@@ -619,41 +741,6 @@ function search_ahead!(d::Decider, base::Plan, keyed, trials, pricing)
     end
     search!(d, ahead)
     nothing
-end
-
-"""
-    forms_first(d, based) -> considered
-
-The cover's first round: each form of each site but the program's own (see
-`sites`) planned near the generator's plan (see `replanned`), and
-compared with the generator's plan `based` on the groups that differ, which
-are the site's. Forms alike in the generator's plan (`proposal_key`), a site
-in each of identical layers, are planned and priced once. Each site takes
-its cheapest form that is cheaper than the program's own, priced against
-the generator's plan, so the order sites are weighed in changes nothing,
-and the cover takes the rest in the plan of the forms chosen. Every form
-compared is returned, taken or not.
-"""
-function forms_first(d::Decider, based::Planned)
-    choices = sites(d.graph)
-    isempty(choices) && return Considered[]
-    base = based.plan
-    a = Around(base, Vector{Int}[])
-    places = Places()
-    keyed = [(q, proposal_key(base, a, q, places)) for q in choices]
-    firsts = Dict{ProposalKey, Proposal}()
-    foreach(((q, k),) -> get!(firsts, k, q), keyed)
-    planned = Dict(k => Threads.@spawn(replanned(based, change(q)).plan) for (k, q) in firsts)
-    tally!(:trials, length(planned))
-    known = IdDict{Plan, Tuple{Vector{GroupIdentity}, Set{GroupIdentity}}}()
-    compared = Dict(k => compare(d, fetch_result(t), base, known) for (k, t) in planned)
-    # Each site's form of the largest gain, where one gains.
-    best = Dict{Int, Tuple{Float64, Choose}}()
-    for (q, k) in keyed
-        gain = compared[k].old - compared[k].new
-        gain > first(get(best, q.site, (0.0, q))) && (best[q.site] = (gain, q))
-    end
-    [Considered(q, nothing, compared[k], haskey(best, q.site) && last(best[q.site]) == q) for (q, k) in keyed]
 end
 
 each_value_fixed_once(proposals) = allunique(Iterators.flatten(fixes(x) for x in proposals))
