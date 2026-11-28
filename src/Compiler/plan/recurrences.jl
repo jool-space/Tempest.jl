@@ -18,11 +18,12 @@ end
 # each step reading both, and two states assigned at once,
 # `s1, s2 = f(s2), g(s1)`, though neither state's value is carried from one
 # that reads it.
-function recurrences(graph)
+# `up`, the graph's ancestors (see `ancestors`), where they are known.
+function recurrences(graph, up = nothing)
     carried = [(c, f) for (c, f) in carried_pairs(graph) if f > c]
     cycles = [recurrence_cycle(graph, [c], [f]) for (c, f) in carried]
     length(carried) <= 1 && return Cycle[Cycle(graph, [c], [f], cycle) for ((c, f), cycle) in zip(carried, cycles)]
-    up = ancestors(graph)
+    up === nothing && (up = ancestors(graph))
     # Which states each state's value is carried from reads, through others.
     n = length(carried)
     reach = [[up[f][c] for (c, _) in carried] for (_, f) in carried]

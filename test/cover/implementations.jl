@@ -12,8 +12,8 @@
 # (the product and a sum over its result) does not form a group.
 struct HostProducts <: C.Implementation end
 lone_product(g) = g.kind === :reduction && all(in(g.reductions), C.members(g)) && C.product_axes(g) !== nothing
-C.candidates(::HostProducts, ::T.CPUTarget, p) = [C.grow(p.graph, r, set -> length(set) <= 1)
-    for g in map(g -> C.group_view(p, g), p.groups) if g.kind === :reduction && C.product_axes(g) !== nothing for r in g.reductions]
+C.candidates(::HostProducts, ::T.CPUTarget, p, groups) = [C.grow(p.graph, r, set -> length(set) <= 1)
+    for g in C.group_views(p, groups) if g.kind === :reduction && C.product_axes(g) !== nothing for r in g.reductions]
 C.claims(::HostProducts, ::T.CPUTarget, g) = lone_product(g) ? [:host] : []
 C.estimate(::HostProducts, claim, target, g) = [C.Work(0.0)]
 C.build_claim(::HostProducts, claim, target, g, buffers, _) = g.reference(target, buffers)
@@ -49,7 +49,7 @@ struct SharingLaunch
 end
 (l::SharingLaunch)() = l.launch()
 const SHARED = Ref(0)
-C.candidates(::SharingProducts, target::T.CPUTarget, p) = C.candidates(HostProducts(), target, p)
+C.candidates(::SharingProducts, target::T.CPUTarget, p, groups) = C.candidates(HostProducts(), target, p, groups)
 C.claims(::SharingProducts, target::T.CPUTarget, g) = C.claims(HostProducts(), target, g)
 C.estimate(::SharingProducts, claim, target, g) = [C.Work(0.0)]
 C.resources(::SharingProducts, ::T.CPUTarget) = Shared(SHARED[] += 1)

@@ -321,8 +321,10 @@ riding_sums(p::Plan) = [r for (r, _, how) in rides(p) if folded(how)]
 
 # Each value of `plan` that could ride the steps of one of its recurrences,
 # with the values the steps would compute for it, which nothing else reads,
-# and how it meets the steps, where it is offered (see `offered`).
-function rides(p::Plan)
+# and how it meets the steps, where it is offered (see `offered`); of the
+# values `among` holds alone, where given. Whether a value rides reads the
+# graph, the recurrence's group, and the value's own owner and storage.
+function rides(p::Plan, among = trues(length(p.graph.values)))
     graph = p.graph
     values = graph.values
     live = planned_live(p)
@@ -334,6 +336,8 @@ function rides(p::Plan)
     stepping = sort!([k for (k, g) in enumerate(p.groups) if g.kind isa RecurrenceKind]; by = k -> first(p.groups[k].kind.recurring.cycle.states))
     for k in stepping
         recurrence = p.groups[k].kind.recurring.cycle
+        after = (maximum(recurrence.from) + 1):length(values)
+        any(r -> among[r], after) || continue
         reaching = reaching_from(graph, recurrence.values, users, feeds)
         # What a value reads between it and the cycle only it reads: a value
         # one of whose operands a later one reads too rides nothing, as each
@@ -341,8 +345,8 @@ function rides(p::Plan)
         (; inside, reaches, users) = reaching
         apart(r) = all(o -> all(x -> !reaches[x] || x in inside || all(u -> u <= r || !live[u], users[x]), read_values(o)),
             operands(values[r].definition))
-        for r in (maximum(recurrence.from) + 1):length(values)
-            p.owner[r] != k && !(r in taken) && reaches[r] && apart(r) || continue
+        for r in after
+            among[r] && p.owner[r] != k && !(r in taken) && reaches[r] && apart(r) || continue
             rider = riding(graph, live, recurrence, r, reaching)
             rider !== nothing && offered(rider.how, p, r) || continue
             push!(found, (r, rider.between, rider.how))

@@ -825,9 +825,9 @@ recomputing_fits(c) = all(m -> terms_expressible(c, (c.g.terms[m],); stats = tru
 # stream as one kernel while one fold among them, a product by a constant, is
 # not one; and one product's kernel steps each of its sums in every block, so
 # products that share nothing gain nothing there and hold many sums at once.
-function candidates(::cuTileGenerator, target::CUDATarget, p::Plan)
+function candidates(::cuTileGenerator, target::CUDATarget, p::Plan, groups)
     found = []
-    for g in group_views(p)
+    for g in group_views(p, groups)
         g.kind === :reduction && product_axes(g) === nothing || continue
         alike = Dict{Any, Vector{Int}}()
         for r in g.reductions

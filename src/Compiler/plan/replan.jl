@@ -38,20 +38,27 @@ each kernel whose forming read nothing that differs is taken as `p` formed
 it, and the rest form again (see `Replay`). Crosschecking (see
 `crosschecking`), it is compared with the plan formed whole, and where they
 differ it throws, naming the first kernel that differs and what forming it
-whole read that the kernel taken had not. A change of the forms computed is
-planned whole: what forming shares (`Grounds`), the values that run and
-read each, is of one resolution of the graph's sites.
+whole read that the kernel taken had not. A change of the forms computed
+changes what forming shares (`Grounds`), the values that run and read each,
+of one resolution of the graph's sites: those of the new forms are found
+from `p`'s, and a kernel that read a value they redefine forms again (see
+`redefined`).
 """
 function replanned(p::Planned, change::Inputs)
     i = merge(p.inputs, change)
-    i.forms == p.inputs.forms || return Planned(p.grounds.source, i)
     tally!(:plans)
     s = storing(p.grounds.source; i.recompute, i.store, i.ride, i.forms)
-    plan, first, second = passes(p.grounds, s, i, Recording, p)
-    q = Planned(plan, i, p.grounds, first, second)
+    # A result copied in one resolution and read as it is in another numbers
+    # the two graphs apart, and nothing formed in one is of the other.
+    length(s.graph.values) == length(p.grounds.graph.values) || return Planned(p.grounds.source, i)
+    grounds = i.forms == p.inputs.forms ? p.grounds : Grounds(p.grounds, s)
+    plan, first, second = passes(grounds, s, i, Recording, p)
+    q = Planned(plan, i, grounds, first, second)
     if crosschecking()
-        whole, grouped, regrouped = passes(p.grounds, s, i, Recording)
-        agree(q, Planned(whole, i, p.grounds, grouped, regrouped), p)
+        whole = grounds === p.grounds ? grounds : Grounds(p.grounds.source, s)
+        grounds.up == whole.up || error("the ancestors of a change of forms, found near those of the plan before, differ from those found whole")
+        plan_whole, grouped, regrouped = passes(whole, s, i, Recording)
+        agree(q, Planned(plan_whole, i, whole, grouped, regrouped), p)
     end
     q
 end
@@ -60,7 +67,8 @@ end
 A grouping pass formed near the same pass of a plan before, as `formation`
 takes it (see `taken`, `grew!` and `passed!`): the graph, that pass's
 formation (`before`), the sets fixed and the sums riding here, and what differs from
-it as the kernels form. The values whose storage differs (`restored`); the
+it as the kernels form. The values whose storage differs (`restored`), and
+that forming reads otherwise, the sites in other forms (`redefined`); the
 members of the kernels formed so far there and not here (`lost`), and here
 and not there (`gained`); all of them (`changed`, and in order `changes`);
 and the members and reads of each kernel formed here unlike there
@@ -73,6 +81,7 @@ struct Replay
     riders::Dict{Int, Vector{Pair{Int, Meeting}}}
     up::Vector{BitVector}
     restored::BitVector
+    redefined::BitVector
     lost::BitVector
     gained::BitVector
     changed::BitVector
@@ -80,11 +89,13 @@ struct Replay
     reformed::Vector{Tuple{Vector{Int}, Set{Int}}}
 end
 
-function replay(p::Planned, pass, stored, fixed, riders)
+function replay(p::Planned, grounds::Grounds, pass, stored, fixed, riders)
     before = pass == 1 ? p.first : p.second
     n = length(stored)
     restored = BitVector(stored .!= before.stored)
-    r = Replay(p.grounds.graph, before, fixed, riders, p.grounds.up, restored, falses(n), falses(n), copy(restored), findall(restored),
+    redefined_here = redefined(p.grounds, grounds)
+    changed = restored .| redefined_here
+    r = Replay(grounds.graph, before, fixed, riders, grounds.up, restored, redefined_here, falses(n), falses(n), changed, findall(changed),
         Tuple{Vector{Int}, Set{Int}}[])
     # A set fixed there and not here takes its kernel away.
     for k in (length(fixed) + 1):length(before.fixed)
@@ -150,7 +161,8 @@ end
 Whether forming `f` here, through context `cx`, reads what it read there.
 Whether a kernel owns each value it looked at that of, and whether each
 value it looked at that of is stored, are as they were where nothing
-differs of them. Each walk of what depends on the group (see `Walk`) finds
+differs of them; what it read of a value's definition, and of what reads it,
+is as it was where no value it holds, looked at or loads is redefined. Each walk of what depends on the group (see `Walk`) finds
 what it found: one that found a dependence on a value it was asked about
 finds it again, whatever kernels formed; one that found none finds none
 where each kernel formed otherwise here, owning a value it covered, reads
@@ -162,6 +174,10 @@ doubt is asked again, of the kernels formed here.
 function unchanged(r::Replay, f::Formed, cx)
     any(v -> r.lost[v] != r.gained[v], f.owners) && return false
     any(v -> r.restored[v], f.stores) && return false
+    # What forming read of a value defined, running or read otherwise here:
+    # its members' definitions and readers, what it looked at, what it loads.
+    redefined(v) = r.redefined[v]
+    (any(redefined, members(f.group)) || any(redefined, f.stores) || any(redefined, f.owners) || any(redefined, f.reads)) && return false
     start = 1
     for w in f.walks
         roots = view(f.roots, start:w.stop)

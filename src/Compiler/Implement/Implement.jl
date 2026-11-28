@@ -179,15 +179,18 @@ runs on `buffer`.
 function repoint! end
 
 """
-    candidates(implementation, target, plan) -> Vector
+    candidates(implementation, target, plan, groups) -> Vector
 
-What the implementation proposes in place of the generator's groups: sets of
-values to realize as one group each, grown from anchors in `plan` (a product)
-and accepted by the implementation, or several such sets, each a group of
-its own, proposed as one. None by default. Proposals read the compiler's
-plan, its groups through `Tempest.Compiler.group_views`.
+What the implementation proposes in place of the groups `groups` of `plan`,
+by their indices among its groups: sets of values to realize as one group
+each, grown from anchors in those groups (a product) and accepted by the
+implementation, or several such sets, each a group of its own, proposed as
+one. What it proposes of a group reads that group alone, its view through
+`Tempest.Compiler.group_views(plan, groups)`: the cover asks of every group
+of the plan it starts from, and after each edit it takes, of the groups the
+edit made or reshaped and their neighbours alone. None by default.
 """
-candidates(::Implementation, target, plan) = Vector{Int}[]
+candidates(::Implementation, target, plan, groups) = Vector{Int}[]
 
 "A claim's name in the tuning record, without value numbers."
 record_name(implementation::Implementation, claim) = string(nameof(typeof(implementation)), " ", claim)

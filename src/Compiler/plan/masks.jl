@@ -21,6 +21,28 @@ such value.
 """
 masked(graph::IndexGraph, v) = @lock graph.masks get!(() -> masked_of(graph, v), graph.masks[].of, v)
 
+# Into `graph`'s masks, what `before`, a graph of as many values, found of
+# each value `again` does not hold, its definition and all it reads alike in
+# the two (see `defined_below`): its mask, and what the walks under masks
+# found of it read at an index, by which a walk from a value below goes no
+# further. Where a value is observed is found of its readers, and found
+# again whole.
+function masks_inherited!(graph::IndexGraph, before::IndexGraph, again)
+    alike(v::Int) = !again[v]
+    alike(k::Key) = alike(first(k.parts))
+    inherit!(into, from) = foreach(((k, x),) -> alike(k) && get!(into, k, x), from)
+    there = @lock before.masks (; of = copy(before.masks[].of), walks = copy(before.masks[].walks), found = copy(before.masks[].found),
+        known = copy(before.masks[].known))
+    @lock graph.masks begin
+        here = graph.masks[]
+        inherit!(here.of, there.of)
+        inherit!(here.walks, there.walks)
+        inherit!(here.found, there.found)
+        inherit!(here.known, there.known)
+    end
+    nothing
+end
+
 """
     mask_reads(graph, v) -> Vector{Int}
 
