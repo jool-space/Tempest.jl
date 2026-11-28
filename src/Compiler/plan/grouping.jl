@@ -110,23 +110,16 @@ function is_key(a::Indirect, key, axes, values, extents)
 end
 
 """
-What a key's region holds of a value of it: the axes of its own domain that
-are the pairs, in the pairs' order, and whether it gathers, reading a value
-outside the region at an index that varies with the pairs other than
-through the key.
-"""
-struct Member
-    pairs::Vector{Int}
-    gathers::Bool
-end
-
-"""
-A key's region (see `key_regions`): its members by value, and its exits,
-the members something outside the region reads.
+A key's region (see `key_regions`): its members by value, each with the axes
+of its own domain that are the pairs, in the pairs' order; its exits, the
+members something outside the region reads; and the keys it can hold,
+`lo:hi`, as the reads of its products bound them.
 """
 struct KeyRegion
     key::PairKey
-    members::Dict{Int, Member}
+    lo::Int
+    hi::Int
+    members::Dict{Int, Vector{Int}}
     exits::Vector{Int}
 end
 
@@ -136,19 +129,19 @@ end
 reading_extents(v::Value) = v.definition isa Reduction ? v.definition.iteration : v.dims
 own_axes(v::Value) = v.definition isa Reduction ? [a for a in eachindex(v.definition.iteration) if !(a in v.definition.reduced)] : collect(eachindex(v.dims))
 
-# Value `id` as a member of `key`'s region given the members before it: the
-# axes of its reading domain that are the pairs, from its reads through the
-# key and of members, which agree; nothing where it is not one.
-function membership(graph, id, key, members)
+# The axes of value `id`'s reading domain that carry `key`'s pairs, from its
+# reads through the key and of values that carry them (`carriers`), which
+# agree; nothing where it carries none, and for a fold that reduces one.
+function carried_pairs(graph, id, key, carriers)
     v = graph.values[id]
     v.definition isa Union{Pointwise, Reduction} || return nothing
     extents = reading_extents(v)
     pairs = nothing
     agree(found) = pairs === nothing ? (pairs = found; true) : pairs == found
     for o in operands(v.definition)
-        if o isa Read && haskey(members, o.value)
+        if o isa Read && haskey(carriers, o.value)
             found = Int[]
-            for p in members[o.value].pairs
+            for p in carriers[o.value]
                 e = o.index[p]
                 e.constant == 0 && length(e.terms) == 1 && e.terms[1].first isa Var && e.terms[1].second == 1 || return nothing
                 n = e.terms[1].first.n
@@ -165,29 +158,70 @@ function membership(graph, id, key, members)
     pairs === nothing && return nothing
     allunique(pairs) || return nothing
     v.definition isa Reduction && any(in(v.definition.reduced), pairs) && return nothing
-    gathers = any(operands(v.definition)) do o
-        o isa Read && haskey(members, o.value) && return false
-        any(e -> mentions_apart(e, pairs, key, graph.values, extents), operand_expressions(o))
+    pairs
+end
+
+# The reads fold `id` makes, through the maps among `carriers` its operand
+# reads, of a tile through `key`: of a value outside them, at an index over
+# the fold's iteration that holds the key at the fold's pairs and otherwise
+# mentions no pair, an axis it reduces and one it keeps. Each as the value
+# read and that index.
+function tile_reads(graph, id, key, carriers)
+    v = graph.values[id]
+    d = Domain(v.definition.iteration)
+    pairs = own_axes(v)[carriers[id]]
+    kept = setdiff(own_axes(v), pairs)
+    found = Tuple{Int, Vector{Affine}}[]
+    seen = Set{Tuple{Int, Vector{Affine}}}()
+    function walk(o::Read, index)
+        (o.value, index) in seen && return
+        push!(seen, (o.value, index))
+        u = graph.values[o.value]
+        if haskey(carriers, o.value) && u.definition isa Pointwise
+            for r in reads(u.definition)
+                walk(r, [substitute(e, Tuple(index), d) for e in r.index])
+            end
+        elseif !haskey(carriers, o.value)
+            keyed = any(e -> any(a -> is_key(a, key, pairs, graph.values, d.extents), gathers!(Indirect[], e)), index)
+            keyed && !any(e -> mentions_apart(e, pairs, key, graph.values, d.extents), index) &&
+                any(e -> any(n -> mentions(e, n), v.definition.reduced), index) && any(e -> any(n -> mentions(e, n), kept), index) &&
+                push!(found, (o.value, index))
+        end
     end
-    own = own_axes(v)
-    Member([findfirst(==(n), own) for n in pairs], gathers)
+    walk(v.definition.operand, collect(Affine, v.definition.operand.index))
+    found
+end
+
+# The keys a read of `graph` through `key` at `pairs` can hold: an index
+# expression that is the key and a constant reads within its value's axis.
+function key_bounds(graph, reads, key, pairs, extents, lo, hi)
+    for (value, index) in reads, (p, e) in enumerate(index)
+        length(e.terms) == 1 && e.terms[1].second == 1 && e.terms[1].first isa Indirect &&
+            is_key(e.terms[1].first, key, pairs, graph.values, extents) || continue
+        lo = max(lo, -e.constant)
+        hi = min(hi, graph.values[value].dims[p] - 1 - e.constant)
+    end
+    lo, hi
 end
 
 """
     key_regions(graph) -> Vector{KeyRegion}
 
-Each key of `graph` that a product reads a shared operand through, and the
-values it carries: a map or fold is a member where it reads through the key
-or reads members at their pairs, all its reads agreeing on which of its axes
-are the pairs, and a fold reduces none of them. A member that gathers
-another value by the pairs is a product's operand, which in slot order is
-read once per slot: it is one only where it leads, through members, to a
-fold among them, so that the slot order is kept through maps after a
-product only where they read nothing else that varies with the pairs; a map
-that does reads the products' results back at the pairs instead, as
-gathering its other operand by slot is the gather undone. A region is
-offered only where it holds a fold and a read through the key whose index
-mentions no pair otherwise, so that a block reads one tile of it. A
+Each key of `graph` that a product reads a tile through, and the values that
+carry its pairs to the products: a map or fold carries them where it reads
+through the key or reads values that carry them at their pairs, all its reads
+agreeing on which of its axes are the pairs, and a fold reduces none of them.
+A product of the key is a fold that reads, through maps that carry the pairs,
+a tile through the key: an operand whose index otherwise mentions an axis it
+reduces and one it keeps, and no pair, as an expert's matrix is read for
+each (choice, token) pair. Slotted by key, a block of pairs reads the tile
+once; a slice that varies along the reduced axes alone is a vector per pair,
+which the product's tiles along its kept axes already share in the gathered
+form. A region's members are the values that carry the pairs and lead,
+through such values, to a product: so the slot order is kept through the maps
+between two products of a key, and undone where the last's results are read
+by what reads them otherwise. Its keys lie within what the products' reads
+of the tile bound them to, as a gather reads within its value. A
 recurrence's values carry no key, and a value carries one key, the first.
 """
 function key_regions(graph::IndexGraph)
@@ -207,50 +241,35 @@ function key_regions(graph::IndexGraph)
     results = Set(r for o in graph.results for r in read_values(o))
     regions = KeyRegion[]
     for key in found
-        members = key_members(graph, key, claimed, users)
-        any(id -> values[id].definition isa Reduction, keys(members)) || continue
-        shares_operand(graph, key, members) || continue
+        carriers = Dict{Int, Vector{Int}}()
+        for id in (key.value + 1):length(values)
+            claimed[id] && continue
+            pairs = carried_pairs(graph, id, key, carriers)
+            pairs === nothing && continue
+            own = own_axes(values[id])
+            carriers[id] = [findfirst(==(n), own) for n in pairs]
+        end
+        lo, hi = key.lo, key.hi
+        products = Int[]
+        for (id, pairs) in carriers
+            values[id].definition isa Reduction || continue
+            tiles = tile_reads(graph, id, key, carriers)
+            isempty(tiles) && continue
+            push!(products, id)
+            lo, hi = key_bounds(graph, tiles, key, own_axes(values[id])[pairs], values[id].definition.iteration, lo, hi)
+        end
+        # A key of one value leaves nothing to bucket.
+        (isempty(products) || lo >= hi) && continue
+        leads = Set(products)
+        for id in sort!(collect(keys(carriers)); rev = true)
+            any(in(leads), users[id]) && push!(leads, id)
+        end
+        members = Dict(id => carriers[id] for id in leads)
         exits = sort!([id for id in keys(members) if id in results || any(u -> !haskey(members, u), users[id])])
         foreach(id -> claimed[id] = true, keys(members))
-        push!(regions, KeyRegion(key, members, exits))
+        push!(regions, KeyRegion(key, lo, hi, members, exits))
     end
     regions
-end
-
-function key_members(graph, key, claimed, users)
-    left = copy(claimed)
-    while true
-        members = Dict{Int, Member}()
-        for id in eachindex(graph.values)
-            left[id] && continue
-            m = membership(graph, id, key, members)
-            m === nothing || (members[id] = m)
-        end
-        leads = Set{Int}()
-        for id in sort!(collect(keys(members)); rev = true)
-            (graph.values[id].definition isa Reduction || any(in(leads), users[id])) && push!(leads, id)
-        end
-        dropped = [id for (id, m) in members if m.gathers && !(id in leads)]
-        isempty(dropped) && return members
-        foreach(id -> left[id] = true, dropped)
-    end
-end
-
-# Whether a member reads a value outside the region through the key at an
-# index that mentions no pair otherwise: what a block of slots reads once.
-function shares_operand(graph, key, members)
-    any(members) do (id, m)
-        v = graph.values[id]
-        extents = reading_extents(v)
-        pairs = own_axes(v)[m.pairs]
-        any(operands(v.definition)) do o
-            o isa Read && !haskey(members, o.value) || return false
-            found = Indirect[]
-            foreach(e -> gathers!(found, e), o.index)
-            any(a -> is_key(a, key, pairs, graph.values, extents), found) &&
-                !any(e -> mentions_apart(e, pairs, key, graph.values, extents), o.index)
-        end
-    end
 end
 
 function regions_of(law::GroupedByKey, graph)
@@ -290,7 +309,8 @@ end
 # whole blocks, at most `bm - 1` slots each, and at most `min(P, R)` are.
 function Grouped(b::Builder, graph::IndexGraph, region::KeyRegion, bm::Int)
     key = region.key
-    P, R = prod(key.dims), key.hi - key.lo + 1
+    lo, hi = region.lo, region.hi
+    P, R = prod(key.dims), hi - lo + 1
     blocks = cld(P + min(P, R) * (bm - 1), bm)
     S = blocks * bm
     over_pairs = Domain((P,))
@@ -299,9 +319,9 @@ function Grouped(b::Builder, graph::IndexGraph, region::KeyRegion, bm::Int)
     strides = cumprod([1; key.dims[1:(end - 1)]])
     coordinate(lin, j, d) = fmod(fdiv(lin, strides[j], d), key.dims[j], d)
     key_at(lin, d) = normalize(0, (Indirect(b.ids[key.value], Tuple(substitute(e, Tuple(coordinate(lin, j, d) for j in eachindex(key.dims)), d) for e in key.index),
-        key.lo, key.hi) => 1,), d)
+        lo, hi) => 1,), d)
     over_hits = Domain((P, R))
-    equal = add!(b, Pointwise(==, (IndexOperand(key_at(var(1), over_hits), Int32), IndexOperand(add(var(2), key.lo, over_hits), Int32))), (P, R), Bool)
+    equal = add!(b, Pointwise(==, (IndexOperand(key_at(var(1), over_hits), Int32), IndexOperand(add(var(2), lo, over_hits), Int32))), (P, R), Bool)
     hits = add!(b, Pointwise(Int32, (Read(equal, whole(2)),)), (P, R), Int32)
     counts = add!(b, Reduction(SumFold(), Read(hits, whole(2)), (P, R), (1,)), (R,), Int32)
     held = add!(b, Pointwise(cld, (Read(counts, whole(1)), Literal(Int32(bm)))), (R,), Int32)
@@ -309,7 +329,7 @@ function Grouped(b::Builder, graph::IndexGraph, region::KeyRegion, bm::Int)
     starts = add!(b, Scan(SumFold(), Read(padded, whole(1)), (1,), false, true), (R,), Int32)
     ends = add!(b, Scan(SumFold(), Read(padded, whole(1)), (1,), false, false), (R,), Int32)
     within = add!(b, Scan(SumFold(), Read(hits, whole(2)), (1,), false, false), (P, R), Int32)
-    offset = add(key_at(var(1), over_pairs), -key.lo, over_pairs)
+    offset = add(key_at(var(1), over_pairs), -lo, over_pairs)
     slot = add!(b, Pointwise(+, (Read(starts, (offset,)), Read(within, (var(1), offset)))), (P,), Int32)
     slot_of = add(normalize(0, (Indirect(slot, (var(1),), 1, S) => 1,), over_pairs), -1, over_pairs)
     pair_of = add!(b, Keyed(Overwrite(), IndexOperand(add(var(1), 1, over_pairs), Int32), (P,), (slot_of,), Literal(Int32(0))), (S,), Int32)
@@ -347,23 +367,22 @@ end
 function grouped_value!(g::Grouped, id)
     haskey(g.values, id) && return g.values[id]
     v = g.graph.values[id]
-    m = g.region.members[id]
     for o in operands(v.definition)
         o isa Read && haskey(g.region.members, o.value) && grouped_value!(g, o.value)
     end
     extents = reading_extents(v)
-    pairs = own_axes(v)[m.pairs]
+    pairs = own_axes(v)[g.region.members[id]]
     dims, at, m = slot_axes(extents, pairs, g)
     d = Domain(dims)
     lin = add(normalize(0, (Indirect(g.pair, (add(var(m), mul(var(m + 1), g.bm, d), d),), 1, prod(g.region.key.dims)) => 1,), d), -1, d)
     strides = cumprod([1; g.region.key.dims[1:(end - 1)]])
     arguments = Tuple(a in pairs ? fmod(fdiv(lin, strides[findfirst(==(a), pairs)], d), extents[a], d) : var(at[a]) for a in eachindex(extents))
-    block_key = add(normalize(0, (Indirect(g.block_key, (var(m + 1),), 0, g.region.key.hi - g.region.key.lo) => 1,), d), g.region.key.lo, d)
+    block_key = add(normalize(0, (Indirect(g.block_key, (var(m + 1),), 0, g.region.hi - g.region.lo) => 1,), d), g.region.lo, d)
     expression(e) = in_slots(e, arguments, block_key, g, pairs, extents, d)
     function operand(o)
         if o isa Read && haskey(g.region.members, o.value)
             u = g.graph.values[o.value]
-            upairs = g.region.members[o.value].pairs
+            upairs = g.region.members[o.value]
             index = Affine[]
             for (p, e) in enumerate(o.index)
                 p in upairs || push!(index, expression(e))
@@ -413,7 +432,7 @@ end
 function read_back!(g::Grouped, id)
     grouped = grouped_value!(g, id)
     v = g.graph.values[id]
-    pairs = g.region.members[id].pairs
+    pairs = g.region.members[id]
     d = Domain(v.dims)
     strides = cumprod([1; g.region.key.dims[1:(end - 1)]])
     lin = constant(0)

@@ -782,6 +782,33 @@ function contract!(b)
     emit!(b, dim.(lo), "C.contract($(a.name), $w, $(tup(1:r)), $(tup(lb)), $(tup(lo)))"; tied = a.tied)
 end
 
+# A contraction whose weight is read through a key the case computes: each
+# (choice, token) pair's slice of a weight of `E` slices, chosen by an index
+# argument, applied to the token, as a mixture of experts applies its experts;
+# spelled by an index, a view, a loop over the choices, or a batched product
+# of the slices gathered by pair (see `GroupedByKey`).
+function keyed_product!(b)
+    a = pick(b, v -> length(v.dims) == 2)
+    a === nothing && return false
+    Dd, Tt = a.dims
+    k = extent!(b, "K", 8)
+    e = extent!(b, "E", 8)
+    m = extent!(b, "M", LIMIT ÷ (elements(b, [Dd, Tt]) * measure(k, b.extents)))
+    # An argument, never a global: an array the program holds as a constant
+    # is indexed by Base, which cannot index by a traced key.
+    push!(b.args, Arg("W$(count(a -> startswith(a.name, "W"), b.args) + 1)", [Dd, m, e]; scale = 1 / sqrt(max(1, measure(Dd, b.extents)))))
+    w = b.args[end].name
+    idx = index!(b, [k, Tt], :index, e)
+    x = a.name
+    spelled = rand(b.rng, [
+        "dropdims(sum($w[:, :, $idx] .* reshape($x, $(D(Dd)), 1, 1, $(D(Tt))); dims = 1); dims = 1)",
+        "dropdims(sum(view($w, :, :, $idx) .* reshape($x, $(D(Dd)), 1, 1, $(D(Tt))); dims = 1); dims = 1)",
+        "stack([dropdims(sum($w[:, :, $idx[j, :]] .* reshape($x, $(D(Dd)), 1, $(D(Tt))); dims = 1); dims = 1) for j in 1:$(D(k))]; dims = 2)",
+        "reshape(C.contract($x[:, (0:($(D(k)) * $(D(Tt)) - 1)) .÷ $(D(k)) .+ 1], $w[:, :, vec($idx)], (1, 2), (1, 3, 2), (3, 2)), $(D(m)), $(D(k)), $(D(Tt)))",
+    ])
+    emit!(b, [m, k, Tt], spelled; tied = true)
+end
+
 # ---- the cases
 
 # The first vocabulary: index arrays in Int32, positions in Int, and floats
@@ -808,12 +835,15 @@ const SECOND = Vocabulary(
     (rng, kind, n) -> rand(rng, integers(n)),
 )
 
+# The third adds contractions whose weight is read through a computed key.
+const THIRD = Vocabulary(mergewith(vcat, SECOND.families, Dict(:product => [keyed_product!])), SECOND.integer)
+
 # The vocabularies the generator has had, each from the first seed that draws
 # from it. A seed names one program for good: results, fingerprints, shrunk
 # cases and found.jl keep it by seed alone, so a vocabulary once drawn from
 # never changes, and new statements come as a vocabulary on seeds of their
 # own.
-const EDITIONS = [typemin(Int) => FIRST, 1_000_000 => SECOND]
+const EDITIONS = [typemin(Int) => FIRST, 1_000_000 => SECOND, 2_000_000 => THIRD]
 
 vocabulary(seed) = last(EDITIONS[findlast(e -> first(e) <= seed, EDITIONS)])
 

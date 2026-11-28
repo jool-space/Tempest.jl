@@ -92,11 +92,14 @@ function numbered_sites!(graph::IndexGraph, applied)
     for (a, (site, own)) in enumerate(applied), w in (own + 1):(site - 1), o in operands(values[w].definition), r in read_values(o)
         made[r] == 0 || made[r] == a || (parent[root(made[r])] = root(a))
     end
+    # Numbered after the sites the graph held before, which laws applied
+    # earlier gave it.
+    held = maximum((v.definition.site for v in values if v.definition isa OneOf && !(v.definition.site == 0)); init = 0)
     numbers = Dict{Int, Int}()
     for (a, (site, _)) in enumerate(applied)
         v = values[site]
         d = v.definition
-        values[site] = Value(OneOf(get!(numbers, root(a), length(numbers) + 1), d.law, d.forms), v.dims, v.eltype, v.scalar)
+        values[site] = Value(OneOf(held + get!(numbers, root(a), length(numbers) + 1), d.law, d.forms), v.dims, v.eltype, v.scalar)
     end
     shapes = Dict{Int, Tuple{String, Int}}()
     for v in values
