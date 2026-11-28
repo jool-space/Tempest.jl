@@ -16,14 +16,33 @@ relative fold's law is another (`IR.Law`).
 abstract type FormLaw end
 
 """
-    forms!(law, b::Builder, graph, id) -> Vector{Read} or nothing
+    applied(law, graph) -> law applied
 
-The forms other than the program's own that `law` gives value `id` of
-`graph`, their values added to `b`, which rebuilds the graph and holds the
-new id of each value before `id` (`b.ids`): each a value of `id`'s extents
-and element type, read whole. Nothing where the law gives `id` none.
+`law` as it applies to `graph`, before `with_forms` asks it of any value:
+what it finds of the graph as a whole, and what the values it adds share
+as one graph is rebuilt, are its own. A law that needs nothing is itself.
+"""
+applied(law::FormLaw, graph) = law
+
+"""
+    forms!(law applied, b::Builder, graph, id) -> Vector{Read} or nothing
+
+The forms other than the program's own that a law applied to `graph` (see
+`applied`) gives value `id`, their values added to `b`, which rebuilds the
+graph and holds the new id of each value before `id` (`b.ids`): each a
+value of `id`'s extents and element type, read whole. Nothing where the law
+gives `id` none.
 """
 function forms! end
+
+"""
+    rounds_as_program(law) -> Bool
+
+Whether every form `law` gives rounds as the program's own: then a target
+of any numerics admits it (see `form_laws`); otherwise only one that permits
+rewrites that change rounding.
+"""
+rounds_as_program(::FormLaw) = false
 
 # A law by its name, as a site and its proposals name it.
 law_name(law::FormLaw) = string(nameof(typeof(law)))
@@ -45,27 +64,30 @@ function with_forms(graph::IndexGraph, laws)
     isempty(laws) && return graph
     # Each site value, and the program's own value of it: the values between
     # are its other forms'.
-    applied = Pair{Int, Int}[]
+    each = [applied(law, graph) for law in laws]
+    sites = Pair{Int, Int}[]
     rebuilt, _ = rebuild(graph) do b, id
         v = graph.values[id]
         own = add!(b, remap(v.definition, b.ids), v.dims, v.eltype, v.scalar)
         v.definition isa Carried && return own
         whole = identity_index(v.dims)
-        for law in laws
-            forms = forms!(law, b, graph, id)
+        for (law, on) in zip(laws, each)
+            forms = forms!(on, b, graph, id)
             forms === nothing && continue
             all(o -> o.index == whole && (b.values[o.value].dims, b.values[o.value].eltype) == (v.dims, v.eltype), forms) ||
                 throw(ArgumentError("a form of $(law_name(law)) is not a value of the extents $(v.dims) and type $(v.eltype) read whole"))
             site = add!(b, OneOf(0, law_name(law), [Read(own, whole); forms]), v.dims, v.eltype, v.scalar)
-            push!(applied, site => own)
+            push!(sites, site => own)
             return site
         end
         own
     end
+    # A graph no law gives forms is the program's, numbered as it was.
+    isempty(sites) && return graph
     # A rewrite's note on a value is on the program's own form of it.
-    owns = Dict(applied)
+    owns = Dict(sites)
     map!(((v, note),) -> get(owns, v, v) => note, rebuilt.rewrites, rebuilt.rewrites)
-    numbered_sites!(rebuilt, applied)
+    numbered_sites!(rebuilt, sites)
 end
 
 # Each site value of `graph` given its number, the sites whose forms read
@@ -81,11 +103,14 @@ function numbered_sites!(graph::IndexGraph, applied)
     for (a, (site, own)) in enumerate(applied), w in (own + 1):(site - 1), o in operands(values[w].definition), r in read_values(o)
         made[r] == 0 || made[r] == a || (parent[root(made[r])] = root(a))
     end
+    # Numbered after the sites the graph held before, which laws applied
+    # earlier gave it.
+    held = maximum((v.definition.site for v in values if v.definition isa OneOf && !(v.definition.site == 0)); init = 0)
     numbers = Dict{Int, Int}()
     for (a, (site, _)) in enumerate(applied)
         v = values[site]
         d = v.definition
-        values[site] = Value(OneOf(get!(numbers, root(a), length(numbers) + 1), d.law, d.forms), v.dims, v.eltype, v.scalar)
+        values[site] = Value(OneOf(held + get!(numbers, root(a), length(numbers) + 1), d.law, d.forms), v.dims, v.eltype, v.scalar)
     end
     shapes = Dict{Int, Tuple{String, Int}}()
     for v in values

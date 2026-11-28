@@ -14,6 +14,7 @@ Tempest.Compiler.on_device
 Tempest.Compiler.implementations
 Tempest.Compiler.numerics
 Tempest.Compiler.permits_rewrites
+Tempest.Compiler.form_laws
 Tempest.Compiler.rounded_backward
 Tempest.Compiler.deterministic
 Tempest.Compiler.product_class

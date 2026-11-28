@@ -569,7 +569,7 @@ function Covering(d::Decider, based::Planned, clock)
     # What the starting plan stores: a set that does not form one group
     # there, where a trial would first form it, is not tried. A set holding a
     # pinned fold changes what is stored.
-    start = storing(d.graph; recompute = d.pinned, ride = d.rides, forms = based.inputs.forms)
+    start = storing(based.grounds.resolution; recompute = d.pinned, ride = d.rides)
     base = based.plan
     Covering(d, based, start, sites(d.graph), based, Proposal[], Considered[], Set{Proposal}(), Seen(), length(d.failed), Weighed[], Dict{String, Vector{Weighed}}(),
         Set(group_identity(base, g) for g in base.groups), Dict{ProposalKey, Union{Nothing, Tuple{Comparison, Union{Nothing, Implementation}}}}(),

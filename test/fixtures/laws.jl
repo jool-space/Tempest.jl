@@ -33,20 +33,23 @@ end
 # their sites are one.
 struct Doubled <: C.FormLaw
     spelling::Vector{C.IndexGraph}
-    doubled::Dict{UInt, Int}
 end
 
-Doubled(spelling) = Doubled(spelling, Dict{UInt, Int}())
+# Applied to one graph, the doubled vector its forms share once made.
+struct DoubledOn
+    spelling::Vector{C.IndexGraph}
+    doubled::Base.RefValue{Int}
+end
 
-function C.forms!(law::Doubled, b, graph, id)
+C.applied(law::Doubled, graph) = DoubledOn(law.spelling, Ref(0))
+
+function C.forms!(law::DoubledOn, b, graph, id)
     k = findfirst(o -> o isa C.Read && o.value == id, graph.results)
     k === nothing && return nothing
     matrix, vector = (b.ids[a] for a in graph.arguments)
     dims = b.values[vector].dims
-    doubled = get!(law.doubled, objectid(b)) do
-        C.add!(b, C.Pointwise(*, (C.Literal(2.0), C.Read(vector, C.identity_index(dims)))), dims, Float64)
-    end
-    [spliced!(b, law.spelling[k], [matrix, doubled])]
+    law.doubled[] == 0 && (law.doubled[] = C.add!(b, C.Pointwise(*, (C.Literal(2.0), C.Read(vector, C.identity_index(dims)))), dims, Float64))
+    [spliced!(b, law.spelling[k], [matrix, law.doubled[]])]
 end
 
 # Each value of `values`, by its id in the program's graph, computed by its
@@ -70,11 +73,14 @@ twinnable(graph) = [id for (id, v) in enumerate(graph.values) if v.definition is
 
 # Each value of `graph`, by its id, as `formed`, the graph with forms made of
 # it, numbers the program's own form of it: the values of a site's forms sit
-# between the program's own and the site (see `with_forms`).
+# between the program's own and the site (see `with_forms`), and the sites
+# `graph` held are numbered before those made of it.
 function own_ids(formed, graph)
     of_forms = falses(length(formed.values))
+    # The sites `graph` held already are the program's values too.
+    held = maximum((v.definition.site for v in graph.values if v.definition isa C.OneOf); init = 0)
     for (site, v) in enumerate(formed.values)
-        v.definition isa C.OneOf || continue
+        v.definition isa C.OneOf && v.definition.site > held || continue
         of_forms[(first(v.definition.forms).value + 1):site] .= true
     end
     own = findall(!, of_forms)
