@@ -12,11 +12,11 @@
 """
     GroupedByKey(blocks = (16, 32, 64, 128))
 
-The law that computes the values a key's pairs carry, from a read through
-the key to the products it feeds and the maps after them, with the pairs
-bucketed by key value into blocks of `bm` slots, one form per `bm` of
-`blocks` (see `key_regions` and `grouped!`). Each output element is the
-same fold of the same elements, so its forms round as the program's own.
+The law that computes the values carrying a key's pairs to the products
+that read a tile through it with the pairs bucketed by key value into
+blocks of `bm` slots, one form per `bm` of `blocks` (see `key_regions` and
+`Grouped`). Each output element is the same fold of the same elements, so
+its forms round as the program's own.
 """
 struct GroupedByKey <: FormLaw
     blocks::Vector{Int}
@@ -33,9 +33,10 @@ rounds_as_program(::GroupedByKey) = true
 
 """
 A key: value `value` read at `index`, whose expressions are constants and
-the pairs' variables, pair `j` the variable `j`, its reads lying in `lo:hi`.
-Its pairs, of extents `dims`, are the positions of `value` the variables
-range over, flattened first fastest.
+the pairs' variables, pair `j` the variable `j`, or the digits of one pair
+variable (see `flat_key`), its reads lying in `lo:hi`. Its pairs, of
+extents `dims`, are the positions of `value` the variables range over,
+flattened first fastest.
 """
 struct PairKey
     value::Int
