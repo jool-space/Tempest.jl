@@ -33,20 +33,23 @@ end
 # their sites are one.
 struct Doubled <: C.FormLaw
     spelling::Vector{C.IndexGraph}
-    doubled::Dict{UInt, Int}
 end
 
-Doubled(spelling) = Doubled(spelling, Dict{UInt, Int}())
+# Applied to one graph, the doubled vector its forms share once made.
+struct DoubledOn
+    spelling::Vector{C.IndexGraph}
+    doubled::Base.RefValue{Int}
+end
 
-function C.forms!(law::Doubled, b, graph, id)
+C.applied(law::Doubled, graph) = DoubledOn(law.spelling, Ref(0))
+
+function C.forms!(law::DoubledOn, b, graph, id)
     k = findfirst(o -> o isa C.Read && o.value == id, graph.results)
     k === nothing && return nothing
     matrix, vector = (b.ids[a] for a in graph.arguments)
     dims = b.values[vector].dims
-    doubled = get!(law.doubled, objectid(b)) do
-        C.add!(b, C.Pointwise(*, (C.Literal(2.0), C.Read(vector, C.identity_index(dims)))), dims, Float64)
-    end
-    [spliced!(b, law.spelling[k], [matrix, doubled])]
+    law.doubled[] == 0 && (law.doubled[] = C.add!(b, C.Pointwise(*, (C.Literal(2.0), C.Read(vector, C.identity_index(dims)))), dims, Float64))
+    [spliced!(b, law.spelling[k], [matrix, law.doubled[]])]
 end
 
 # Each value of `values`, by its id in the program's graph, computed by its

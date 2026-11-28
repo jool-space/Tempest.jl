@@ -16,12 +16,22 @@ relative fold's law is another (`IR.Law`).
 abstract type FormLaw end
 
 """
-    forms!(law, b::Builder, graph, id) -> Vector{Read} or nothing
+    applied(law, graph) -> law applied
 
-The forms other than the program's own that `law` gives value `id` of
-`graph`, their values added to `b`, which rebuilds the graph and holds the
-new id of each value before `id` (`b.ids`): each a value of `id`'s extents
-and element type, read whole. Nothing where the law gives `id` none.
+`law` as it applies to `graph`, before `with_forms` asks it of any value:
+what it finds of the graph as a whole, and what the values it adds share
+as one graph is rebuilt, are its own. A law that needs nothing is itself.
+"""
+applied(law::FormLaw, graph) = law
+
+"""
+    forms!(law applied, b::Builder, graph, id) -> Vector{Read} or nothing
+
+The forms other than the program's own that a law applied to `graph` (see
+`applied`) gives value `id`, their values added to `b`, which rebuilds the
+graph and holds the new id of each value before `id` (`b.ids`): each a
+value of `id`'s extents and element type, read whole. Nothing where the law
+gives `id` none.
 """
 function forms! end
 
@@ -54,29 +64,30 @@ function with_forms(graph::IndexGraph, laws)
     isempty(laws) && return graph
     # Each site value, and the program's own value of it: the values between
     # are its other forms'.
-    applied = Pair{Int, Int}[]
+    each = [applied(law, graph) for law in laws]
+    sites = Pair{Int, Int}[]
     rebuilt, _ = rebuild(graph) do b, id
         v = graph.values[id]
         own = add!(b, remap(v.definition, b.ids), v.dims, v.eltype, v.scalar)
         v.definition isa Carried && return own
         whole = identity_index(v.dims)
-        for law in laws
-            forms = forms!(law, b, graph, id)
+        for (law, on) in zip(laws, each)
+            forms = forms!(on, b, graph, id)
             forms === nothing && continue
             all(o -> o.index == whole && (b.values[o.value].dims, b.values[o.value].eltype) == (v.dims, v.eltype), forms) ||
                 throw(ArgumentError("a form of $(law_name(law)) is not a value of the extents $(v.dims) and type $(v.eltype) read whole"))
             site = add!(b, OneOf(0, law_name(law), [Read(own, whole); forms]), v.dims, v.eltype, v.scalar)
-            push!(applied, site => own)
+            push!(sites, site => own)
             return site
         end
         own
     end
     # A graph no law gives forms is the program's, numbered as it was.
-    isempty(applied) && return graph
+    isempty(sites) && return graph
     # A rewrite's note on a value is on the program's own form of it.
-    owns = Dict(applied)
+    owns = Dict(sites)
     map!(((v, note),) -> get(owns, v, v) => note, rebuilt.rewrites, rebuilt.rewrites)
-    numbered_sites!(rebuilt, applied)
+    numbered_sites!(rebuilt, sites)
 end
 
 # Each site value of `graph` given its number, the sites whose forms read

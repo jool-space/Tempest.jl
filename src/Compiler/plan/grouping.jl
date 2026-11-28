@@ -20,14 +20,9 @@ its forms round as the program's own.
 """
 struct GroupedByKey <: FormLaw
     blocks::Vector{Int}
-    # The regions of each graph the law is asked of, and what each builder
-    # holds of each region's forms, by the objects' ids: with_forms asks one
-    # value at a time.
-    regions::Dict{UInt, Any}
-    made::Dict{UInt, Any}
 end
 
-GroupedByKey(blocks = (16, 32, 64, 128)) = GroupedByKey(collect(Int, blocks), Dict{UInt, Any}(), Dict{UInt, Any}())
+GroupedByKey(blocks = (16, 32, 64, 128)) = GroupedByKey(collect(Int, blocks))
 
 rounds_as_program(::GroupedByKey) = true
 
@@ -322,18 +317,6 @@ function distinct_constant(graph, key)
     allunique(d.data[at(pair)...] for pair in Iterators.product((1:n for n in key.dims)...))
 end
 
-function regions_of(law::GroupedByKey, graph)
-    get!(() -> key_regions(graph), law.regions, objectid(graph))::Vector{KeyRegion}
-end
-
-function forms!(law::GroupedByKey, b::Builder, graph, id)
-    k = findfirst(r -> id in r.exits, regions_of(law, graph))
-    k === nothing && return nothing
-    region = regions_of(law, graph)[k]
-    made = get!(() -> Dict{Tuple{Int, Int}, Any}(), law.made, objectid(b))::Dict{Tuple{Int, Int}, Any}
-    [Read(read_back!(get!(() -> Grouped(b, graph, region, bm), made, (k, bm)), id), identity_index(graph.values[id].dims)) for bm in law.blocks]
-end
-
 ## The bucketing and the members in slot order.
 
 """
@@ -496,4 +479,23 @@ function read_back!(g::Grouped, id)
         a == minimum(pairs) && push!(index, fmod(slot, g.bm, d), fdiv(slot, g.bm, d))
     end
     add!(g.b, Pointwise(identity, (Read(grouped, Tuple(index)),)), v.dims, v.eltype, v.scalar)
+end
+
+## The law applied to a graph.
+
+# Its regions, and the forms of each region and block size made so far,
+# which every exit of the region reads.
+struct KeyGrouping
+    blocks::Vector{Int}
+    regions::Vector{KeyRegion}
+    made::Dict{Tuple{Int, Int}, Grouped}
+end
+
+applied(law::GroupedByKey, graph) = KeyGrouping(law.blocks, key_regions(graph), Dict{Tuple{Int, Int}, Grouped}())
+
+function forms!(law::KeyGrouping, b::Builder, graph, id)
+    k = findfirst(r -> id in r.exits, law.regions)
+    k === nothing && return nothing
+    region = law.regions[k]
+    [Read(read_back!(get!(() -> Grouped(b, graph, region, bm), law.made, (k, bm)), id), identity_index(graph.values[id].dims)) for bm in law.blocks]
 end
