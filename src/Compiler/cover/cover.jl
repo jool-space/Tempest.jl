@@ -344,19 +344,21 @@ end
 
 """
 Where the cover finds proposals in a plan: the groups it looks at, by their
-indices, and whether it finds those of the graph as a whole too (`graph`):
-the folds recomputed and the sites' forms, which the forms chosen decide,
-and the sums riding a recurrence's steps, which read the owner of every
-value after the cycle. Every other proposal reads a group, and a group
-beside it in the pair a join or a recomputing of maps names (see `region`).
+indices; the values whose riding a recurrence's steps it looks at
+(`values`), which reads their owner and storage; and whether it finds the
+proposals of the graph as a whole (`graph`), the folds recomputed and the
+sites' forms, which the forms chosen decide. Every other proposal reads a
+group, and a group beside it in the pair a join or a recomputing of maps
+names (see `region`).
 """
 struct Region
     groups::Vector{Int}
+    values::BitVector
     graph::Bool
 end
 
-# Every group of `p`, and the graph.
-whole_plan(p::Plan) = Region(collect(eachindex(p.groups)), true)
+# Every group and value of `p`, and the graph.
+whole_plan(p::Plan) = Region(collect(eachindex(p.groups)), trues(length(p.graph.values)), true)
 
 """
 What the cover has proposed, found by a lookup rather than by a pass over
@@ -423,26 +425,30 @@ function proposals(d::Decider, base::Plan, region::Region = whole_plan(base), se
         push!(found, (Store(v), nothing))
         push!(proposed, Store(v))
     end
-    region.graph && measures(d) && foreach(((v, within, how),) -> push!(found, (Ride(v, within, how), nothing)), rides(base))
+    measures(d) && foreach(((v, within, how),) -> push!(found, (Ride(v, within, how), nothing)), rides(base, region.values))
     region.graph && foreach(q -> push!(found, (q, nothing)), choices)
     found
 end
 
 """
-    region(d, p, before, failed, changed_forms) -> Region
+    region(d, p, was, known, failed, changed_forms) -> Region
 
-Where an edit taken, which reached plan `p` from the plan whose groups'
-identities are `before`, can have made proposals not found before: the
-groups of `p` it made or reshaped, the groups that read a value one of
-those owns and those that own a value one of those reads, since a join and
-a recomputing of maps are each of a pair of groups; and the groups with a
-failure recorded since proposals were last found, where `failed`, the
-failures then, are fewer than the decider's now. The graph's proposals are
-found where the edit changed the forms chosen (`changed_forms`), or where
-the decider measures, whose rides read owners throughout the plan.
+Where an edit taken, which reached plan `p` from plan `was`, can have made
+proposals not found before: the groups of `p` it made or reshaped, the
+groups that read a value one of those owns and those that own a value one of
+those reads, since a join and a recomputing of maps are each of a pair of
+groups, and the groups with a failure recorded since proposals were last
+found, where `failed`, the failures then, are fewer than the decider's now;
+the values whose owner or storage it changed, whose rides read them, or
+every value where it made or reshaped a recurrence's group, which each
+value riding reads, or where the graphs number their values apart; and the graph where it changed the forms chosen
+(`changed_forms`). `known` holds the plans' groups' identities (see
+`identities!`).
 """
-function region(d::Decider, p::Plan, before::Set{GroupIdentity}, failed, changed_forms)
-    made = [k for (k, g) in enumerate(p.groups) if !(group_identity(p, g) in before)]
+function region(d::Decider, p::Plan, was::Plan, known, failed, changed_forms)
+    ids, _ = identities!(known, p)
+    ids_was, before = identities!(known, was)
+    made = [k for k in eachindex(p.groups) if !(ids[k] in before)]
     a = Around(p, Vector{Int}[])
     groups = Set(made)
     for k in made
@@ -452,7 +458,12 @@ function region(d::Decider, p::Plan, before::Set{GroupIdentity}, failed, changed
     if length(d.failed) > failed
         foreach(k -> isempty(failures(d, p, p.groups[k])) || push!(groups, k), eachindex(p.groups))
     end
-    Region(sort!(collect(groups)), changed_forms || measures(d))
+    owner(q, ids_q, v) = q.owner[v] == 0 ? nothing : ids_q[q.owner[v]]
+    # Two graphs of other lengths, a result copied in one form and not in
+    # the other, number their values apart.
+    values = length(p.stored) != length(was.stored) || any(k -> p.groups[k].kind isa RecurrenceKind, made) ? trues(length(p.stored)) :
+        BitVector(p.stored[v] != was.stored[v] || owner(p, ids, v) != owner(was, ids_was, v) for v in eachindex(p.stored))
+    Region(sort!(collect(groups)), values, changed_forms)
 end
 
 """
@@ -703,12 +714,11 @@ function take_in_order!(cv::Covering)
         end
         isempty(taking) && continue
         take_class!(cv, taking)
-        before = cv.kept
         cv.kept = Set(group_identity(cv.current.plan, g) for g in cv.current.plan.groups)
         cv.current === was && continue
         empty!(cv.ahead)
         cv.clock = lap!(:cover_loop, cv.clock)
-        refind!(cv, before, was)
+        refind!(cv, was)
     end
 end
 
@@ -767,19 +777,19 @@ function price_ahead(cv::Covering, w::Weighed)
 end
 
 """
-    refind!(cv, before, was)
+    refind!(cv, was)
 
 The proposals of the current plan not found before, weighed in it (see
-`weigh!`), found in the region the edit that reached it from plan `was`,
-whose groups' identities are `before`, changed (see `region`): elsewhere
+`weigh!`), found in the region the edit that reached it from `was`
+changed (see `region`): elsewhere
 the plan is as it was, and so are its proposals. Proposals are data, so
 one found again in a plan an edit taken changed is the one found before,
 which keeps its weighing and is priced again where it moved. Crosschecking,
 those found over the whole plan are compared with them.
 """
-function refind!(cv::Covering, before, was)
+function refind!(cv::Covering, was)
     p, forms = cv.current.plan, cv.current.inputs.forms
-    within = region(cv.d, p, before, cv.failed, forms != was.inputs.forms)
+    within = region(cv.d, p, was.plan, cv.known, cv.failed, forms != was.inputs.forms)
     crosscheck = crosschecking() ? copy(cv.seen) : nothing
     found = proposals(cv.d, p, within, cv.seen; forms, choices = cv.choices)
     cv.failed = length(cv.d.failed)
