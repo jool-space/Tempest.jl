@@ -351,7 +351,7 @@ end
     # value with a product by zero, share no read: cuTile proposes them
     # apart, each a kernel. Of one factor with each state, they share it, and
     # are proposed as one group.
-    proposed(p) = (d = C.Decider(target, C.lower(p); measure = :none); C.candidates(T.cuTileGenerator(), target, C.generator_plan(d)))
+    proposed(p) = (d = C.Decider(target, C.lower(p); measure = :none); (p = C.generator_plan(d); C.candidates(T.cuTileGenerator(), target, p, eachindex(p.groups))))
     a = single(data(64, 4 * 128; scale = 0.1))
     parts(a, s...) = (a[:, 1:128] * fill!(similar(s[1][:, :, 1]), 0), ntuple(k -> a[:, (128k - 127):128k] * s[k][:, :, 1], 4)...)
     found = proposed(trace(parts, a, states...))

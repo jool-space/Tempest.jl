@@ -240,10 +240,11 @@ end
 # value of a recurrence's step stays its group's: joined, a second kernel
 # wrote it, and a neural ODE's weights' gradient read it wrong in one
 # preparation in three.
-function joins(p::Plan)
+function joins(p::Plan, groups = eachindex(p.groups))
     a = Around(p, Vector{Int}[])
     found = Join[]
-    for (k, g) in enumerate(p.groups)
+    for k in groups
+        g = p.groups[k]
         g.kind isa Union{ReductionKind, PointwiseKind} || continue
         for v in sort!(collect(group_reads(p.graph, g)))
             j = p.owner[v]
@@ -257,10 +258,11 @@ end
 # one of them at several positions: each kernel's a proposal to recompute
 # them there (see `RecomputeMaps`). A map read at one position, as a
 # product reads its factor, is not read shifted.
-function shifted_maps(p::Plan)
+function shifted_maps(p::Plan, groups = eachindex(p.groups))
     a = Around(p, Vector{Int}[])
     found = RecomputeMaps[]
-    for (k, g) in enumerate(p.groups)
+    for k in groups
+        g = p.groups[k]
         g.kind isa PointwiseKind || continue
         stored = [m for m in a.owned[k] if p.stored[m]]
         all(m -> p.graph.values[m].definition isa Pointwise, stored) || continue
@@ -281,11 +283,11 @@ end
 # is read, and no rule of the planner's stores it: Inkling's experts
 # recomputed their softcapped activation in each of the down product's 18
 # blocks of rows, 4957 μs, where stored it takes 2208.
-function revisited_maps(p::Plan)
+function revisited_maps(p::Plan, groups = eachindex(p.groups))
     values = p.graph.values
     found = Set{Int}()
     unstored_map(v) = values[v].definition isa Pointwise && !p.stored[v]
-    for g in p.groups
+    for g in view(p.groups, groups)
         g.kind isa ReductionKind || continue
         for r in g.reductions
             d = values[r].definition
@@ -341,44 +343,74 @@ function of_recomputed_fold(p::Plan, v)
 end
 
 """
-    proposals(d, base) -> [(proposal, implementation or nothing)]
+Where the cover finds proposals in a plan: the groups it looks at, by their
+indices, and whether it finds those of the graph as a whole too (`graph`):
+the folds recomputed and the sites' forms, which the forms chosen decide,
+and the sums riding a recurrence's steps, which read the owner of every
+value after the cycle. Every other proposal reads a group, and a group
+beside it in the pair a join or a recomputing of maps names (see `region`).
+"""
+struct Region
+    groups::Vector{Int}
+    graph::Bool
+end
+
+# Every group of `p`, and the graph.
+whole_plan(p::Plan) = Region(collect(eachindex(p.groups)), true)
+
+"""
+What the cover has proposed, found by a lookup rather than by a pass over
+the proposals before it, as many as a program has layers: each proposal,
+and the sets of values the implementations' candidates and the joins fix.
+Kept for the whole cover, so that a proposal found again in a plan an edit
+reached is the one found before.
+"""
+struct Seen
+    proposed::Set{Proposal}
+    fixing::Set{Vector{Int}}
+end
+
+Seen() = Seen(Set{Proposal}(), Set{Vector{Int}}())
+Base.copy(s::Seen) = Seen(copy(s.proposed), copy(s.fixing))
+
+"""
+    proposals(d, base, region = whole_plan(base), seen = Seen(); forms, choices) -> [(proposal, implementation or nothing)]
 
 What the cover weighs against plan `base`, the generator's or one it
-reached, each with what proposes it, nothing for the planner's own: the implementations'
-candidates, the planner's joins of a stored value into a kernel that reads
-it, its maps recomputed where they are read shifted, its folds recomputed
-where an implementation recomputes folds, its maps stored apart from a
-kernel that applies a function an implementation cannot lower or a claim
-on which failed to build, or that a fold's sweep recomputes at each block,
-its sums riding a recurrence's steps, and each form of each site but the
-program's own (`choices`, see `sites`). Its sites are in the forms `forms`
-chooses, as they are in `base`.
+reached, found in `region`, each with what proposes it, nothing for the
+planner's own: the implementations' candidates, the planner's joins of a
+stored value into a kernel that reads it, its maps recomputed where they
+are read shifted, its folds recomputed where an implementation recomputes
+folds, its maps stored apart from a kernel that applies a function an
+implementation cannot lower or a claim on which failed to build, or that a
+fold's sweep recomputes at each block, its sums riding a recurrence's
+steps, and each form of each site but the program's own (`choices`, see
+`sites`). Its sites are in the forms `forms` chooses, as they are in `base`.
+A candidate or a join whose set `seen` holds already, and a storing it
+holds, is not proposed again.
 """
-function proposals(d::Decider, base::Plan; forms = Dict{Int, Int}(), choices = sites(d.graph))
+function proposals(d::Decider, base::Plan, region::Region = whole_plan(base), seen::Seen = Seen(); forms = Dict{Int, Int}(), choices = sites(d.graph))
     found = Tuple{Proposal, Union{Nothing, Implementation}}[]
-    # Each proposal once, by what it is and by the values it fixes, found by
-    # a lookup rather than by a pass over the proposals before it, as many as
-    # a program has layers.
-    proposed, fixing = Set{Proposal}(), Set{Vector{Int}}()
-    for i in implementations(d.target), x in Base.invokelatest(candidates, i, d.target, base)
+    (; proposed, fixing) = seen
+    for i in implementations(d.target), x in Base.invokelatest(candidates, i, d.target, base, region.groups)
         q = proposal(x)
         q in proposed && continue
         push!(found, (q, i))
         push!(proposed, q)
         push!(fixing, fixes(q))
     end
-    for q in joins(base)
+    for q in joins(base, region.groups)
         q.group in fixing && continue
         push!(found, (q, nothing))
         push!(fixing, q.group)
     end
-    foreach(q -> push!(found, (q, nothing)), shifted_maps(base))
-    if any_recomputes_folds(d.target)
+    foreach(q -> push!(found, (q, nothing)), shifted_maps(base, region.groups))
+    if region.graph && any_recomputes_folds(d.target)
         for v in sort!(collect(recomputable_folds(d.graph, d.kept; pinned = d.pinned, forms)))
             push!(found, (Recompute(v), nothing))
         end
     end
-    for g in base.groups
+    for g in view(base.groups, region.groups)
         isempty(failures(d, base, g)) && !unlowered(d, base, g) && continue
         for v in recomputed_maps(base, g)
             Store(v) in proposed && continue
@@ -386,14 +418,41 @@ function proposals(d::Decider, base::Plan; forms = Dict{Int, Int}(), choices = s
             push!(proposed, Store(v))
         end
     end
-    for v in revisited_maps(base)
+    for v in revisited_maps(base, region.groups)
         Store(v) in proposed && continue
         push!(found, (Store(v), nothing))
         push!(proposed, Store(v))
     end
-    measures(d) && foreach(((v, within, how),) -> push!(found, (Ride(v, within, how), nothing)), rides(base))
-    foreach(q -> push!(found, (q, nothing)), choices)
+    region.graph && measures(d) && foreach(((v, within, how),) -> push!(found, (Ride(v, within, how), nothing)), rides(base))
+    region.graph && foreach(q -> push!(found, (q, nothing)), choices)
     found
+end
+
+"""
+    region(d, p, before, failed, changed_forms) -> Region
+
+Where an edit taken, which reached plan `p` from the plan whose groups'
+identities are `before`, can have made proposals not found before: the
+groups of `p` it made or reshaped, the groups that read a value one of
+those owns and those that own a value one of those reads, since a join and
+a recomputing of maps are each of a pair of groups; and the groups with a
+failure recorded since proposals were last found, where `failed`, the
+failures then, are fewer than the decider's now. The graph's proposals are
+found where the edit changed the forms chosen (`changed_forms`), or where
+the decider measures, whose rides read owners throughout the plan.
+"""
+function region(d::Decider, p::Plan, before::Set{GroupIdentity}, failed, changed_forms)
+    made = [k for (k, g) in enumerate(p.groups) if !(group_identity(p, g) in before)]
+    a = Around(p, Vector{Int}[])
+    groups = Set(made)
+    for k in made
+        foreach(v -> union!(groups, a.reading[v]), a.owned[k])
+        foreach(v -> p.owner[v] == 0 || push!(groups, p.owner[v]), group_reads(p.graph, p.groups[k]))
+    end
+    if length(d.failed) > failed
+        foreach(k -> isempty(failures(d, p, p.groups[k])) || push!(groups, k), eachindex(p.groups))
+    end
+    Region(sort!(collect(groups)), changed_forms || measures(d))
 end
 
 """
@@ -428,7 +487,7 @@ function cover(d::Decider)
     cv = Covering(d, based, lap!(:cover_start, clock))
     search!(d, based.plan)
     cv.clock = lap!(:cover_search, cv.clock)
-    proposed = proposals(d, based.plan; forms = based.inputs.forms, choices = cv.choices)
+    proposed = proposals(d, based.plan, whole_plan(based.plan), cv.seen; forms = based.inputs.forms, choices = cv.choices)
     foreach(((q, _),) -> push!(cv.proposed, q), proposed)
     cv.clock = lap!(:cover_proposals, cv.clock)
     weigh!(cv, based, proposed)
@@ -462,8 +521,9 @@ The cover as it goes: the decider, the generator's plan and what its
 storing decided (`start`, against which a set is first tried, see
 `forms_one_group`), the sites' forms as proposals (`choices`), found once;
 the plan current and the proposals taken to reach it, in order; every
-proposal compared, taken or not (`considered`), and every proposal ever
-found (`proposed`); those weighed and not yet taken or refused, in the
+proposal compared, taken or not (`considered`), every proposal ever
+found (`proposed`), what the generators of proposals have proposed (`seen`)
+and the failures recorded when they last did (`failed`); those weighed and not yet taken or refused, in the
 order they are taken in (`pending`), each class of them by its edit
 (`classes`); the identities of the current plan's groups (`kept`); the
 comparisons by key (`priced`), the plans' group identities (`known`), the
@@ -480,6 +540,8 @@ mutable struct Covering
     const taken::Vector{Proposal}
     const considered::Vector{Considered}
     const proposed::Set{Proposal}
+    const seen::Seen
+    failed::Int
     const pending::Vector{Weighed}
     const classes::Dict{String, Vector{Weighed}}
     kept::Set{GroupIdentity}
@@ -498,7 +560,7 @@ function Covering(d::Decider, based::Planned, clock)
     # pinned fold changes what is stored.
     start = storing(d.graph; recompute = d.pinned, ride = d.rides, forms = based.inputs.forms)
     base = based.plan
-    Covering(d, based, start, sites(d.graph), based, Proposal[], Considered[], Set{Proposal}(), Weighed[], Dict{String, Vector{Weighed}}(),
+    Covering(d, based, start, sites(d.graph), based, Proposal[], Considered[], Set{Proposal}(), Seen(), length(d.failed), Weighed[], Dict{String, Vector{Weighed}}(),
         Set(group_identity(base, g) for g in base.groups), Dict{ProposalKey, Union{Nothing, Tuple{Comparison, Union{Nothing, Implementation}}}}(),
         IdDict{Plan, Tuple{Vector{GroupIdentity}, Set{GroupIdentity}}}(), Places(), IdDict{Plan, Around}(), Dict{ProposalKey, Task}(), Task[], clock)
 end
@@ -641,11 +703,12 @@ function take_in_order!(cv::Covering)
         end
         isempty(taking) && continue
         take_class!(cv, taking)
+        before = cv.kept
         cv.kept = Set(group_identity(cv.current.plan, g) for g in cv.current.plan.groups)
         cv.current === was && continue
         empty!(cv.ahead)
         cv.clock = lap!(:cover_loop, cv.clock)
-        refind!(cv)
+        refind!(cv, before, was)
     end
 end
 
@@ -704,17 +767,30 @@ function price_ahead(cv::Covering, w::Weighed)
 end
 
 """
-    refind!(cv)
+    refind!(cv, before, was)
 
 The proposals of the current plan not found before, weighed in it (see
-`weigh!`). Proposals are data, so one found again in a plan an edit taken
-changed is the one found before, which keeps its weighing and is priced
-again where it moved.
+`weigh!`), found in the region the edit that reached it from plan `was`,
+whose groups' identities are `before`, changed (see `region`): elsewhere
+the plan is as it was, and so are its proposals. Proposals are data, so
+one found again in a plan an edit taken changed is the one found before,
+which keeps its weighing and is priced again where it moved. Crosschecking,
+those found over the whole plan are compared with them.
 """
-function refind!(cv::Covering)
-    found = proposals(cv.d, cv.current.plan; forms = cv.current.inputs.forms, choices = cv.choices)
+function refind!(cv::Covering, before, was)
+    p, forms = cv.current.plan, cv.current.inputs.forms
+    within = region(cv.d, p, before, cv.failed, forms != was.inputs.forms)
+    crosscheck = crosschecking() ? copy(cv.seen) : nothing
+    found = proposals(cv.d, p, within, cv.seen; forms, choices = cv.choices)
+    cv.failed = length(cv.d.failed)
     cv.clock = lap!(:cover_proposals, cv.clock)
     fresh = filter(((q, _),) -> !(q in cv.proposed), found)
+    if crosscheck !== nothing
+        everywhere = filter(((q, _),) -> !(q in cv.proposed), proposals(cv.d, p, whole_plan(p), crosscheck; forms, choices = cv.choices))
+        Set(first.(everywhere)) == Set(first.(fresh)) ||
+            error("the proposals found in the region an edit changed differ from those found in the whole plan: ",
+                setdiff(Set(first.(everywhere)), Set(first.(fresh))), " found in the whole plan alone")
+    end
     isempty(fresh) && return nothing
     foreach(((q, _),) -> push!(cv.proposed, q), fresh)
     weigh!(cv, cv.current, fresh)

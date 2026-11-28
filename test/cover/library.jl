@@ -173,7 +173,7 @@ C.build(::CostlyLibrary, target, b::C.Binding, _) = (() -> host_product(b), "cos
         target = T.CPUTarget(library)
         d = C.Decider(target, C.lower(trace(f, args...)); measure = :none)
         p = C.generator_plan(d)
-        qs = C.candidates(library, target, p)
+        qs = C.candidates(library, target, p, eachindex(p.groups))
         [(q.sets, [C.describe(p.graph.values[v].definition) for v in q.stored]) for q in qs]
     end
     sets, stored = only(proposed((w, x) -> w * tanh.(x), w, x))

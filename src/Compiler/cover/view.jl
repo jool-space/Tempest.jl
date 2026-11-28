@@ -35,7 +35,7 @@ The views of a plan's groups, or of the groups of the plan a prepared program
 runs, in the plan's order: what a proposal reads of the plan it is given, and
 what a package's precompile workload claims.
 """
-group_views(p::Plan) = [group_view(p, g) for g in p.groups]
+group_views(p::Plan, groups = eachindex(p.groups)) = [group_view(p, p.groups[k]) for k in groups]
 group_views(ex::Executable) = group_views(ex.plan)
 
 function value_view(p::Plan, v)

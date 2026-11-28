@@ -589,7 +589,7 @@ with_buffers(bs::Vector{Binding}, buffers) = [with_buffers(b, buffers) for b in 
 # too, for the library to claim as one. Of a group it does not claim whole,
 # it proposes the most folds that are instances of one template alike, when
 # it supports them as one.
-function Implement.candidates(l::Library, target, p::Plan)
+function Implement.candidates(l::Library, target, p::Plan, groups)
     folds = Any[]
     for t in templates(l, target)
         tg = probe_group(t, rewrite_policy(target))
@@ -612,7 +612,7 @@ function Implement.candidates(l::Library, target, p::Plan)
     end
     found = Candidate[]
     propose!(sets, stored) = (q = Candidate(sets, stored); q in found || push!(found, q))
-    for g in group_views(p)
+    for g in group_views(p, groups)
         g.kind === :reduction || continue
         folds_alike = Dict{Any, Vector{Int}}()
         for r in g.reductions
