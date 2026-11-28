@@ -25,6 +25,15 @@ and element type, read whole. Nothing where the law gives `id` none.
 """
 function forms! end
 
+"""
+    rounds_as_program(law) -> Bool
+
+Whether every form `law` gives rounds as the program's own: then a target
+of any numerics admits it (see `form_laws`); otherwise only one that permits
+rewrites that change rounding.
+"""
+rounds_as_program(::FormLaw) = false
+
 # A law by its name, as a site and its proposals name it.
 law_name(law::FormLaw) = string(nameof(typeof(law)))
 
@@ -62,6 +71,8 @@ function with_forms(graph::IndexGraph, laws)
         end
         own
     end
+    # A graph no law gives forms is the program's, numbered as it was.
+    isempty(applied) && return graph
     # A rewrite's note on a value is on the program's own form of it.
     owns = Dict(applied)
     map!(((v, note),) -> get(owns, v, v) => note, rebuilt.rewrites, rebuilt.rewrites)

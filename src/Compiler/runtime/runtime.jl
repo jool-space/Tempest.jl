@@ -263,7 +263,10 @@ function setup(program::Program; target, placement = Placement(target, program),
         # A result that replaces an argument is written where the argument
         # lives, and a gradient of one returned there.
         pins = [k => placement.labels[a] for (k, a) in [pairs; program.gradients]]
-        graph = phase(() -> with_devices(rewritten, placement.labels; pins), :place)
+        placed = phase(() -> with_devices(rewritten, placement.labels; pins), :place)
+        # Every id setup computes and every id a caller gives names a value
+        # of the graph holding every form, which the decider plans.
+        graph = phase(() -> with_forms(placed, form_laws(target)), :forms)
         # Typed, since a program of numbers alone, every one a constant, has none.
         input = Dict{Int, Int}(v.definition.argument => id for (id, v) in enumerate(graph.values) if v.definition isa Input)
         pinned = Set{Int}(recompute)
@@ -271,9 +274,11 @@ function setup(program::Program; target, placement = Placement(target, program),
         # recomputed in the kernel that writes the result, it would read the
         # argument where the result is written, and the result would be copied
         # there instead (see `writes_over`). It reads it directly, or through
-        # maps, which may be recomputed with it. Each value's answer is kept:
-        # maps share operands, and walked afresh from every reader, a chain of
-        # them is walked once per path through it.
+        # maps, which may be recomputed with it, or through a site by any of
+        # its forms, since what holds whatever the planner chooses holds of
+        # every form chosen. Each value's answer is kept: maps share operands,
+        # and walked afresh from every reader, a chain of them is walked once
+        # per path through it.
         replaced = Set(input[a] for (_, a) in pairs)
         answers = Dict{Int, Bool}()
         function reads_replaced(v)
@@ -281,7 +286,7 @@ function setup(program::Program; target, placement = Placement(target, program),
             d = graph.values[v].definition
             answers[v] = any(operands(d)) do o
                 any(read_values(o)) do r
-                    r in replaced || graph.values[r].definition isa Pointwise && reads_replaced(r)
+                    r in replaced || graph.values[r].definition isa Union{Pointwise, OneOf} && reads_replaced(r)
                 end
             end
         end
@@ -289,7 +294,10 @@ function setup(program::Program; target, placement = Placement(target, program),
         if partition
             # The forward's maps the backward recomputes rather than reads (see
             # `partition`).
-            saved, recomputed = phase(() -> Compiler.partition(graph), :partition)
+            # A preference, by bytes, stated of the program's own forms: a
+            # form's values are pinned by nothing, and a pin on a value a
+            # resolution leaves unread pins nothing there.
+            saved, recomputed = phase(() -> Compiler.partition(resolved(graph, Dict{Int, Int}())), :partition)
             filter!(!reads_replaced, recomputed)
             foreach(v -> push!(graph.rewrites, v => "recomputed in the backward where it is read: saving it would cost more than its operands"), recomputed)
             union!(pinned, recomputed)
