@@ -294,3 +294,7 @@ cuTile memory error	1.1762523459636596
 floor memory step	0.0
 floor memory block	4.296278741567265e11
 floor memory error	1.5
+cuBLAS memory start	0.0
+cuDNN memory start	0.0
+cuTile memory start	7.485337281040908e-10
+floor memory start	0.0

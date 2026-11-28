@@ -4,8 +4,8 @@
 # comparison measured where the record refutes an estimate, what a kernel's
 # tiles read again, of a value and of a shifted read's border, and what a view
 # reaches, products proposed apart from a fold among them that is not one, a
-# step's map measured on the floor beside its claim, and the implementations
-# a target names.
+# claim of an element a block priced by its blocks, a step's map measured on
+# the floor beside its claim, and the implementations a target names.
 include("../fixtures/programs.jl")
 
 # Claims are timed on buffers of their own, which a kernel reads as data:
@@ -395,6 +395,28 @@ end
     chosen = C.decide(d, base, g).choice
     work = only(C.estimate(chosen.implementation, chosen.claim, target, C.group_view(base, g)))
     @test 0 < work.reread < sizeof(u)
+end
+
+# A matrix repeated along its first axis is read through a remainder, and
+# the generator claims it a tile a block and an element a block. Unmeasured,
+# the second is priced by its blocks' starts and the first is chosen: the
+# two were estimated alike, and on the GB10 the second took 98 μs where the
+# first took under one.
+@testset "a claim of an element a block is priced by its blocks" begin
+    x = single(data(512, 16))
+    target = T.CUDATarget(T.cuTileGenerator())
+    ext = Base.get_extension(Tempest, :cuTileExt)
+    d = C.Decider(target, C.lower(trace(x -> repeat(x, 16, 1), x)); measure = :none)
+    base = C.generator_plan(d)
+    g = only(base.groups)
+    view = C.group_view(base, g)
+    decision = C.decide(d, base, g)
+    blocks(o) = only(C.said(target, o.implementation, o.claim, view).work).blocks
+    by_element = only(o for o in decision.options if o.implementation isa ext.cuTileGenerator && blocks(o) == 16 * length(x))
+    start = C.memory!(d, :cuTile).start
+    @test start > 0
+    @test blocks(decision.choice) == 16 * length(x) / 1024
+    @test by_element.estimate > blocks(by_element) * start > decision.choice.estimate
 end
 
 # A map whose kernel runs once per step of a recurrence is offered to the

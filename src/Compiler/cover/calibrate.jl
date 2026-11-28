@@ -255,7 +255,7 @@ fold.
 """
 function memory!(d::Decider, package)
     get!(d.memories, package) do
-        measures(d) || return Memory(d.rates.launch, d.rates.cached, 0.0, d.rates.cached, ESTIMATE_ERROR, 0.0)
+        measures(d) || return Memory(d.rates.launch, d.rates.cached, 0.0, d.rates.cached, ESTIMATE_ERROR, 0.0, 0.0)
         own = implementations(d.target)
         fitted_memory(d, package) ||
             fit_memory!(d, Implementation[own..., (i for i in loaded_implementations() if package_name(i) === package && !(i in own))...])
@@ -428,7 +428,7 @@ end
 const MEMORY_COLUMNS = (16, 256, 1024, 4096)
 
 # What a package's memory is in the rates file, each a line of its own (see `Memory`).
-const MEMORY_RATES = ("latency", "bandwidth", "step", "block", "error", "refold")
+const MEMORY_RATES = ("latency", "bandwidth", "step", "block", "error", "refold", "start")
 memory_key(package, what) = string(package, " memory ", what)
 memory_fitted(d, package, whats) = all(what -> haskey(d.calibration, memory_key(package, what)), whats)
 fitted_memory(d, package) = memory_fitted(d, package, MEMORY_RATES)
@@ -442,8 +442,9 @@ the bytes the claims move: its bandwidth is the slope of their
 least-squares line, which the largest folds set, and its latency, a launch's,
 the smallest fold's time less its bytes at that bandwidth, over its
 launches. A package that claims no such fold, or whose fit fails (see
-`keep_fit!`), moves bytes at the device's rates. Then its step and its
-refold, where the file lacks them (see `fit_step!` and `fit_refold!`).
+`keep_fit!`), moves bytes at the device's rates. Then its step, its refold
+and its start, where the file lacks them (see `fit_step!`, `fit_refold!`
+and `fit_start!`).
 """
 function fit_memory!(d::Decider, among = implementations(d.target))
     phase(:calibration) do
@@ -468,6 +469,7 @@ function fit_memory!(d::Decider, among = implementations(d.target))
         end
         fit_step!(d, among)
         fit_refold!(d, among)
+        fit_start!(d, among)
     end
 end
 
@@ -506,7 +508,7 @@ function fit_step!(d::Decider, among = implementations(d.target))
     for package in [unique(map(package_name, unfitted)); floor ? [:floor] : Symbol[]]
         latency, bandwidth = (d.calibration[memory_key(package, what)] for what in ("latency", "bandwidth"))
         timed = [(t, only(work)) for sweep in sweeps for (t, work) in get(sweep, package, ()) if length(work) == 1 && stepped(only(work))]
-        squares(step, block) = sum(((t, w),) -> log(t / seconds(w, d.rates, Memory(latency, bandwidth, step, block, ESTIMATE_ERROR, 0.0), nothing))^2, timed; init = 0.0)
+        squares(step, block) = sum(((t, w),) -> log(t / seconds(w, d.rates, Memory(latency, bandwidth, step, block, ESTIMATE_ERROR, 0.0, 0.0), nothing))^2, timed; init = 0.0)
         values = step_fit(squares, bandwidth, length(timed))
         keep_fit!(d, memory_key.(package, rates), values === nothing ? (0.0, bandwidth, ESTIMATE_ERROR) : values,
             (SECONDS, (RATE[1], bandwidth), (1.0, Inf)), (0.0, bandwidth, ESTIMATE_ERROR))
@@ -537,6 +539,40 @@ function fit_refold!(d::Decider, among = implementations(d.target))
             keep_fit!(d, (memory_key(package, "refold"),), (refold,), (SECONDS,), (0.0,))
         else
             keep!(d.calibration, d.calibration_path, memory_key(package, "refold"), 0.0)
+        end
+    end
+end
+
+# A matrix of these dimensions repeated this many times along its first axis
+# fits a package's start (see `fit_start!`): read through a remainder, it is
+# claimed a tile of 1024 elements a block and, as no address is affine along
+# that axis, an element a block too, 128 blocks and 131,072, whose times
+# differ by 98 μs on the GB10, many ticks of the coarsest event clock (the
+# RTX 6000 Ada's, 1.024 μs).
+const START_SHAPE = (512, 16)
+const START_REPEATS = 16
+
+"""
+Fit the start of every package of the implementations `among`, and of the
+floor, that has none: what a block more adds to a launch (see `Memory`),
+the difference of the times of the claims of the most and the fewest blocks
+the package offers on a matrix repeated along its first axis (see
+`START_SHAPE`), which compute alike and move the same bytes, over the
+difference of their blocks. None where the package claims it one way, as
+the floor does, or not at all, or the fit fails (see `keep_fit!`).
+"""
+function fit_start!(d::Decider, among = implementations(d.target))
+    unfitted = [i for i in among if !memory_fitted(d, package_name(i), ("start",))]
+    floor = !memory_fitted(d, :floor, ("start",))
+    reference = build_reference(d, unfitted, x -> repeat(x, START_REPEATS, 1), zeros(Float32, START_SHAPE); floor, offered = true)
+    timed = time_launches(d, reference)
+    for package in [unique(map(package_name, unfitted)); floor ? [:floor] : Symbol[]]
+        launches = [(taken, only(work).blocks) for (taken, work) in get(timed, package, ()) if length(work) == 1 && isfinite(only(work).blocks)]
+        if isempty(launches) || allequal(map(last, launches))
+            keep!(d.calibration, d.calibration_path, memory_key(package, "start"), 0.0)
+        else
+            (taken_by_fewest, fewest), (taken_by_most, most) = argmin(last, launches), argmax(last, launches)
+            keep_fit!(d, (memory_key(package, "start"),), ((taken_by_most - taken_by_fewest) / (most - fewest),), (SECONDS,), (0.0,))
         end
     end
 end

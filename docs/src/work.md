@@ -26,8 +26,9 @@ implementation states it for Tempest to price.
 Tempest prices the bytes on its package's memory, those read again from the
 cache, those passed within the cache where they fit it, as the launch that
 takes them finds them there, the flops on the line its package reaches for
-products of that class, and each function on the time it measured for it on
-the device (see `seconds`).
+products of that class, each function on the time it measured for it on
+the device, and each of its blocks on what a block takes to start, which a
+launch of an element a block is nearly all made of (see `seconds`).
 
 Functions applied inside a product's sweep, to its factors, are `swept`:
 each step's small tile of them stalls the sweep, and they cost many times

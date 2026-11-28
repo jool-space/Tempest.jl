@@ -45,7 +45,8 @@ bytes, at the rate one block reaches, `block` bytes a second, in each wave
 of the blocks the device runs at once (see `seconds`). Two such launches'
 estimates are told apart beyond `error`, the factor the fit of their form
 leaves unexplained (see `fit_step!`). A step of a fold a block recomputes
-apart takes `refold` (see `fit_refold!`).
+apart takes `refold` (see `fit_refold!`). Each block a launch states takes
+`start` to start, whatever it computes (see `fit_start!`).
 """
 struct Memory
     latency::Float64
@@ -54,6 +55,7 @@ struct Memory
     block::Float64
     error::Float64
     refold::Float64
+    start::Float64
 end
 
 """
@@ -110,7 +112,15 @@ function seconds(w::Work, r::Rates, memory::Memory, line, price = (regime, f) ->
     elementwise = (cost(:streamed, w.applied) + cost(:swept, w.swept) + cost(:inner, w.inner)) / share
     products = w.flops + w.recomputed == 0 ? 0.0 :
         line.latency + (w.split ? w.flops / line.split + w.recomputed / line.recompute : (w.flops + w.recomputed) / line.rate) / share
-    compute = products + elementwise
+    # A launch of many more blocks than the device runs at once takes its
+    # blocks' starts, however little each computes: on the GB10 a map of
+    # 8192×16 as 131,072 blocks of an element took 115 μs where 128 blocks
+    # of 1024 took 4, and of 65536×16 913 μs where 18, the same 0.87 ns a
+    # block under a body of 32 functions as under one. Qwen3.5-4B's
+    # gradient stored a factor by such a kernel, 190 μs for the 6.6
+    # estimated, where its tile of 1024 took 8.
+    starting = isfinite(w.blocks) ? w.blocks * memory.start : 0.0
+    compute = products + elementwise + starting
     # A sweep of many steps waits on each step's loads and on the chain of
     # functions it computes on them, one step after another, while the
     # blocks sweep side by side, a wave at a time: its time is the steps',
