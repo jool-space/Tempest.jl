@@ -184,6 +184,14 @@ function extent!(b, prefix, room = LIMIT)
     name
 end
 
+# A new extent of more than one element and at most `room`, or nothing.
+function wide_extent!(b, prefix, room)
+    room < 2 && return nothing
+    name = extent!(b, prefix, room)
+    b.extents[name] = max(b.extents[name], 2)
+    name
+end
+
 fresh!(b) = "v$(b.count += 1)"
 
 function emit!(b, dims, expression; tied = false)
@@ -788,12 +796,15 @@ end
 # spelled by an index, a view, a loop over the choices, or a batched product
 # of the slices gathered by pair (see `GroupedByKey`).
 function keyed_product!(b)
-    a = pick(b, v -> length(v.dims) == 2)
+    a = pick(b, v -> length(v.dims) == 2 && measure(v.dims[1], b.extents) > 1)
     a === nothing && return false
     Dd, Tt = a.dims
-    k = extent!(b, "K", 8)
-    e = extent!(b, "E", 8)
-    m = extent!(b, "M", LIMIT ÷ (elements(b, [Dd, Tt]) * measure(k, b.extents)))
+    # Of more than one element each: an axis of one is no axis, and a key of
+    # one expert, a weight of one row or one choice, groups nothing.
+    k = wide_extent!(b, "K", 8)
+    e = wide_extent!(b, "E", 8)
+    m = wide_extent!(b, "M", LIMIT ÷ (elements(b, [Dd, Tt]) * measure(k, b.extents)))
+    m === nothing && return false
     # An argument, never a global: an array the program holds as a constant
     # is indexed by Base, which cannot index by a traced key.
     push!(b.args, Arg("W$(count(a -> startswith(a.name, "W"), b.args) + 1)", [Dd, m, e]; scale = 1 / sqrt(max(1, measure(Dd, b.extents)))))

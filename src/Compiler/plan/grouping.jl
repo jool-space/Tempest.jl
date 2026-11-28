@@ -50,7 +50,8 @@ Base.hash(k::PairKey, h::UInt) = hash((k.value, k.index, k.lo, k.hi), h)
 
 # The key a gather is, read over a domain of extents `extents`, and the axes
 # of the domain its pairs are, in the pairs' order; nothing where its index
-# is not constants and distinct variables, each spanning its axis.
+# is not constants and distinct variables, each spanning its axis, nor
+# constants and one variable's digits (`flat_key`).
 function pair_key(a::Indirect, extents, values)
     index = Affine[]
     axes = Int[]
@@ -61,17 +62,46 @@ function pair_key(a::Indirect, extents, values)
         elseif e.constant == 0 && length(e.terms) == 1 && e.terms[1].first isa Var && e.terms[1].second == 1
             n = e.terms[1].first.n
             n in axes && return nothing
-            extents[n] == values[a.value].dims[p] || return nothing
+            extents[n] == values[a.value].dims[p] || return flat_key(a, extents, values)
             push!(axes, n)
             push!(dims, extents[n])
             push!(index, var(length(axes)))
         else
-            return nothing
+            return flat_key(a, extents, values)
         end
     end
     isempty(axes) && return nothing
     PairKey(a.value, Tuple(index), a.lo, a.hi, dims), axes
 end
+
+# The key a gather is where its index is constants and the digits of one
+# variable spanning the positions the others leave, first fastest, as
+# `w[:, :, vec(idx)]` reads `idx` at `(p mod k, p ÷ k)`: its pairs are that
+# variable's positions, one axis.
+function flat_key(a::Indirect, extents, values)
+    d = Domain(extents)
+    dims = values[a.value].dims
+    free = [p for (p, e) in enumerate(a.index) if !isconstant(e)]
+    variables = unique(t.first.n for e in a.index[free] for t in variable_terms(e))
+    length(variables) == 1 || return nothing
+    n = only(variables)
+    extents[n] == prod(dims[free]) || return nothing
+    stride = 1
+    index = Affine[]
+    for (p, e) in enumerate(a.index)
+        isconstant(e) && (push!(index, e); continue)
+        fmod(fdiv(var(n), stride, d), dims[p], d) == e || return nothing
+        push!(index, fmod(fdiv(var(1), stride, Domain((extents[n],))), dims[p], Domain((extents[n],))))
+        stride *= dims[p]
+    end
+    PairKey(a.value, Tuple(index), a.lo, a.hi, [extents[n]]), [n]
+end
+
+# The variables an expression mentions, inside divisions and remainders.
+variable_terms(e::Affine) = reduce(vcat, (variable_terms(t.first) for t in e.terms); init = Pair{Var, Int}[])
+variable_terms(a::Var) = [a => 1]
+variable_terms(a::Union{Div, Mod}) = variable_terms(a.e)
+variable_terms(::Indirect) = [Var(0) => 1]
 
 # Each gather in an expression, those inside another's index among them.
 function gathers!(found, e::Affine)
@@ -193,15 +223,17 @@ function tile_reads(graph, id, key, carriers)
 end
 
 # The keys a read of `graph` through `key` at `pairs` can hold: an index
-# expression that is the key and a constant reads within its value's axis.
-function key_bounds(graph, reads, key, pairs, extents, lo, hi)
+# expression that is the key and a constant reads within its value's axis;
+# nothing where no read is one.
+function key_bounds(graph, reads, key, pairs, extents)
+    lo, hi = typemin(Int), typemax(Int)
     for (value, index) in reads, (p, e) in enumerate(index)
         length(e.terms) == 1 && e.terms[1].second == 1 && e.terms[1].first isa Indirect &&
             is_key(e.terms[1].first, key, pairs, graph.values, extents) || continue
         lo = max(lo, -e.constant)
         hi = min(hi, graph.values[value].dims[p] - 1 - e.constant)
     end
-    lo, hi
+    lo == typemin(Int) ? nothing : (lo, hi)
 end
 
 """
@@ -221,7 +253,8 @@ form. A region's members are the values that carry the pairs and lead,
 through such values, to a product: so the slot order is kept through the maps
 between two products of a key, and undone where the last's results are read
 by what reads them otherwise. Its keys lie within what the products' reads
-of the tile bound them to, as a gather reads within its value. A
+of the tile bound them to, as a gather reads within its value, and a key no
+read bounds has no region. A
 recurrence's values carry no key, and a value carries one key, the first.
 """
 function key_regions(graph::IndexGraph)
@@ -256,8 +289,13 @@ function key_regions(graph::IndexGraph)
             tiles = tile_reads(graph, id, key, carriers)
             isempty(tiles) && continue
             push!(products, id)
-            lo, hi = key_bounds(graph, tiles, key, own_axes(values[id])[pairs], values[id].definition.iteration, lo, hi)
+            bounds = key_bounds(graph, tiles, key, own_axes(values[id])[pairs], values[id].definition.iteration)
+            bounds === nothing || ((lo, hi) = (max(lo, bounds[1]), min(hi, bounds[2])))
         end
+        # A key no product's read bounds, `(k + 1) mod n` where the lowering
+        # took the read to lie within the axis, holds keys the bucketing
+        # cannot count by.
+        hi - lo < typemax(Int32) || continue
         # A key of one value leaves nothing to bucket, and one the program
         # holds as a constant whose pairs hold distinct values shares no
         # tile: its forms only add work, as GPT's rotary half swap would.
