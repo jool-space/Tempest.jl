@@ -55,6 +55,9 @@ end
     w, idx = data(6, 4; scale = 0.3), Int32[1, 3, 3, 2, 4]
     gathered = lowered((w, idx) -> w[:, idx] .* 2, w, idx)
     @test C.with_forms(gathered, C.form_laws(T.CPUTarget())) === gathered
+    # A gather through a gather (fuzz seed 2000710) is no key of pairs.
+    nested = lowered((x, i, j) -> sum(x[i][j] .* 2), data(7), Int16[3, 5], Int8[2, 1])
+    @test C.with_forms(nested, C.form_laws(T.CPUTarget())) === nested
 end
 
 @testset "a key the program holds as a constant shares tiles only where it repeats" begin

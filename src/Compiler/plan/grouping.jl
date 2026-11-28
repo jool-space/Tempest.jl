@@ -83,7 +83,7 @@ function flat_key(a::Indirect, extents, values)
     dims = values[a.value].dims
     free = [p for (p, e) in enumerate(a.index) if !isconstant(e)]
     variables = unique(t.first.n for e in a.index[free] for t in variable_terms(e))
-    length(variables) == 1 || return nothing
+    length(variables) == 1 && only(variables) > 0 || return nothing
     n = only(variables)
     extents[n] == prod(dims[free]) || return nothing
     stride = 1
@@ -97,7 +97,8 @@ function flat_key(a::Indirect, extents, values)
     PairKey(a.value, Tuple(index), a.lo, a.hi, [extents[n]]), [n]
 end
 
-# The variables an expression mentions, inside divisions and remainders.
+# The variables an expression mentions, inside divisions and remainders, a
+# gather standing as variable 0: its value is no variable's digit.
 variable_terms(e::Affine) = reduce(vcat, (variable_terms(t.first) for t in e.terms); init = Pair{Var, Int}[])
 variable_terms(a::Var) = [a => 1]
 variable_terms(a::Union{Div, Mod}) = variable_terms(a.e)
