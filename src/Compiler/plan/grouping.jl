@@ -10,7 +10,7 @@
 # launches the gathered form does without; the price chooses.
 
 """
-    GroupedByKey(blocks = (16, 32, 64, 128))
+    GroupedByKey(blocks = [16, 32, 64, 128])
 
 The law that computes the values carrying a key's pairs to the products
 that read a tile through it with the pairs bucketed by key value into
@@ -22,7 +22,7 @@ struct GroupedByKey <: FormLaw
     blocks::Vector{Int}
 end
 
-GroupedByKey(blocks = (16, 32, 64, 128)) = GroupedByKey(collect(Int, blocks))
+GroupedByKey() = GroupedByKey([16, 32, 64, 128])
 
 rounds_as_program(::GroupedByKey) = true
 
