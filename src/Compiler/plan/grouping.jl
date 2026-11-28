@@ -258,8 +258,10 @@ function key_regions(graph::IndexGraph)
             push!(products, id)
             lo, hi = key_bounds(graph, tiles, key, own_axes(values[id])[pairs], values[id].definition.iteration, lo, hi)
         end
-        # A key of one value leaves nothing to bucket.
-        (isempty(products) || lo >= hi) && continue
+        # A key of one value leaves nothing to bucket, and one the program
+        # holds as a constant whose pairs hold distinct values shares no
+        # tile: its forms only add work, as GPT's rotary half swap would.
+        (isempty(products) || lo >= hi || distinct_constant(graph, key)) && continue
         leads = Set(products)
         for id in sort!(collect(keys(carriers)); rev = true)
             any(in(leads), users[id]) && push!(leads, id)
@@ -270,6 +272,14 @@ function key_regions(graph::IndexGraph)
         push!(regions, KeyRegion(key, lo, hi, members, exits))
     end
     regions
+end
+
+# Whether `key` reads a constant array whose values at the pairs are distinct.
+function distinct_constant(graph, key)
+    d = graph.values[key.value].definition
+    d isa ConstantArray || return false
+    at(pair) = Tuple(isconstant(e) ? e.constant + 1 : pair[e.terms[1].first.n] for e in key.index)
+    allunique(d.data[at(pair)...] for pair in Iterators.product((1:n for n in key.dims)...))
 end
 
 function regions_of(law::GroupedByKey, graph)

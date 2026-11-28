@@ -57,6 +57,15 @@ end
     @test C.with_forms(gathered, C.form_laws(T.CPUTarget())) === gathered
 end
 
+@testset "a key the program holds as a constant shares tiles only where it repeats" begin
+    w, x = data(6, 5, 4; scale = 0.3), data(6, 4; scale = 0.2)
+    product(perm) = (w, x) -> dropdims(sum(w[:, :, perm] .* reshape(x, 6, 1, 4); dims = 1); dims = 1)
+    distinct = lowered(product(Int32[2, 4, 1, 3]), w, x)
+    @test C.with_forms(distinct, C.form_laws(T.CPUTarget())) === distinct
+    repeated = lowered(product(Int32[2, 2, 1, 2]), w, x)
+    @test C.site_forms(C.with_forms(repeated, C.form_laws(T.CPUTarget()))) == Dict(1 => ("GroupedByKey", 5))
+end
+
 @testset "setup plans the graph with forms, and decisions replay" begin
     args = arguments(6)
     program = trace(experts, args...)
