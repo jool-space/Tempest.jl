@@ -49,15 +49,17 @@ function plan(graph::IndexGraph; fixed = Vector{Int}[], recompute = (), store = 
 end
 
 """
-What forming every plan of one graph shares, whatever the planner is given:
-the graph as given and with its results stored, what runs, the results, each
-value's ancestors, the values that read each, and through a gather too
+What forming every plan of one resolution of a graph shares (see
+`Resolution`), whatever else the planner is given: the resolution, the graph
+as given and with its results stored, what runs, the results, each value's
+ancestors, the values that read each, and through a gather too
 (`followers`, those that run only), how many crossings each comes after
 (`awaits`: what it waits for of other devices), the recurrences, and the
 seeds of the kernels other than the fixed sets', in the order they form
 (see `Seed`).
 """
 struct Grounds
+    resolution::Resolution
     source::IndexGraph
     graph::IndexGraph
     live::BitVector
@@ -83,7 +85,7 @@ function Grounds(source::IndexGraph, s, up = ancestors(s.graph))
         live[id] && push!(followers[r], id)
     end
     foreach(unique!, followers)
-    recurring = recurrences(graph, up)
+    recurring = s.resolution.recurring
     # Scans first, so that a fold along a scan's axes rides its sweep, wherever
     # it is in the graph; folds by key last, so that they join a group over
     # their iteration where one forms. Then the maps, constants and inputs
@@ -96,7 +98,7 @@ function Grounds(source::IndexGraph, s, up = ancestors(s.graph))
         [MapSeed(id) for id in maps]]
     crossed = BitVector(v.definition isa Crossed for v in values)
     awaits = any(crossed) ? [count(up[id] .& crossed) for id in 1:n] : zeros(Int, n)
-    Grounds(source, graph, live, s.results, up, readers(graph), followers, awaits, recurring, seeds)
+    Grounds(s.resolution, source, graph, live, s.results, up, s.resolution.users, followers, awaits, recurring, seeds)
 end
 
 """

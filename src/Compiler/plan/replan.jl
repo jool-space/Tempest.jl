@@ -47,7 +47,8 @@ from `p`'s, and a kernel that read a value they redefine forms again (see
 function replanned(p::Planned, change::Inputs)
     i = merge(p.inputs, change)
     tally!(:plans)
-    s = storing(p.grounds.source; i.recompute, i.store, i.ride, i.forms)
+    resolution = i.forms == p.inputs.forms ? p.grounds.resolution : Resolution(p.grounds.source, i.forms)
+    s = storing(resolution; i.recompute, i.store, i.ride)
     # A result copied in one resolution and read as it is in another numbers
     # the two graphs apart, and nothing formed in one is of the other.
     length(s.graph.values) == length(p.grounds.graph.values) || return Planned(p.grounds.source, i)
