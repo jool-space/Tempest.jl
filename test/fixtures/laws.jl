@@ -70,11 +70,14 @@ twinnable(graph) = [id for (id, v) in enumerate(graph.values) if v.definition is
 
 # Each value of `graph`, by its id, as `formed`, the graph with forms made of
 # it, numbers the program's own form of it: the values of a site's forms sit
-# between the program's own and the site (see `with_forms`).
+# between the program's own and the site (see `with_forms`), and the sites
+# `graph` held are numbered before those made of it.
 function own_ids(formed, graph)
     of_forms = falses(length(formed.values))
+    # The sites `graph` held already are the program's values too.
+    held = maximum((v.definition.site for v in graph.values if v.definition isa C.OneOf); init = 0)
     for (site, v) in enumerate(formed.values)
-        v.definition isa C.OneOf || continue
+        v.definition isa C.OneOf && v.definition.site > held || continue
         of_forms[(first(v.definition.forms).value + 1):site] .= true
     end
     own = findall(!, of_forms)
