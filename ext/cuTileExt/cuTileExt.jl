@@ -968,7 +968,7 @@ function claimed(generator::cuTileGenerator, target::CUDATarget, g::GroupView)
     # A pointwise kernel writes its outputs and scatters its folds by key; a
     # group with another fold, one over no axes say, is not one.
     s.sketch === :pointwise && any(r -> !g.values[r].keyed, g.reductions) && return Claim[]
-    moved(claim) = sum(w -> w.bytes + w.reread + w.passed, estimate(generator, claim, target, g); init = 0.0)
+    moved(claim) = sum(w -> w.bytes + sum(x -> x.bytes, w.rereads; init = 0.0) + w.passed, estimate(generator, claim, target, g); init = 0.0)
     sort!([Claim(chunked(Context(g, x))) for x in schedules]; by = moved)
 end
 
@@ -1307,31 +1307,38 @@ function estimated(::cuTileGenerator, claim::Claim, target, g::GroupView)
         isempty(ts) ? typemax(Int) : reached_elements(ts, g.values[v].dims, domain; run = sector_elements(g.values[v].eltype))
     end
     # Through a gather, each block reads its key's elements apart from the
-    # others that do, from memory: Inkling's experts at 64 tokens, each
-    # (token, expert) pair's rows a streamed sweep's blocks, read 512 experts
-    # of 128 and took 35.6 ms, priced at 11.5 for reading each expert once
-    # and at 33.9 for each pair's. A product's tiles share what they read
-    # through the cache within one position of the axes its grid binds a
-    # position per block, and only there: keyed at those axes, its blocks
-    # read their keys apart too. Inkling's experts' gate and up rows, 160
-    # blocks of 16 slots each reading the expert its key names, 160 keys
-    # drawn alike, took 8.0 ms, priced at 3.7 for the 91 experts they reach
-    # and at 6.3 for each block's.
+    # others that do: Inkling's experts at 64 tokens, each (token, expert)
+    # pair's rows a streamed sweep's blocks, read 512 experts of 128 and took
+    # 35.6 ms, priced at 11.5 for reading each expert once and at 33.9 for
+    # each pair's. A product's tiles share what they read through the cache
+    # within one position of the axes its grid binds a position per block,
+    # and only there: keyed at those axes, its blocks read their keys apart
+    # too. Inkling's experts' gate and up rows, 160 blocks of 16 slots each
+    # reading the expert its key names, 160 keys drawn alike, took 8.0 ms,
+    # priced at 3.7 for the 91 experts they reach and at 6.3 for each
+    # block's. The visits past the keys reached are read again, and any block
+    # may come back to any key: from memory where the keys' rows do not fit
+    # the cache, as the experts' do not, and from the cache where they do, as
+    # 64 rows of 4 KiB that 65536 keys visit, which took 322 μs and were
+    # priced at 987 when every visit came from memory.
     per_block = s.sketch === :product ? [a for ax in s.tiling[4:end] if !ax.reduced for a in ax.axes] : nothing
     keyed_apart(t) = per_block === nothing || keyed_along(t, per_block, length(g.domain))
     apart(v) = reads_apart([l for (_, l) in loads_of(v) if keyed_apart(l)], g.values[v], domain)
     elements(k, a) = k.name != INITIAL_STATES && a.buffer isa Int && a.buffer in keyed ? combined(a.buffer) :
-        a.buffer isa Int ? min(reachable(a, sector_elements(element(a))), reach_of(a.buffer)) * apart(a.buffer) : reachable(a)
+        a.buffer isa Int ? min(reachable(a, sector_elements(element(a))), reach_of(a.buffer)) : reachable(a)
     map(enumerate(kernels)) do (i, kernel)
         moved(a) = elements(kernel, a) * sizeof(element(a)) * (i == main && a.buffer isa Int ? share(a.buffer) : 1.0)
-        bytes = sum(a -> a.buffer isa Int ? moved(a) : 0.0, kernel.args; init = 0.0)
-        passed = sum(a -> a.buffer isa Int ? 0.0 : moved(a), kernel.args; init = 0.0)
-        reread = i == main ? sum(a -> a.buffer isa Int ? moved(a) * rereads(a.buffer) : 0.0, kernel.args; init = 0.0) : 0.0
-        rereading = i == main ? sum(a -> a.buffer isa Int && rereads(a.buffer) > 0 ? moved(a) : 0.0, kernel.args; init = 0.0) : 0.0
+        visited(a) = moved(a) * apart(a.buffer)
         blocks = prod(kernel.grid; init = 1)
-        i == main ? Work(bytes; reread, rereading, passed, flops, recomputed, factor, blocks, split = s.splits > 1, applied = streaming, swept, inner, steps,
-            step_runs, stepped, refold_steps) :
-            Work(bytes; passed, blocks)
+        stored = [a for a in kernel.args if a.buffer isa Int]
+        bytes = sum(moved, stored; init = 0.0)
+        passed = sum(a -> a.buffer isa Int ? 0.0 : moved(a), kernel.args; init = 0.0)
+        keyed_visits = [Reread(visited(a) - moved(a), moved(a), 1.0) for a in stored if apart(a.buffer) > 1]
+        i == main || return Work(bytes; rereads = keyed_visits, passed, blocks)
+        along_grid = [a for a in stored if rereads(a.buffer) > 0]
+        read_again = Reread(sum(a -> visited(a) * rereads(a.buffer), along_grid; init = 0.0), sum(visited, along_grid; init = 0.0), blocks)
+        Work(bytes; rereads = [keyed_visits; read_again], passed, flops, recomputed, factor, blocks, split = s.splits > 1, applied = streaming, swept, inner,
+            steps, step_runs, stepped, refold_steps)
     end
 end
 

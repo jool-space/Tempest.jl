@@ -11,7 +11,7 @@ module Implement
 using Republic: @republic
 @republic republic=false inherit=:public using ..IR
 
-public Implementation, Work, package_of, loaded, claims, variants, estimate, resources, build_claim, repoints, repoint!, candidates,
+public Implementation, Work, Reread, package_of, loaded, claims, variants, estimate, resources, build_claim, repoints, repoint!, candidates,
     record_name, recomputes_folds, in_place, lowers, compiling, recurrence_axes
 
 include("groups.jl")
@@ -28,17 +28,30 @@ library's graph, they keep in a table a lock guards.
 abstract type Implementation end
 
 """
-    Work(bytes; reread = 0, rereading = 0, passed = 0, flops = 0, recomputed = 0, factor = Float32, blocks = Inf, split = false, applied = [], swept = [], inner = [], steps = 0, step_runs = [], stepped = [], refold_steps = 0)
+    Reread(bytes, held, among)
+
+What a launch reads again: `bytes` read again, beyond the first time, which
+come back to `held` bytes, each once, divided among `among` of its blocks.
+The blocks the device runs at once come back to their share of `held`, and
+read it again from the cache where that share fits it, from memory where not
+(see `seconds`). Blocks that read again what their neighbours along the grid
+read divide it among the launch's blocks; blocks that read by keys drawn
+alike may each come back to any of it, which divides it among none: one.
+"""
+struct Reread
+    bytes::Float64
+    held::Float64
+    among::Float64
+end
+
+"""
+    Work(bytes; rereads = [], passed = 0, flops = 0, recomputed = 0, factor = Float32, blocks = Inf, split = false, applied = [], swept = [], inner = [], steps = 0, step_runs = [], stepped = [], refold_steps = 0)
 
 One launch's work, which Tempest prices (see the manual's page
 [A launch's work](@ref)):
 
-- `bytes`: bytes moved;
-- `reread`: bytes it reads again, what its blocks read of an argument beyond
-  the first time;
-- `rereading`: the bytes of the arguments it reads again, each once: the
-  blocks the device runs at once read again their share of them, from the
-  cache where that share fits it, from memory where not;
+- `bytes`: bytes moved, each read once;
+- `rereads`: what it reads again, beyond the first time, each a `Reread`;
 - `passed`: bytes it passes to or takes from another of its claim's
   launches, partial results in a workspace, as a split sum's parts;
 - `flops`, `factor`: flops of products whose factors are of type `factor`;
@@ -63,8 +76,7 @@ functions alone.
 """
 struct Work
     bytes::Float64
-    reread::Float64
-    rereading::Float64
+    rereads::Vector{Reread}
     passed::Float64
     flops::Float64
     recomputed::Float64
@@ -80,10 +92,10 @@ struct Work
     refold_steps::Float64
 end
 
-Work(bytes; reread = 0.0, rereading = 0.0, passed = 0.0, flops = 0.0, recomputed = 0.0, factor = Float32, blocks = Inf, split = false,
+Work(bytes; rereads = Reread[], passed = 0.0, flops = 0.0, recomputed = 0.0, factor = Float32, blocks = Inf, split = false,
     applied = Pair{Any, Float64}[], swept = Pair{Any, Float64}[], inner = Pair{Any, Float64}[], steps = 0.0, step_runs = Pair{Float64, Float64}[],
     stepped = Pair{Any, Float64}[], refold_steps = 0.0) =
-    Work(bytes, reread, rereading, passed, flops, recomputed, factor, blocks, split, applied, swept, inner, steps, step_runs, stepped, refold_steps)
+    Work(bytes, rereads, passed, flops, recomputed, factor, blocks, split, applied, swept, inner, steps, step_runs, stepped, refold_steps)
 
 """
     package_of(implementation) -> Symbol

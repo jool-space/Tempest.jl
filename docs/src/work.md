@@ -7,9 +7,8 @@ implementation states it for Tempest to price.
 
 | field | what it states |
 |:--|:--|
-| `bytes` | bytes moved |
-| `reread` | bytes it reads again (what its blocks read of an argument beyond the first time) |
-| `rereading` | the bytes of the arguments it reads again, each once: the blocks the device runs at once read again their share of them |
+| `bytes` | bytes moved, each read once |
+| `rereads` | what it reads again beyond the first time, each a [`Reread`](@ref Tempest.Compiler.Implement.Reread): bytes read again, the bytes they come back to, and the blocks among which those divide |
 | `passed` | bytes it passes to or takes from another of its claim's launches (partial results in a workspace, as a split sum's parts) |
 | `flops`, `factor` | flops of products whose factors are of type `factor` |
 | `recomputed` | flops of folds it recomputes inside them |
@@ -25,8 +24,8 @@ implementation states it for Tempest to price.
 ## How it is priced
 
 Tempest prices the bytes on its package's memory, those read again from the
-cache where what the blocks the device runs at once read again fits it, those
-passed within the cache where they fit it, as the launch that
+cache where what the blocks the device runs at once come back to fits it and
+from memory where not, those passed within the cache where they fit it, as the launch that
 takes them finds them there, the flops on the line its package reaches for
 products of that class, each function on the time it measured for it on
 the device, and each of its blocks on what a block takes to start, which a

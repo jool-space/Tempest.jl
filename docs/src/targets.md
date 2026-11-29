@@ -29,6 +29,7 @@ Tempest.Compiler.floor_launch
 Tempest.Compiler.ScalarKernel
 Tempest.Compiler.accumulate!
 Tempest.Compiler.floor_split
+Tempest.Compiler.floor_lanes
 Tempest.Compiler.Split
 Tempest.Compiler.merge_lanes
 Tempest.Compiler.Step

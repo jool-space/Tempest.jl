@@ -8,7 +8,7 @@
 # target defines them for its type (see CUDAExt).
 
 public Target, CPUTarget, CUDATarget, target_for, device_of, default_device, home_device, at_home, on_device, Step, crosses, taken, crossing, stream, lane, link, on_stream, task_stream, event, record!, wait!, Scheduled, allocate, upload, upload!, download!, bindable, pointable, retarget!, task_state, device_name,
-    toolchain, measurable, time_launch, time_crossing, quiesce, device_rates, capture, recapture, replay, release, floor_launch, floor_split, ScalarKernel, Split,
+    toolchain, measurable, time_launch, time_crossing, quiesce, device_rates, capture, recapture, replay, release, floor_launch, floor_split, floor_lanes, ScalarKernel, Split,
     accumulate!, merge_lanes, implementations, numerics, permits_rewrites, form_laws, rounded_backward, deterministic, product_class
 
 "Where a program runs: `CPUTarget`, `CUDATarget`, or a type a package adds, defining the protocol of this file for it."
@@ -369,6 +369,15 @@ which deals them among lanes. A target that splits runs a part's lanes
 together and merges their states with `merge_lanes`.
 """
 floor_split(::Target, items, positions, adjacent) = nothing
+
+"""
+    floor_lanes(target) -> Int
+
+The floor's neighbouring items that `target` runs side by side, one lane
+each, so that a load whose index does not move with them is one read for all
+of them: a warp's threads on a GPU; one by default, as on the CPU.
+"""
+floor_lanes(::Target) = 1
 
 ## Steps.
 

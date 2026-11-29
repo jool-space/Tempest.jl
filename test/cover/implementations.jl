@@ -157,6 +157,22 @@ end
     @test bytes(u -> u .+ vcat(u[2:end, :], u[end:end, :])) == bytes(u -> 2 .* u)
 end
 
+# An element that recomputes its column's sum reads the column at each of
+# the sum's positions, once for the lanes side by side along the column
+# where its index does not move with them: Inkling 2 Mini's controller
+# norms, recomputed so at each of 2304×512 elements, took 8.8 ms a kernel
+# where the floor priced reading each value once.
+@testset "the floor reads a fold recomputed at each element at its extent" begin
+    u = data(64, 8)
+    unit(x) = x ./ sqrt.(sum(abs2, x; dims = 1))
+    g = C.lower(trace(unit, u))
+    p = C.plan(g; recompute = [v for v in eachindex(g.values) if g.values[v].definition isa C.Reduction])
+    rereads(lanes) = sum(w -> sum(x -> x.bytes, w.rereads; init = 0.0), C.floor_estimate(p, only(p.groups), (items, positions, adjacent) -> nothing, lanes))
+    @test rereads(1) == 64 * 8 * 63 * sizeof(Float64)
+    @test rereads(32) == 64 * 8 * (64 / 32 - 1) * sizeof(Float64)
+    @test only(only(C.floor_estimate(p, only(p.groups))).rereads).held == sizeof(u)
+end
+
 # Folds recomputed one inside another multiply their extents in the floor's
 # bytes: six products of 1024 columns inside a recurrence's step are past
 # what an Int holds, and the floor is priced by them all the same.
