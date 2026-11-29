@@ -101,11 +101,16 @@ function seconds(w::Work, r::Rates, memory::Memory, line, price = (regime, f) ->
     in_steps = stepped(w)
     sectors = in_steps ? w.steps * w.blocks * sum(((run, b),) -> b / run * SECTOR_BYTES, w.step_runs; init = 0.0) : 0.0
     # What blocks read again, other blocks along the grid read just before:
-    # it comes from the cache, at the rate of a launch whose bytes fit it.
-    # So do partial results one launch passes to the next, where they fit.
+    # it comes from the cache, at the rate of a launch whose bytes fit it,
+    # where the cache holds what the blocks the device runs at once read
+    # again, their share of it; where it does not, the cache has let go of
+    # it by the time they read it again, and it comes from memory. So do
+    # partial results one launch passes to the next, where they fit.
+    again = w.rereading * min(1.0, r.blocks / w.blocks)
+    reread = w.reread / (again <= r.cache ? r.cached : r.bandwidth)
     passed = w.passed / (w.passed <= r.cache ? r.cached : r.bandwidth)
     moved = w.bytes + sectors
-    memory_seconds = memory.latency + (moved / (moved <= r.cache ? memory.bandwidth : r.bandwidth) + w.reread / r.cached + passed) / (in_steps ? 1.0 : share)
+    memory_seconds = memory.latency + (moved / (moved <= r.cache ? memory.bandwidth : r.bandwidth) + reread + passed) / (in_steps ? 1.0 : share)
     # Elementwise work: each function at its positions, at the seconds per
     # position measured for it on the device, in the regime it is applied in.
     cost(regime, pairs) = sum(((f, n),) -> n * price(regime, f), pairs; init = 0.0)

@@ -313,10 +313,13 @@ end
 # `coefficient` times it is lowest over them, the least for a positive
 # coefficient and the greatest for a negative one: a launch before the
 # kernel finds it for every tile and the block reads its own (see
-# `lanes_extreme`). Nothing otherwise, when the integer is not stored, or
-# when it may not fit an Int32.
+# `lanes_extreme`). Nothing otherwise, when the integer is not stored, or the
+# group does not read it, or when it may not fit an Int32. A group reads the
+# inputs a mask's formulas read (`Tempest.Compiler.mask_reads`), and no value
+# computed: the blocks of Inkling's experts bucketed by hand, masked past the
+# end of the last expert's slots, which a scan computes, are swept whole.
 function block_read(k, c::Context, a::Indirect, @nospecialize(indices), coefficient)
-    c.g.values[a.value].stored || return nothing
+    haskey(c.g.values, a.value) && c.g.values[a.value].stored || return nothing
     T = c.g.values[a.value].eltype
     typemin(Int32) <= typemin(T) && typemax(T) <= typemax(Int32) || return nothing
     axes, lanes = Int[], false
@@ -328,11 +331,7 @@ function block_read(k, c::Context, a::Indirect, @nospecialize(indices), coeffici
         i in axes || push!(axes, i)
         lanes |= c.s.tiling[i].tile > 1
     end
-    if !lanes
-        flat = argument!(k, flat_spec(c, a.value))
-        at = block_scalar(c, address(c.g.values[a.value], a.index, Domain(c.g.domain)), indices)
-        return :(Int32($flat[Int32(1) + $at]))
-    end
+    lanes || return block_scalar(k, c, a, indices)
     sort!(axes)
     counts = tile_counts(c, axes)
     key = (:extreme, a, coefficient > 0, axes, counts)

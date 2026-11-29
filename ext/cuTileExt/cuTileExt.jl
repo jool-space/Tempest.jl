@@ -234,8 +234,10 @@ end
 # address does not chain within a group, depends on an axis outside the
 # groups, or is not affine. The groups numbered in `scalar` are bound by the
 # grid, one index per block: the address may depend on them through any
-# formula, which becomes the view's offset per block, as does the part of the
-# address over such a group that does not chain.
+# formula, an index read at them among them, which becomes the view's offset
+# per block, as does the part of the address over such a group that does not
+# chain. So a block of slots bucketed by expert reads its expert's weights as
+# a strided tile a matrix product takes, where a gather read them lane by lane.
 Base.@nospecializeinfer function view_of(g::GroupView, v, @nospecialize(index), @nospecialize(groups...); scalar = ())
     domain = Domain(g.domain)
     limits = view_limits(g, v, index, groups)
@@ -263,17 +265,18 @@ Base.@nospecializeinfer function view_of(g::GroupView, v, @nospecialize(index), 
     if !isempty(rest)
         dynamic = Affine(0, Tuple(rest))
         bound = reduce(vcat, (groups[i] for i in scalar); init = Int[])
-        isempty(indirect_values(dynamic)) || return nothing
+        all(a -> read_per_block(g, a), indirect_atoms(dynamic)) || return nothing
         all(k -> k in bound || g.domain[k] == 1 || !mentions(dynamic, k), eachindex(g.domain)) || return nothing
         lo, hi = affine_range(dynamic, domain)
         # A formula that falls below zero, a position counted back from the
-        # end as a reversed axis's, takes the address's constant with it.
-        if lo < 0 && lo + e.constant >= 0
+        # end as a reversed axis's, takes the address's constant with it, as
+        # does a formula past a constant below zero, a one-based index's.
+        if (lo < 0 || e.constant < 0) && lo + e.constant >= 0
             lo, hi = lo + e.constant, hi + e.constant
             dynamic = Affine(e.constant, dynamic.terms)
             e = Affine(0, e.terms)
         end
-        lo >= 0 || return nothing
+        lo >= 0 && hi < typemax(Int32) || return nothing
         reach = hi + 1
     end
     for k in 1:length(g.domain)
@@ -286,6 +289,20 @@ Base.@nospecializeinfer function view_of(g::GroupView, v, @nospecialize(index), 
     all(i -> limits[i] == 0 || reversed[i] == 0 && strides[i] > 0, eachindex(limits)) || return nothing
     View(v, e.constant, Tuple(strides), Tuple(map(!=(0), strides)), dynamic, reach, Tuple(reversed), Tuple(limits))
 end
+
+# The step an offset per block moves in: every offset is a multiple of it,
+# which the view states as its last axis's stride, so that the compiler knows
+# each tile's alignment. Inkling's experts bucketed in blocks at 16 tokens,
+# each block's expert a 2304×2304 BFloat16 matrix, took 11.1 ms for their
+# gate and up products with the offset at a stride of one element, and 4.4
+# at its alignment.
+offset_align(e::Affine) = max(1, gcd(e.constant, map(t -> t.second, e.terms)...))
+
+# An index a block reads once from its buffer, at a formula of the axes the
+# grid binds (see `block_scalar`), into an Int32 offset.
+read_per_block(g::GroupView, a::Indirect) =
+    g.values[a.value].stored && g.values[a.value].eltype <: Integer && storage_length(g.values[a.value]) < typemax(Int32) &&
+    typemin(Int32) <= a.lo && a.hi <= typemax(Int32) && all(b -> read_per_block(g, b), indirect_atoms(a.index))
 
 """
 A load's view of one tile at a time, where no view of whole groups reads it
@@ -382,9 +399,7 @@ function lane_view(g::GroupView, v, e, tiling, splits)
     lo, hi = affine_range(dynamic, d)
     lo >= 0 && hi < typemax(Int32) || return nothing
     lanes = [(i, n, s) for ((i, n, _), s) in zip(lanes, strides)]
-    align = gcd(dynamic.constant, map(t -> t.second, dynamic.terms)...)
-    align == 0 && (align = 1)
-    LocalView(v, lanes, ntuple(i -> any(l -> l[1] == i && l[3] != 0, lanes), G), dynamic, hi + 1, align)
+    LocalView(v, lanes, ntuple(i -> any(l -> l[1] == i && l[3] != 0, lanes), G), dynamic, hi + 1, offset_align(dynamic))
 end
 
 const TILE_TYPES = Union{Float32, Float16, BFloat16, Bool, Int32, Int64}
@@ -549,6 +564,19 @@ fits(c) = held_bytes(c) <= HELD_BYTES && (recomputing(c.g) ? recomputing_fits(c)
     all(a -> loadable(c, Load(a.value, a.index); index = true), key_atoms(c.g)) &&
     all(r -> fold_tiles(c, r) !== nothing, partial_folds(c)) && storable(c))
 
+# Of a schedule and its refinement (see `refined`), the one the generator
+# takes, as a context: the schedule where it fits, but its refinement where
+# that fits and views what the schedule reads backward element by element,
+# along a piece the refinement's grid binds and counts from the end; nothing
+# when neither fits.
+function preferred(c, fits = fits)
+    fitting = fits(c)
+    by_element = fitting && reads_backward_by_element(c)
+    fitting && !by_element && return c
+    r = Context(c.g, refined(c))
+    fits(r) && !(by_element && reads_backward_by_element(r)) ? r : by_element ? c : nothing
+end
+
 # The values a kernel of the group stores through a view (see
 # `store_values!`): its outputs and the folds it keeps, but no fold by key,
 # which is stored at its keys; of a recurrence, the outputs something else
@@ -570,15 +598,21 @@ storable(c) = all(m -> output_view(c, m) !== nothing, written(c.g))
 """
 What a block of a sweep holds of what a step loads: each load of the
 group's terms (not of the folds it recomputes, which sweep tiles of their
-own) with the bytes it reads in one run, contiguous (see `run_bytes`), and
-its tile's bytes; none for a schedule that does not sweep in steps.
+own) with the bytes it reads in one run, contiguous (see `run_bytes`, and
+`gathered_run_bytes` for a load that gathers), and its tile's bytes; none
+for a schedule that does not sweep in steps.
 """
 function step_loads(c)
     found = Tuple{Load, Pair{Float64, Float64}}[]
     c.s.sketch in (:streamed, :split) || return found
     for t in subterms([c.g.terms[m] for m in members(c.g) if haskey(c.g.terms, m)])
-        t isa Load && !gathers(t) && mentions_within(t, length(c.g.domain)) || continue
+        t isa Load && mentions_within(t, length(c.g.domain)) || continue
         v = load_view(c, t.value, t.index)
+        if v === nothing && gathers(t)
+            lanes = prod(spanned_shape(c, t); init = 1)
+            push!(found, (t, gathered_run_bytes(c, t) => Float64(lanes * sizeof(c.g.values[t.value].eltype))))
+            continue
+        end
         lanes = v isa View ? prod(i -> v.spans[i] ? spanned_lanes(c, v, i) : 1, eachindex(v.spans); init = 1) :
             v isa LocalView ? prod(l -> l[3] != 0 ? l[2] : 1, v.lanes; init = 1) : 0
         push!(found, (t, run_bytes(c, t, v) => Float64(lanes * sizeof(c.g.values[t.value].eltype))))
@@ -615,6 +649,20 @@ function run_bytes(c, t::Load, v)
         end
     end
     Float64(run * sizeof(c.g.values[t.value].eltype))
+end
+
+# The bytes a load that gathers reads at a time, contiguous: lane by lane,
+# along the tile axis whose innermost axis its address steps one element at
+# a time, the index it reads held there, as a gathered expert's weights are
+# along their sum; one element where none does. A gathered sweep's steps
+# were priced as reading nothing, and Inkling's expert products, a step of
+# 128 rows by 32 of the sum, 64 bytes of each row, estimated best of their
+# tiles and took 1.28 times as long as 16 rows by 256.
+function gathered_run_bytes(c, t::Load)
+    e = address(c.g.values[t.value], t.index, Domain(c.g.domain))
+    unit = findfirst(ax -> coefficient(e, first(ax.axes)) == 1, c.s.tiling)
+    lanes = unit === nothing ? 1 : min(c.s.tiling[unit].tile, c.g.domain[first(c.s.tiling[unit].axes)])
+    Float64(lanes * sizeof(c.g.values[t.value].eltype))
 end
 
 # What a block holds of a step, the toolchain's: tileiras holds a step's
@@ -716,12 +764,8 @@ function scan_claims(g::GroupView)
     expressible(g) && !recomputing(g) || return Claim[]
     n(axes) = prod(k -> g.domain[k], axes; init = 1)
     maximum(n, (R, 1:(first(R) - 1), (last(R) + 1):length(g.domain))) < typemax(Int32) ÷ 2 || return Claim[]
-    c = Context(g, scan_schedule(g, R))
-    if !fits(c)
-        c = Context(g, refined(c))
-        fits(c) || return Claim[]
-    end
-    [Claim(c.s)]
+    c = preferred(Context(g, scan_schedule(g, R)))
+    c === nothing ? Claim[] : [Claim(c.s)]
 end
 
 # The scanned axes one tile axis, swept; the axes before them, which vary
@@ -760,9 +804,8 @@ function recomputing_claims(target, g::GroupView, A, B, C, reduced)
         axes = [TileAxis(collect(swept), n(swept), ts, true), TileAxis(collect(kept), n(kept), tk, false)]
         tiling = reduced == 1 ? axes : reverse(axes)
         isempty(C) || push!(tiling, TileAxis(collect(C), n(C), 1, false))
-        c = Context(g, TileSchedule(ts >= n(swept) ? :resident : :streamed, tiling, 1, nothing, 0, target.precision))
-        recomputing_fits(c) || (c = Context(g, refined(c)); recomputing_fits(c)) || continue
-        push!(found, Claim(c.s))
+        c = preferred(Context(g, TileSchedule(ts >= n(swept) ? :resident : :streamed, tiling, 1, nothing, 0, target.precision)), recomputing_fits)
+        c === nothing || push!(found, Claim(c.s))
     end
     found
 end
@@ -782,9 +825,9 @@ recomputing_fits(c) = all(m -> terms_expressible(c, (c.g.terms[m],); stats = tru
 # stream as one kernel while one fold among them, a product by a constant, is
 # not one; and one product's kernel steps each of its sums in every block, so
 # products that share nothing gain nothing there and hold many sums at once.
-function candidates(::cuTileGenerator, target::CUDATarget, p::Plan)
+function candidates(::cuTileGenerator, target::CUDATarget, p::Plan, groups)
     found = []
-    for g in group_views(p)
+    for g in group_views(p, groups)
         g.kind === :reduction && product_axes(g) === nothing || continue
         alike = Dict{Any, Vector{Int}}()
         for r in g.reductions
@@ -912,14 +955,15 @@ function claimed(generator::cuTileGenerator, target::CUDATarget, g::GroupView)
     maximum(axes -> prod(k -> g.domain[k], axes; init = 1), (A, B, C)) < typemax(Int32) ÷ 2 || return Claim[]
     recomputing(g) && return recomputing_claims(target, g, A, B, C, reduced)
     s = default_schedule(g, A, B, C, reduced)
-    c = Context(g, s)
+    c = preferred(Context(g, s))
+    c === nothing && return Claim[]
     # A schedule that reads a value a tile at a time reads again, from tile to
     # tile, what a view of whole axes reads once: its refinement, which cuts
     # the kept axes where a view does not chain, is a claim too. The two
     # compute alike; the first moves the fewer bytes, rereads counted.
-    schedules = !fits(c) ? [refined(c)] : tile_at_a_time(c) ? [s, refined(c)] : [s]
+    schedules = c.s !== s ? [c.s] : tile_at_a_time(c) ? [s, refined(c)] : [s]
     tiles(x) = [(ax.axes, ax.tile) for ax in x.tiling]
-    schedules = [x for (i, x) in enumerate(schedules) if (x === s || fits(Context(g, x))) && !any(y -> tiles(y) == tiles(x), schedules[1:(i - 1)])]
+    schedules = [x for (i, x) in enumerate(schedules) if (x === c.s || fits(Context(g, x))) && !any(y -> tiles(y) == tiles(x), schedules[1:(i - 1)])]
     isempty(schedules) && return Claim[]
     # A pointwise kernel writes its outputs and scatters its folds by key; a
     # group with another fold, one over no axes say, is not one.
@@ -1063,6 +1107,20 @@ Base.@nospecializeinfer function applied(c, @nospecialize(roots))
     (sorted(streaming), sorted(swept), sorted(inner))
 end
 
+# The times loads `ts` of value `val` read each element they reach: through a
+# gather, each block reads its key apart from the others that do.
+function reads_apart(ts, val, domain)
+    any(gathers, ts) || return 1.0
+    run = sector_elements(val.eltype)
+    reached = reached_elements(ts, val.dims, domain; run)
+    iszero(reached) ? 1.0 : reached_elements(ts, val.dims, domain; run, shared = false) / reached
+end
+
+# Whether load `t` gathers by keys that only `axes` of an `n`-axis domain
+# move: every index it gathers through mentions no other axis.
+keyed_along(t, axes, n) = gathers(t) &&
+    all(e -> isempty(indirect_values(e)) || all(a -> a in axes || !mentions(e, a), 1:n), t.index)
+
 # The blocks along kept tile axis `ax` that read what one of them reads
 # through load `t`: those that differ only in axes `t` does not mention. A
 # tile covering the innermost of several axes and part of the next leaves
@@ -1170,6 +1228,8 @@ function estimated(::cuTileGenerator, claim::Claim, target, g::GroupView)
         push!(get!(() -> Tuple{Int, Load}[], loading, t.value), (m, t))
     end
     loads_of(v) = get(loading, v, Tuple{Int, Load}[])
+    recomputed_loads = Set{Load}(l for m in members(g) if haskey(g.terms, m) for t in subterms((g.terms[m],); nested = true) if t isa Recomputed
+        for l in loads(t.body))
     function share(v)
         f = 0.0
         for (m, t) in loads_of(v)
@@ -1188,9 +1248,15 @@ function estimated(::cuTileGenerator, claim::Claim, target, g::GroupView)
     # A load is read again by every tile along a kept axis its index does not
     # mention, and by every block a split sweep gives a part of the swept axes
     # when it mentions none of them: a value is read as often as its most
-    # read load is. A product's tiles reuse what they read through the cache,
-    # by design, and are priced on their line.
+    # read load is. A product's tiles reuse what they read of its factors
+    # through the cache, by design, and are priced on their line; a fold it
+    # recomputes, each block sweeps for its own tile, reading its operands
+    # again: Inkling's experts at 512 tokens, the gate and up product
+    # recomputed inside the down product by each of its 18 blocks of rows,
+    # were priced at 16.8 ms for reading the experts once and took 348, and
+    # so priced were chosen over storing the gate and up product, 24.0.
     kept = [ax for ax in s.tiling if !ax.reduced]
+    rereading_loads(v) = s.sketch === :product ? [t for (_, t) in loads_of(v) if t in recomputed_loads] : [t for (_, t) in loads_of(v)]
     # The blocks that read what one block reads through load `t`.
     function readers(t)
         along = prod(ax -> reading_blocks(t, ax, g.domain), kept; init = 1)
@@ -1198,11 +1264,10 @@ function estimated(::cuTileGenerator, claim::Claim, target, g::GroupView)
         along * split
     end
     function times_read(v)
-        s.sketch === :product && return 1
         # Its own: the product's `n` above is a variable of `estimated`, and
         # assigned here it would be shared, and boxed.
         local n = 1
-        for (_, t) in loads_of(v)
+        for t in rereading_loads(v)
             n = max(n, readers(t))
         end
         n
@@ -1216,10 +1281,9 @@ function estimated(::cuTileGenerator, claim::Claim, target, g::GroupView)
     domain = Domain(g.domain)
     reached_at(t) = reached_elements((t,), g.values[t.value].dims, domain; run = sector_elements(g.values[t.value].eltype))
     function rereads(v)
-        s.sketch === :product && return 0.0
         local n = prod(g.values[v].dims; init = 1)
         again = 0.0
-        for t in unique(l for (_, l) in loads_of(v))
+        for t in unique(rereading_loads(v))
             again += reached_at(t) / n * (readers(t) - 1)
         end
         min(again, times_read(v) - 1)
@@ -1242,15 +1306,30 @@ function estimated(::cuTileGenerator, claim::Claim, target, g::GroupView)
         ts = [l for (_, l) in loads_of(v)]
         isempty(ts) ? typemax(Int) : reached_elements(ts, g.values[v].dims, domain; run = sector_elements(g.values[v].eltype))
     end
+    # Through a gather, each block reads its key's elements apart from the
+    # others that do, from memory: Inkling's experts at 64 tokens, each
+    # (token, expert) pair's rows a streamed sweep's blocks, read 512 experts
+    # of 128 and took 35.6 ms, priced at 11.5 for reading each expert once
+    # and at 33.9 for each pair's. A product's tiles share what they read
+    # through the cache within one position of the axes its grid binds a
+    # position per block, and only there: keyed at those axes, its blocks
+    # read their keys apart too. Inkling's experts' gate and up rows, 160
+    # blocks of 16 slots each reading the expert its key names, 160 keys
+    # drawn alike, took 8.0 ms, priced at 3.7 for the 91 experts they reach
+    # and at 6.3 for each block's.
+    per_block = s.sketch === :product ? [a for ax in s.tiling[4:end] if !ax.reduced for a in ax.axes] : nothing
+    keyed_apart(t) = per_block === nothing || keyed_along(t, per_block, length(g.domain))
+    apart(v) = reads_apart([l for (_, l) in loads_of(v) if keyed_apart(l)], g.values[v], domain)
     elements(k, a) = k.name != INITIAL_STATES && a.buffer isa Int && a.buffer in keyed ? combined(a.buffer) :
-        a.buffer isa Int ? min(reachable(a, sector_elements(element(a))), reach_of(a.buffer)) : reachable(a)
+        a.buffer isa Int ? min(reachable(a, sector_elements(element(a))), reach_of(a.buffer)) * apart(a.buffer) : reachable(a)
     map(enumerate(kernels)) do (i, kernel)
         moved(a) = elements(kernel, a) * sizeof(element(a)) * (i == main && a.buffer isa Int ? share(a.buffer) : 1.0)
         bytes = sum(a -> a.buffer isa Int ? moved(a) : 0.0, kernel.args; init = 0.0)
         passed = sum(a -> a.buffer isa Int ? 0.0 : moved(a), kernel.args; init = 0.0)
         reread = i == main ? sum(a -> a.buffer isa Int ? moved(a) * rereads(a.buffer) : 0.0, kernel.args; init = 0.0) : 0.0
+        rereading = i == main ? sum(a -> a.buffer isa Int && rereads(a.buffer) > 0 ? moved(a) : 0.0, kernel.args; init = 0.0) : 0.0
         blocks = prod(kernel.grid; init = 1)
-        i == main ? Work(bytes; reread, passed, flops, recomputed, factor, blocks, split = s.splits > 1, applied = streaming, swept, inner, steps,
+        i == main ? Work(bytes; reread, rereading, passed, flops, recomputed, factor, blocks, split = s.splits > 1, applied = streaming, swept, inner, steps,
             step_runs, stepped, refold_steps) :
             Work(bytes; passed, blocks)
     end

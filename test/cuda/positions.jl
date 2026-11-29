@@ -57,6 +57,36 @@ const CHUNKED = [
     end
 end
 
+# Reads backward along an axis a tile spans load element by element, at
+# addresses counted down lane by lane: a lag sum with its taps reversed, as a
+# short convolution's, reversals along either axis, a read stepped down by
+# two and one counted back from an offset, a sum along the axis read
+# reversed, and a product with a factor reversed along its sum. A sum along
+# another axis than the reversed one views it, the reversed axis bound by the
+# grid and counted from the end, and gathers nothing (`gathered` false).
+const BACKWARD = [
+    ("a lag sum with its taps reversed", (taps, w) -> sum(taps[:, end:-1:1] .* w; dims = 2), (data(64, 4), data(64, 4, 16)), true),
+    ("reversed along the first axis", x -> reverse(x; dims = 1) .* 2, (data(64, 16),), true),
+    ("reversed along the second axis", x -> reverse(x; dims = 2) .* 2, (data(64, 16),), true),
+    ("stepped down by two", x -> x[end:-2:1, :] .* 2, (data(64, 16),), true),
+    ("counted back from an offset", x -> x[(end - 1):-1:2, :] .* 2, (data(66, 16),), true),
+    ("a sum along the axis read reversed", (x, y) -> sum(reverse(x; dims = 1) .* y; dims = 1), (data(64, 16), data(64, 16)), true),
+    ("a product with a factor reversed along its sum", (a, b) -> reverse(a; dims = 2) * b, (data(128, 64; scale = 0.1), data(64, 96; scale = 0.1)), true),
+    ("a sum along another axis than the reversed one", (x, y) -> sum(reverse(x; dims = 2) .* y; dims = 1), (data(64, 16), data(64, 16)), false),
+]
+
+@testset "reads backward on cuTile" begin
+    ext = Base.get_extension(Tempest, :cuTileExt)
+    @testset "$name" for (name, f, args, gathered) in BACKWARD
+        args = map(single, args)
+        p = trace(f, args...)
+        ex = prepare(p, map(CuArray, args)...; target = T.CUDATarget(T.cuTileGenerator()))
+        @test all(d -> d isa ext.BuiltTiles, ex.kernels)
+        @test any(d -> any(t -> occursin("tile_gather", string(ext.source(t))), d.kernels), ex.kernels) == gathered
+        @test agree(C.leaves(outputs(execute!(ex))), C.leaves(interpret(p, args...)); rtol = 1.0e-4)
+    end
+end
+
 # The dropout fixture's hash, wrapping Int32 multiplies and logical shifts on
 # tiles, is one tile kernel: cuTile emits bytecode the assembler takes.
 @testset "an integer hash (wrapping multiplies, logical shifts) on Int32 tiles" begin

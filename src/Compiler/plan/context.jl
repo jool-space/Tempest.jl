@@ -33,23 +33,59 @@ abstract type Forming end
 # reads more.
 function ancestors(graph)
     n = length(graph.values)
-    up = [falses(n) for _ in 1:n]
+    ancestors!(graph, [falses(n) for _ in 1:n], trues(n))
+end
+
+# The ancestors of `graph`'s values, where those of each value `found` holds
+# are found already and those of the rest (`finding`) are not, found in place.
+function ancestors!(graph, found, finding)
+    ids = findall(finding)
+    carried = [(c, f) for (c, f) in carried_pairs(graph) if finding[c]]
+    grown = true
+    while grown
+        grown = false
+        for id in ids, o in operands(graph.values[id].definition), r in read_values(o)
+            found[id][r] = true
+            found[id] .|= found[r]
+        end
+        for (c, f) in carried
+            before = count(found[c])
+            found[c][f] = true
+            found[c] .|= found[f]
+            grown |= count(found[c]) > before
+        end
+    end
+    found
+end
+
+# The values of `graph` at or below one defined otherwise than in another
+# graph of as many values (`defined_otherwise`): each such value, each value
+# that reads one, and each state carried from one. What is found of a value
+# by walking what it reads is found again of these alone.
+function defined_below(graph, defined_otherwise)
+    again = copy(defined_otherwise)
     carried = carried_pairs(graph)
     grown = true
     while grown
         grown = false
-        for (id, v) in enumerate(graph.values), o in operands(v.definition), r in read_values(o)
-            up[id][r] = true
-            up[id] .|= up[r]
+        for (id, v) in enumerate(graph.values)
+            again[id] && continue
+            any(o -> any(r -> again[r], read_values(o)), operands(v.definition)) || continue
+            again[id] = grown = true
         end
         for (c, f) in carried
-            before = count(up[c])
-            up[c][f] = true
-            up[c] .|= up[f]
-            grown |= count(up[c]) > before
+            again[f] && !again[c] && (again[c] = grown = true)
         end
     end
-    up
+    again
+end
+
+# The ancestors of `graph`'s values, given those of another graph of as many
+# values (`before`), found again of the values `again` holds alone (see
+# `defined_below`).
+function ancestors_below(graph, before, again)
+    n = length(graph.values)
+    ancestors!(graph, [again[v] ? falses(n) : before[v] for v in 1:n], again)
 end
 
 """

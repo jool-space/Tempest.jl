@@ -454,7 +454,7 @@ end
     x = data(8, 6)
     branches = "branches on a value known only when the program runs"
     @test occursin(branches, message(() -> trace(x -> sum(x) > 0 ? x : -x, x)))
-    @test occursin(branches, message(() -> trace(x -> sort(vec(x)), x)))
+    @test occursin(branches, message(() -> trace(x -> findfirst(>(0), vec(x)), x)))
     @test occursin(branches, message(() -> T.gradient(x -> x[1] > 0 && x[2] > 0 ? sum(x) : 0.0, x)))
     cause = try
         trace(x -> sum(x) > 0 ? x : -x, x)

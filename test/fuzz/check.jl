@@ -1,8 +1,8 @@
 # Each case checked stage by stage against eager Julia in Float64, and its
 # gradient against central differences: traced and interpreted, prepared on
 # the CPU, its gradient prepared with random sums riding a recurrence and
-# random folds recomputed, and on CUDA in Float32, where two runs must agree
-# bitwise. A stage's result is an error measure (see verdict.jl), "nonfinite"
+# random folds recomputed, each planned with every value given a dead twin
+# (forms.jl), and on CUDA in Float32, where two runs must agree bitwise. A stage's result is an error measure (see verdict.jl), "nonfinite"
 # where the reference is finite and the result is not, "unchecked: …" where
 # the reference is not finite, or "error: …".
 import cuBLAS, cuTile
@@ -20,6 +20,7 @@ isdefined(@__MODULE__, :Gen) || include(joinpath(@__DIR__, "gen.jl"))
 isdefined(@__MODULE__, :verdict) || include(joinpath(@__DIR__, "verdict.jl"))
 isdefined(@__MODULE__, :Labelled) || include(joinpath(@__DIR__, "..", "fixtures", "devices.jl"))
 isdefined(@__MODULE__, :Agreement) || include(joinpath(@__DIR__, "..", "fixtures", "agreement.jl"))
+isdefined(@__MODULE__, :twinned_error) || include(joinpath(@__DIR__, "forms.jl"))
 
 const CUDA_OK = CUDACore.functional()
 
@@ -171,6 +172,7 @@ function stages!(out, case, cuda)
             ride = some(Xoshiro(case.seed + 2), riders)
             stage!(out, :fwd_ride, () -> relerr(only(C.leaves(C.outputs(C.execute!(C.prepare(p, args...; ride))))), ref, lost))
         end
+        stage!(out, :fwd_forms, () -> twinned_error(p, args, Xoshiro(case.seed + 4)))
     end
     g = (xs...) -> T.withgradient(f, xs...)
     eager = nothing
@@ -221,6 +223,7 @@ function stages!(out, case, cuda)
                     recompute = some(rng, folds)
                     stage!(out, :grad_recompute, () -> leaves_err(C.leaves(C.outputs(C.execute!(C.prepare(q, args...; recompute)))), reference, lost_gradient))
                 end
+                stage!(out, :grad_forms, () -> twinned_error(q, args, Xoshiro(case.seed + 5)))
             end
         end
     end

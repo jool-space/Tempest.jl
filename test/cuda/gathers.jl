@@ -137,3 +137,60 @@ const KEYED_READS = [
         @test agree(filter(!isnothing, C.leaves(outputs(execute!(ex)))), filter(!isnothing, C.leaves(interpret(p, args...))); rtol = 1.0e-5)
     end
 end
+
+# An operand selected by an index the grid binds, one key per block: the
+# weights of each block of slots bucketed by expert, or of each request's
+# adapter. A block reads the index once and its operand as a strided tile at
+# the key's offset, which a matrix product takes, where a gather would load
+# it lane by lane. The keys repeat, skip, and one is the last.
+chosen = Int32[3, 1, 3, 5, 2, 5]
+const KEYED_VIEWS = [
+    ("a product per block of slots, its expert's weights", (W, X, k) -> @einsum(W[:, :, k], X, "i o b, i m b -> o m b"),
+     (data(64, 48, 5; scale = 0.1), data(64, 32, 6), chosen), true),
+    ("a product per request, its adapter's matrix", (A, x, k) -> @einsum(A[:, :, k], x, "i o b, i b -> o b"),
+     (data(256, 48, 5; scale = 0.1), data(256, 6), chosen), false),
+]
+
+@testset "views keyed per block on cuTile" begin
+    ext = Base.get_extension(Tempest, :cuTileExt)
+    @testset "$name" for (name, f, args, product) in KEYED_VIEWS
+        args = map(single, args)
+        p = trace(f, args...)
+        ex = prepare(p, map(CuArray, args)...; target = T.CUDATarget(T.cuTileGenerator()))
+        built = only(ex.kernels)
+        @test !(built isa C.FloorKernels) && (built.schedule.sketch === :product) == product
+        @test !any(t -> occursin("gather", string(ext.source(t))), built.kernels)
+        @test agree(C.leaves(outputs(execute!(ex))), C.leaves(interpret(p, args...)); rtol = 1.0e-4)
+    end
+end
+
+# Pairs bucketed by expert into blocks of slots, those past the last
+# expert's masked: the mask's integer, the end of the last expert's slots, is
+# computed by a scan, which the kernels of the products do not read, so it
+# bounds no sweep. Its integers in Int32, whose formulas a mask may hold.
+function bucketed(W1, W2, X, chosen, bm)
+    E, key = size(W1, 3), vec(chosen)
+    P = length(key)
+    NB = cld(P, bm) + E
+    hits = Int32.(key .== reshape(Int32.(1:E), 1, :))
+    padded = cld.(vec(reduce(+, hits; dims = 1)), Int32(bm)) .* Int32(bm)
+    ends = accumulate(+, padded)
+    slot = (ends .- padded)[key] .+ getindex.(Ref(accumulate(+, hits; dims = 1)), 1:P, key)
+    pair_of = fill!(similar(slot, NB * bm), 0)
+    pair_of[slot] = Int32(1):Int32(P)
+    block_key = min.(1 .+ vec(sum(ends .<= reshape((0:(NB - 1)) .* bm, 1, :); dims = 1)), E)
+    live = reshape((0:(NB - 1)) .* bm, 1, 1, NB) .< reshape(ends[E:E], 1, 1, 1)
+    slots = reshape(ifelse.(reshape(pair_of, 1, :) .> 0, X[:, cld.(max.(pair_of, 1), size(chosen, 1))], 0.0f0), size(X, 1), bm, NB)
+    h = tanh.(@einsum(W1[:, :, block_key], ifelse.(live, slots, 0.0f0), "i o b, i m b -> o m b"))
+    y = @einsum(W2[:, :, block_key], ifelse.(live, h, 0.0f0), "o i b, o m b -> i m b")
+    reshape(y, size(y, 1), NB * bm)[:, slot]
+end
+
+@testset "blocks masked by an integer a scan computes on cuTile" begin
+    chosen = Int32[3 1 3 2 3 3 1 2; 1 3 2 3 1 2 3 3]
+    args = (single(data(64, 48, 4; scale = 0.1)), single(data(48, 64, 4; scale = 0.1)), single(data(64, 8)), chosen)
+    p = trace((W1, W2, X, c) -> bucketed(W1, W2, X, c, 16), args...)
+    ex = prepare(p, map(CuArray, args)...; target = T.CUDATarget(T.cuTileGenerator()))
+    @test !any(k -> k isa C.FloorKernels, ex.kernels)
+    @test agree(C.leaves(outputs(execute!(ex))), C.leaves(interpret(p, args...)); rtol = 1.0e-4)
+end

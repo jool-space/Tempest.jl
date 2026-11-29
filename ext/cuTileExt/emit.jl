@@ -59,11 +59,12 @@ kernel_eltype(T) = T === Bool ? UInt8 : T
 # The tile of each axis a view spans, one where it does not.
 spanned_tiles(v, tiles) = map((s, t) -> s ? t : 1, v.spans, tiles)
 
-# A view's offset per block, if it has one, is one more axis of unit stride
-# after the others, loaded at that offset with extent one. A view that ends
-# before its group does (see `view_limits`) has the positions it has.
+# A view's offset per block, if it has one, is one more axis after the others,
+# at the step the offset moves in (see `offset_align`), loaded at that offset
+# with extent one. A view that ends before its group does (see `view_limits`)
+# has the positions it has.
 function spec(v, extents)
-    sizes, strides = v.dynamic === nothing ? ((), ()) : ((v.reach,), (1,))
+    sizes, strides = v.dynamic === nothing ? ((), ()) : ((cld(v.reach, offset_align(v.dynamic)),), (offset_align(v.dynamic),))
     any(v.spans) || return ArgSpec(v.value, v.offset, (1, sizes...), (1, strides...))
     extents = map((n, l) -> l == 0 ? n : min(n, l), extents, v.limits)
     order = storage_order(v)
@@ -274,8 +275,8 @@ Base.@nospecializeinfer function load_tile(k::TileKernel, c::Context, t::Load, @
         x = held_tile(c, t, indices)
         x === nothing || return x
     end
-    v = gathers(t) ? nothing : load_view(c, t.value, t.index)
-    v === nothing || return load_nd(argument!(k, value_spec(c, v)), v, tile(c), indices, offset_at(c, v, indices))
+    v = load_view(c, t.value, t.index)
+    v === nothing || return load_nd(argument!(k, value_spec(c, v)), v, tile(c), indices, offset_at(k, c, v, indices))
     shape = spanned_shape(c, t)
     linear = address(c.g.values[t.value], t.index, Domain(c.g.domain))
     flat = argument!(k, flat_spec(c, t.value))
@@ -329,41 +330,76 @@ indirect_atoms(e::Affine) = [x for (a, _) in e.terms for x in indirect_atoms(a)]
 indirect_atoms(::Var) = Indirect[]
 indirect_atoms(a::Union{Div, Mod}) = indirect_atoms(a.e)
 indirect_atoms(a::Indirect) = [a]
+indirect_atoms(index::Tuple) = Indirect[x for e in index for x in indirect_atoms(e)]
 
 # A formula with divisions or remainders, such as a read that wraps around an
 # axis, which no strided view may express.
 wraps(t::Load) = any(e -> any(a -> a.first isa Union{Div, Mod}, e.terms), t.index)
 
-# Whether the generator loads `t` element by element: its formula gathers, or
-# wraps and is no view.
-elementwise(c::Context, t::Load) = gathers(t) || wraps(t) && load_view(c, t.value, t.index) === nothing
+# A formula that runs backward along an axis of the domain, as a read of an
+# array reversed or stepped down an axis does. A view tiles an axis forward
+# and reads backward only along an axis the grid binds a position at a time
+# (see `view_of`).
+backward(t::Load) = any(e -> any(((a, k),) -> a isa Var && k < 0, e.terms), t.index)
+
+# Whether every position `t` reads in the domain lies inside its value: a view
+# ends at the value's extent (see `view_limits`), addresses computed lane by
+# lane do not.
+function within(g::GroupView, t::Load)
+    val = g.values[t.value]
+    val.scalar && return true
+    d = Domain(g.domain)
+    all(p -> ((lo, hi) = affine_range(t.index[p], d); 0 <= lo && hi < val.dims[p]), eachindex(t.index))
+end
+
+# Whether the generator loads `t` element by element: it is no view, and its
+# formula gathers, wraps or runs backward inside its value. Hand-written
+# kernels read a reversed array so, at addresses counted down lane by lane;
+# Inkling's short convolutions read their taps reversed along the lag they sum.
+elementwise(c::Context, t::Load) =
+    (gathers(t) || wraps(t) || backward(t) && within(c.g, t)) && load_view(c, t.value, t.index) === nothing
+
+# Whether a schedule loads some value backward element by element, which a
+# schedule binding its axis to the grid views (see `preferred`).
+reads_backward_by_element(c::Context) =
+    any(l -> !gathers(l) && backward(l) && load_view(c, l.value, l.index) === nothing, (l for m in members(c.g) for l in loads(c.g.terms[m])))
 
 # Whether the generator can load `t`: as a view, or element by element when
-# it gathers, wraps or, as the `index` of a gather, it is no view. Int32 lanes
-# address the buffer, and the indices are integers it loads in turn.
+# it gathers, wraps, runs backward or, as the `index` of a gather, it is no
+# view. Int32 lanes address the buffer, and the indices are integers it loads
+# in turn.
 function loadable(c::Context, t::Load; index = false)
-    !gathers(t) && load_view(c, t.value, t.index) !== nothing && return true
+    load_view(c, t.value, t.index) !== nothing && return true
     (index || elementwise(c, t)) && storage_length(c.g.values[t.value]) < typemax(Int32) || return false
     all(a -> c.g.values[a.value].eltype in (Int32, Int64) && loadable(c, Load(a.value, a.index); index = true),
         reduce(vcat, map(indirect_atoms, t.index)))
 end
 
-# A formula of axes bound by the grid, as a scalar per block.
-block_scalar(c::Context, e::Affine, @nospecialize(indices)) =
-    foldl(e.terms; init = :(Int32($(e.constant)))) do x, (atom, k)
-        :($x + Int32($k) * $(block_scalar(c, atom, indices)))
+# A formula of axes bound by the grid, as a scalar per block; an index it
+# reads, loaded by kernel `k`.
+block_scalar(k, c::Context, e::Affine, @nospecialize(indices)) =
+    foldl(e.terms; init = :(Int32($(e.constant)))) do x, (atom, n)
+        :($x + Int32($n) * $(block_scalar(k, c, atom, indices)))
     end
-function block_scalar(c::Context, a::Var, @nospecialize(indices))
+function block_scalar(k, c::Context, a::Var, @nospecialize(indices))
     i = tile_axis_of(c, a.n)
     i === nothing && return :(Int32(0))
     decode(c, c.s.tiling[i], a.n, :($(indices[i]) - Int32(1)); tile = false)
 end
-block_scalar(c::Context, a::Div, @nospecialize(indices)) = :(fld($(block_scalar(c, a.e, indices)), Int32($(a.d))))
-block_scalar(c::Context, a::Mod, @nospecialize(indices)) = :(mod($(block_scalar(c, a.e, indices)), Int32($(a.d))))
+block_scalar(k, c::Context, a::Div, @nospecialize(indices)) = :(fld($(block_scalar(k, c, a.e, indices)), Int32($(a.d))))
+block_scalar(k, c::Context, a::Mod, @nospecialize(indices)) = :(mod($(block_scalar(k, c, a.e, indices)), Int32($(a.d))))
+function block_scalar(k, c::Context, a::Indirect, @nospecialize(indices))
+    flat = argument!(k, flat_spec(c, a.value))
+    at = block_scalar(k, c, address(c.g.values[a.value], a.index, Domain(c.g.domain)), indices)
+    :(Int32($flat[Int32(1) + $at]))
+end
 
-offset_at(c::Context, v::View, @nospecialize(indices)) = v.dynamic === nothing ? nothing : :(Int32(1) + $(block_scalar(c, v.dynamic, indices)))
-offset_at(c::Context, v::LocalView, @nospecialize(indices)) = :(Int32(1) + $(block_number(IR.Affine(v.dynamic.constant ÷ v.align,
-    Tuple(a => k ÷ v.align for (a, k) in v.dynamic.terms)), indices)))
+offset_at(k, c::Context, v::View, @nospecialize(indices)) =
+    v.dynamic === nothing ? nothing : :(Int32(1) + $(block_scalar(k, c, in_steps(v.dynamic, offset_align(v.dynamic)), indices)))
+offset_at(k, c::Context, v::LocalView, @nospecialize(indices)) = :(Int32(1) + $(block_number(in_steps(v.dynamic, v.align), indices)))
+
+# An offset counted in steps of `align`, which divides it.
+in_steps(e::Affine, align) = IR.Affine(e.constant ÷ align, Tuple(a => k ÷ align for (a, k) in e.terms))
 
 # A formula of the groups' blocks, counted from zero, as a scalar per block.
 block_number(e::Affine, @nospecialize(indices)) =
@@ -868,7 +904,7 @@ end
 Base.@nospecializeinfer function tile_spans(c::Context, @nospecialize(t::Term))
     spans = fill(false, length(c.s.tiling))
     for s in subterms((t,))
-        v = s isa Load && !gathers(s) ? load_view(c, s.value, s.index) : nothing
+        v = s isa Load ? load_view(c, s.value, s.index) : nothing
         if v !== nothing
             spans .|= collect(v.spans)
         elseif s isa Union{Ix, Recomputed, Load}

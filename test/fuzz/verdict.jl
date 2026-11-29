@@ -6,8 +6,9 @@
 # half precision: Tempest sums half-precision values in Float32, closer to
 # Float64 than eager's sums are.
 const MEASURED = [
-    :fwd_interp => Float64, :roll => Float64, :fwd_cpu => Float64, :fwd_devices => Float64, :fwd_ride => Float64, :grad_fd => Float64, :grad_interp => Float64, :grad_roll => Float64, :grad_cpu => Float64,
-    :grad_devices => Float64, :grad_ride => Float64, :grad_recompute => Float64, :cuda_fwd => Float32, :cuda_grad => Float32, :cuda_ride => Float32,
+    :fwd_interp => Float64, :roll => Float64, :fwd_cpu => Float64, :fwd_devices => Float64, :fwd_ride => Float64, :fwd_forms => Float64, :grad_fd => Float64,
+    :grad_interp => Float64, :grad_roll => Float64, :grad_cpu => Float64, :grad_devices => Float64, :grad_ride => Float64, :grad_recompute => Float64,
+    :grad_forms => Float64, :cuda_fwd => Float32, :cuda_grad => Float32, :cuda_ride => Float32,
     :cuda_repeat => Float32,
 ]
 
@@ -28,8 +29,8 @@ const TOLERANCE = Dict(Float64 => 1024.0, Float32 => Agreement.AGREES, :grad_fd 
 tolerance(stage) = get(TOLERANCE, stage, TOLERANCE[Dict(MEASURED)[stage]])
 
 # The stages in the order they run, those that trace among them.
-const STAGES = [:trace, :fwd_interp, :roll, :fwd_cpu, :fwd_devices, :fwd_ride, :grad_eager, :grad_fd, :grad_trace, :grad_interp, :grad_roll,
-    :grad_cpu, :grad_devices, :grad_ride, :grad_recompute, :cuda_trace, :cuda_fwd, :cuda_grad_trace, :cuda_grad, :cuda_ride, :cuda_repeat]
+const STAGES = [:trace, :fwd_interp, :roll, :fwd_cpu, :fwd_devices, :fwd_ride, :fwd_forms, :grad_eager, :grad_fd, :grad_trace, :grad_interp,
+    :grad_roll, :grad_cpu, :grad_devices, :grad_ride, :grad_recompute, :grad_forms, :cuda_trace, :cuda_fwd, :cuda_grad_trace, :cuda_grad, :cuda_ride, :cuda_repeat]
 
 # Messages differ in numbers from case to case; the same fault's do not
 # otherwise.

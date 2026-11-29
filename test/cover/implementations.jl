@@ -3,7 +3,8 @@
 # a fold where it is read, priced where an implementation claims every kernel
 # that recomputes it, recomputing maps read shifted in the kernel that reads
 # them, and storing a map apart from a kernel that applies a function an
-# implementation cannot lower, or whose claim failed to build.
+# implementation cannot lower, or whose claim failed to build, or that a
+# product recomputes for each block of its rows.
 
 # An implementation that proposes each product alone, grown from its fold, in
 # place of the generator's product with the work after it; it claims a lone
@@ -11,8 +12,8 @@
 # (the product and a sum over its result) does not form a group.
 struct HostProducts <: C.Implementation end
 lone_product(g) = g.kind === :reduction && all(in(g.reductions), C.members(g)) && C.product_axes(g) !== nothing
-C.candidates(::HostProducts, ::T.CPUTarget, p) = [C.grow(p.graph, r, set -> length(set) <= 1)
-    for g in map(g -> C.group_view(p, g), p.groups) if g.kind === :reduction && C.product_axes(g) !== nothing for r in g.reductions]
+C.candidates(::HostProducts, ::T.CPUTarget, p, groups) = [C.grow(p.graph, r, set -> length(set) <= 1)
+    for g in C.group_views(p, groups) if g.kind === :reduction && C.product_axes(g) !== nothing for r in g.reductions]
 C.claims(::HostProducts, ::T.CPUTarget, g) = lone_product(g) ? [:host] : []
 C.estimate(::HostProducts, claim, target, g) = [C.Work(0.0)]
 C.build_claim(::HostProducts, claim, target, g, buffers, _) = g.reference(target, buffers)
@@ -48,7 +49,7 @@ struct SharingLaunch
 end
 (l::SharingLaunch)() = l.launch()
 const SHARED = Ref(0)
-C.candidates(::SharingProducts, target::T.CPUTarget, p) = C.candidates(HostProducts(), target, p)
+C.candidates(::SharingProducts, target::T.CPUTarget, p, groups) = C.candidates(HostProducts(), target, p, groups)
 C.claims(::SharingProducts, target::T.CPUTarget, g) = C.claims(HostProducts(), target, g)
 C.estimate(::SharingProducts, claim, target, g) = [C.Work(0.0)]
 C.resources(::SharingProducts, ::T.CPUTarget) = Shared(SHARED[] += 1)
@@ -126,6 +127,28 @@ end
     @test length(ex.kernels) == 1
     @test any(c -> c.proposal isa C.RecomputeMaps && c.accepted, ex.considered)
     @test isapprox(only(C.leaves(outputs(execute!(ex)))), interpret(p, u); rtol = 1.0e-12)
+end
+
+# A map read once is recomputed where it is read, and a product recomputes
+# its operand's activation for each block of the rows it writes: the cover
+# proposes storing the activation, and each conversion it reads through, and
+# takes the cheapest. Stored, the gate and up products write it, and the
+# down product reads it and its weights alone, where it read both products
+# and the sigmoid's pieces.
+@testset "a map a product recomputes for each block of its rows is stored when that is cheaper" begin
+    wg, wu, wd, x = data(16, 48; scale = 0.1), data(16, 48; scale = 0.2), data(48, 16; scale = 0.3), data(16, 8; scale = 0.4)
+    swish(z) = z / (1 + exp(-z))
+    p = trace((wg, wu, wd, x) -> wd' * (swish.(wg' * x) .* (wu' * x)), wg, wu, wd, x)
+    ex = prepare(p, wg, wu, wd, x)
+    stored = only(c.proposal for c in ex.considered if c.accepted)
+    @test stored isa C.Store
+    @test length(ex.plan.groups) == 2
+    down = only(g for g in ex.plan.groups if !(stored.value in g.outputs))
+    @test C.group_reads(ex.plan.graph, down) == Set([3, stored.value])
+    @test isapprox(only(C.leaves(outputs(execute!(ex)))), interpret(p, wg, wu, wd, x); rtol = 1.0e-12)
+    narrowed = C.plan(C.lower(trace((wg, wd, x) -> wd' * Float64.(Float32.(swish.(wg' * x))), wg, wd, x)))
+    proposed = C.revisited_maps(narrowed)
+    @test count(v -> narrowed.graph.values[v].definition.f isa C.Cast, proposed) == 2 && length(proposed) == 3
 end
 
 @testset "the floor reads a value loaded at several positions once" begin

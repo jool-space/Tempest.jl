@@ -118,6 +118,13 @@ steps run, so numbered: a sum over the steps added at each, a value along
 them written at each, one of the last step written at it; what the cover
 would otherwise decide by cost (see `Tempest.Compiler.riding_values`).
 
+The index graph holds, beside each value a law gives other forms, those
+forms, and the value read is one of them, which the cover chooses by price
+(see `Tempest.Compiler.form_laws` and `Tempest.Compiler.with_forms`): a
+product read through a key the program computes, as a mixture of experts
+reads each token's experts, is also computed with the pairs bucketed by key
+(`Tempest.Compiler.GroupedByKey`). Numbers name values of that graph.
+
 `partition` decides which of the forward's maps the backward recomputes
 rather than reads, by a minimum cut of what saving them costs (see
 `Tempest.Compiler.partition`); `false` saves every map the backward reads,

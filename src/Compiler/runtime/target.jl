@@ -9,7 +9,7 @@
 
 public Target, CPUTarget, CUDATarget, target_for, device_of, default_device, home_device, at_home, on_device, Step, crosses, taken, crossing, stream, lane, link, on_stream, task_stream, event, record!, wait!, Scheduled, allocate, upload, upload!, download!, bindable, pointable, retarget!, task_state, device_name,
     toolchain, measurable, time_launch, time_crossing, quiesce, device_rates, capture, recapture, replay, release, floor_launch, floor_split, ScalarKernel, Split,
-    accumulate!, merge_lanes, implementations, numerics, permits_rewrites, rounded_backward, deterministic, product_class
+    accumulate!, merge_lanes, implementations, numerics, permits_rewrites, form_laws, rounded_backward, deterministic, product_class
 
 "Where a program runs: `CPUTarget`, `CUDATarget`, or a type a package adds, defining the protocol of this file for it."
 abstract type Target end
@@ -221,6 +221,16 @@ numerics(target::CUDATarget) = Symbol(target.precision, target.online ? "" : "-t
 "Whether a target permits the rewrites of sums that change rounding (see `rewrite`)."
 permits_rewrites(::Target) = true
 permits_rewrites(target::CUDATarget) = target.online
+
+"""
+    form_laws(target) -> Vector{FormLaw}
+
+The laws whose forms the planner may compute for `target` in place of the
+program's own (see `with_forms`), each admitted by the target's numerics:
+one whose forms round as the program's own everywhere, the others where the
+target permits rewrites that change rounding.
+"""
+form_laws(target::Target) = FormLaw[law for law in (GroupedByKey(),) if rounds_as_program(law) || permits_rewrites(target)]
 
 "Whether a backward reads a forward's sum as the program rounds it (see `CUDATarget`)."
 rounded_backward(::Target) = false

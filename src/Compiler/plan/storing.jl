@@ -2,26 +2,58 @@
 # decides again some of what those before it did, so their order in
 # `storing` is the policy.
 
-# What `plan` decides before it forms kernels. The values in `store` are
-# stored as those a gather reads are; each in `ride` rides the steps of a
-# recurrence that reaches it (`NotAGroup` where none can carry it).
-function storing(graph::IndexGraph; recompute = (), store = (), ride = ())
-    graph = with_stored_results(graph)
-    live = running_values(graph)
-    users = readers(graph)
-    recurring = recurrences(graph)
-    riders, between = riders_by_state(graph, live, recurring, users, ride)
-    results = result_value_set(graph)
+"""
+    Resolution(graph, forms = Dict())
+
+What planning `graph` with each site in the form `forms` chooses (see
+`resolved`) shares, whatever else the planner is given: the graph resolved
+with its results stored (see `with_stored_results`), what runs, the values
+that read each and that each feeds, how many read each, the recurrences
+and the results. Found
+once for a choice of forms: every trial that keeps them plans on it, where
+each found them again, a fifth of a trial on Inkling's 48 sites of grouped
+forms. A form not chosen reads nothing and runs nowhere in it.
+"""
+struct Resolution
+    source::IndexGraph
+    forms::Dict{Int, Int}
+    graph::IndexGraph
+    live::BitVector
+    users::Vector{Vector{Int}}
+    feeds::Vector{Vector{Int}}
+    counts::Vector{Int}
+    recurring::Vector{Cycle}
+    results::Set{Int}
+end
+
+function Resolution(source::IndexGraph, forms = Dict{Int, Int}())
+    graph = with_stored_results(resolved(source, forms))
+    live, results = running_values(graph), result_value_set(graph)
+    Resolution(source, Dict{Int, Int}(forms), graph, live, readers(graph), feeding(graph), read_counts(graph, live, results), recurrences(graph),
+        results)
+end
+
+# What `plan` decides before it forms kernels, of `graph` with each site in
+# the form `forms` chooses (see `resolved`), or of resolution `r`. The
+# values in `store` are stored as those a gather reads are; each in `ride`
+# rides the steps of a recurrence that reaches it (`NotAGroup` where none
+# can carry it).
+storing(graph::IndexGraph; recompute = (), store = (), ride = (), forms = Dict{Int, Int}()) =
+    storing(Resolution(graph, forms); recompute, store, ride)
+
+function storing(r::Resolution; recompute = (), store = (), ride = ())
+    (; graph, live, users, recurring, results) = r
+    riders, between = riders_by_state(graph, live, recurring, users, r.feeds, ride)
     materialized = read_from_storage(graph, live, store, recurring, riders)
     recomputed = recomputed_where_read(graph, union(Set{Int}(recompute), values(between)...))
-    s = Storing(graph, live, users, recurring, riders, between, results, materialized, recomputed, read_counts(graph, live, results))
+    s = Storing(graph, live, users, recurring, riders, between, results, materialized, recomputed, r.counts)
     stored = map(id -> stored_by_reads(s, id), eachindex(graph.values))
     store_accumulations!(stored, s)
     store_recurrences!(stored, s)
     recompute_maps_of_positions!(stored, s)
     widen_where_read!(stored, s)
     store_riders!(stored, s)
-    (; graph, stored, live, results, materialized, riders)
+    (; graph, stored, live, results, materialized, riders, resolution = r)
 end
 
 # `riders` and `between` are by the first state of the recurrence whose
@@ -67,12 +99,11 @@ function running_values(graph)
     end
 end
 
-function riders_by_state(graph, live, recurring, users, ride)
+function riders_by_state(graph, live, recurring, users, feeds, ride)
     riders = Dict{Int, Vector{Pair{Int, Meeting}}}()
     between = Dict{Int, Set{Int}}()
     # Asked of each recurrence for each value riding, Qwen3.5-4B's 96 took
     # 12 s a plan.
-    feeds = feeding(graph)
     reachings = Dict{Int, Reaching}()
     reaching(k) = get!(() -> reaching_from(graph, recurring[k].values, users, feeds), reachings, k)
     for r in ride
@@ -149,7 +180,7 @@ end
 # whole fold (see `fold_slice`).
 function stored_by_reads(s::Storing, id)
     d = s.graph.values[id].definition
-    d isa Union{Pointwise, Reduction, Scan, Keyed, Crossed} && !s.live[id] && return false
+    d isa Union{Pointwise, Reduction, Scan, Keyed, Crossed, Unchosen} && !s.live[id] && return false
     always_stored(s, id) && return true
     s.recomputed[id] && return false
     d isa Pointwise || return true

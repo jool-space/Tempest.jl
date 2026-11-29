@@ -4,8 +4,9 @@
 # (`Candidate`); the planner's own proposals join a stored value into the
 # group of a kernel that reads it (`Join`), recompute a fold where it is
 # read (`Recompute`) or maps in the one kernel that reads them
-# (`RecomputeMaps`), store a map apart (`Store`), and sum as a recurrence's
-# steps run what they compute (`Ride`). A proposal is data, the values it is
+# (`RecomputeMaps`), store a map apart (`Store`), sum as a recurrence's
+# steps run what they compute (`Ride`), and compute a site in another form
+# than the program's own (`Choose`). A proposal is data, the values it is
 # about by their places in the program's index graph, equal and hashed by
 # what it holds.
 #
@@ -140,8 +141,8 @@ explain(io, q::Recompute, c, why) = c.accepted && println(io, "%", q.value, " is
 # layer stored both, 201 MB each: 19.1 ms a layer's step, against 12.4 with
 # both recomputed.
 # Whether recomputing pays is the cover's decision, by cost.
-function recomputable_folds(graph, kept = Set{Int}(); pinned = Set{Int}())
-    s = storing(graph)
+function recomputable_folds(graph, kept = Set{Int}(); pinned = Set{Int}(), forms = Dict{Int, Int}())
+    s = storing(graph; forms)
     graph, results, materialized = s.graph, s.results, s.materialized
     values = graph.values
     users = readers(graph)
@@ -234,8 +235,11 @@ explain(io, q::RecomputeMaps, c, why) =
 A map stored apart rather than recomputed in the kernels that read it: a
 proposal of the planner's own, for each map of a kernel that applies a scalar
 function an implementation cannot lower (see `lowers`), or that a claim
-failed to build. Stored apart, the map runs in a kernel of its own, and the
-rest of the kernel may be claimed.
+failed to build, and for each map a fold's sweep recomputes at more
+positions than it has (see `revisited_maps`). Stored apart, the map is
+computed once, outside the kernels that read it: the rest of such a kernel
+may be claimed, and a sweep reads the map where it computed it at each
+block.
 """
 struct Store <: Proposal
     value::Int
@@ -250,7 +254,7 @@ function key_text(io, p::Plan, q::Store)
     print(io, " || store ", describe(d), " ")
     join(io, (sprint(show_operand, o) for o in operands(d)), ", ")
 end
-explain(io, q::Store, c, why) = c.accepted && println(io, "%", q.value, " is stored apart, in a kernel of its own", why)
+explain(io, q::Store, c, why) = c.accepted && println(io, "%", q.value, " is stored apart rather than recomputed where it is read", why)
 
 """
 A value computed from a recurrence's steps, computed as they run rather
@@ -317,8 +321,10 @@ riding_sums(p::Plan) = [r for (r, _, how) in rides(p) if folded(how)]
 
 # Each value of `plan` that could ride the steps of one of its recurrences,
 # with the values the steps would compute for it, which nothing else reads,
-# and how it meets the steps, where it is offered (see `offered`).
-function rides(p::Plan)
+# and how it meets the steps, where it is offered (see `offered`); of the
+# values `among` holds alone, where given. Whether a value rides reads the
+# graph, the recurrence's group, and the value's own owner and storage.
+function rides(p::Plan, among = trues(length(p.graph.values)))
     graph = p.graph
     values = graph.values
     live = planned_live(p)
@@ -330,6 +336,8 @@ function rides(p::Plan)
     stepping = sort!([k for (k, g) in enumerate(p.groups) if g.kind isa RecurrenceKind]; by = k -> first(p.groups[k].kind.recurring.cycle.states))
     for k in stepping
         recurrence = p.groups[k].kind.recurring.cycle
+        after = (maximum(recurrence.from) + 1):length(values)
+        any(r -> among[r], after) || continue
         reaching = reaching_from(graph, recurrence.values, users, feeds)
         # What a value reads between it and the cycle only it reads: a value
         # one of whose operands a later one reads too rides nothing, as each
@@ -337,12 +345,57 @@ function rides(p::Plan)
         (; inside, reaches, users) = reaching
         apart(r) = all(o -> all(x -> !reaches[x] || x in inside || all(u -> u <= r || !live[u], users[x]), read_values(o)),
             operands(values[r].definition))
-        for r in (maximum(recurrence.from) + 1):length(values)
-            p.owner[r] != k && !(r in taken) && reaches[r] && apart(r) || continue
+        for r in after
+            among[r] && p.owner[r] != k && !(r in taken) && reaches[r] && apart(r) || continue
             rider = riding(graph, live, recurrence, r, reaching)
             rider !== nothing && offered(rider.how, p, r) || continue
             push!(found, (r, rider.between, rider.how))
             push!(taken, r)
+        end
+    end
+    found
+end
+
+"""
+A site computed in its form `form` rather than the program's own (see
+`OneOf`), the forms of law `law`: a proposal of the planner's own, for each
+form of each site but the program's own (see `sites`). It is about the
+values of the forms it leaves unchosen, which no plan with it taken
+computes, so that no proposal about one of them is taken with it, and the
+values of the form it chooses are any other proposal's to be about. The
+values only it computes (`chosen`) are its key's, as a stored map's
+definition is a storing's.
+"""
+struct Choose <: Proposal
+    site::Int
+    form::Int
+    law::String
+    chosen::Vector{Int}
+    unchosen::Vector{Int}
+end
+
+change(q::Choose) = Inputs(; forms = (q.site => q.form,))
+fixes(q::Choose) = q.unchosen
+key_text(io, ::Plan, q::Choose) = print(io, " || form ", q.form, " of ", q.law, " computing ", join(map(v -> "%$v", q.chosen), " "))
+explain(io, q::Choose, c, why) =
+    c.accepted && println(io, "site ", q.site, " is computed in form ", q.form, " of ", q.law, " rather than the program's own", why)
+
+"""
+    sites(graph) -> Vector{Choose}
+
+Each form of each site of `graph` but the program's own, in the order of
+the sites' numbers, as a proposal to compute it (see `Choose`): the values
+that run with that form and not with every form, and those that run with
+another and not with it, the others in the program's own.
+"""
+function sites(graph::IndexGraph)
+    found = Choose[]
+    forms = site_forms(graph)
+    for site in sort!(collect(keys(forms)))
+        law, count = forms[site]
+        live, some, every = form_values(graph, site, count)
+        for k in 2:count
+            push!(found, Choose(site, k, law, findall(live[k] .& .!every), findall(some .& .!live[k])))
         end
     end
     found

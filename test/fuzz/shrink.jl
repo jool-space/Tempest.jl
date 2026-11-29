@@ -84,6 +84,8 @@ const HOW = Dict(
     :fwd_ride => "C.prepare(C.trace(f, args...), args...; ride)  # ride: some of C.riding_values(plan)",
     :grad_ride => "C.prepare(C.trace((xs...) -> T.withgradient(f, xs...), args...), args...; ride)  # ride: some of C.riding_values(plan)",
     :grad_recompute => "C.prepare(C.trace((xs...) -> T.withgradient(f, xs...), args...), args...; recompute)  # some of C.recomputable_folds(plan.graph)",
+    :fwd_forms => "twinned_error(C.trace(f, args...), args, Xoshiro(seed + 4))  # test/fuzz/forms.jl",
+    :grad_forms => "twinned_error(C.trace((xs...) -> T.withgradient(f, xs...), args...), args, Xoshiro(seed + 5))  # test/fuzz/forms.jl",
     :cuda_grad => "C.outputs(C.execute!(C.prepare(C.trace((xs...) -> T.withgradient(f, xs...), single...), map(CuArray, single)...)))",
 )
 

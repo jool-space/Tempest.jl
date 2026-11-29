@@ -8,25 +8,28 @@
 
 """
 What the planner is given: the sets of values fixed as groups, in order, the
-folds recomputed where they are read, the maps stored apart, and the sums
-riding their recurrence's steps, in order (see `plan`). Inputs compose by
-`merge`, the sets and sums of each after those before: what each of the
-cover's proposals changes (see `change`).
+folds recomputed where they are read, the maps stored apart, the sums
+riding their recurrence's steps, in order, and the form computed at each
+site, by its number (see `plan`). Inputs compose by `merge`, the sets and
+sums of each after those before and the forms of each over those before:
+what each of the cover's proposals changes (see `change`).
 """
 struct Inputs
     fixed::Vector{Vector{Int}}
     recompute::Set{Int}
     store::Set{Int}
     ride::Vector{Int}
+    forms::Dict{Int, Int}
 end
 
-Inputs(; fixed = Vector{Int}[], recompute = (), store = (), ride = ()) =
-    Inputs(collect(Vector{Int}, fixed), Set{Int}(recompute), Set{Int}(store), collect(Int, ride))
+Inputs(; fixed = Vector{Int}[], recompute = (), store = (), ride = (), forms = ()) =
+    Inputs(collect(Vector{Int}, fixed), Set{Int}(recompute), Set{Int}(store), collect(Int, ride), Dict{Int, Int}(forms))
 
-Base.merge(a::Inputs, b::Inputs) = Inputs([a.fixed; b.fixed], a.recompute ∪ b.recompute, a.store ∪ b.store, [a.ride; b.ride])
+Base.merge(a::Inputs, b::Inputs) =
+    Inputs([a.fixed; b.fixed], a.recompute ∪ b.recompute, a.store ∪ b.store, [a.ride; b.ride], merge(a.forms, b.forms))
 
 """
-    plan(graph::IndexGraph; fixed = [], recompute = (), store = (), ride = ()) -> Plan
+    plan(graph::IndexGraph; fixed = [], recompute = (), store = (), ride = (), forms = ()) -> Plan
 
 Decide what is stored and form the kernels. Each set of values in `fixed`, a
 candidate an implementation proposed, forms a group of its own, its folds
@@ -34,25 +37,29 @@ stored; the planner groups the rest around them. Each value in `recompute` is
 recomputed where it is read instead of stored, and each map in `store` is
 stored rather than recomputed where it is read. Each sum in `ride` rides the
 steps of the recurrence whose cycle it reads (see `riding`): a fold of its
-group, the values between computed at each step and not stored.
+group, the values between computed at each step and not stored. Each site
+`s => k` in `forms` is computed in its `k`th form, and every other in the
+program's own (see `resolved`).
 """
-function plan(graph::IndexGraph; fixed = Vector{Int}[], recompute = (), store = (), ride = ())
+function plan(graph::IndexGraph; fixed = Vector{Int}[], recompute = (), store = (), ride = (), forms = ())
     tally!(:plans)
-    i = Inputs(; fixed, recompute, store, ride)
-    s = storing(graph; i.recompute, i.store, i.ride)
+    i = Inputs(; fixed, recompute, store, ride, forms)
+    s = storing(graph; i.recompute, i.store, i.ride, i.forms)
     first(passes(Grounds(graph, s), s, i, Plain))
 end
 
 """
-What forming every plan of one graph shares, whatever the planner is given:
-the graph as given and with its results stored, what runs, the results, each
-value's ancestors, the values that read each, and through a gather too
+What forming every plan of one resolution of a graph shares (see
+`Resolution`), whatever else the planner is given: the resolution, the graph
+as given and with its results stored, what runs, the results, each value's
+ancestors, the values that read each, and through a gather too
 (`followers`, those that run only), how many crossings each comes after
 (`awaits`: what it waits for of other devices), the recurrences, and the
 seeds of the kernels other than the fixed sets', in the order they form
 (see `Seed`).
 """
 struct Grounds
+    resolution::Resolution
     source::IndexGraph
     graph::IndexGraph
     live::BitVector
@@ -65,8 +72,9 @@ struct Grounds
     seeds::Vector{Seed}
 end
 
-# The grounds of `source`, from what `storing` decided of it.
-function Grounds(source::IndexGraph, s)
+# The grounds of `source`, from what `storing` decided of it; `up`, the
+# ancestors of the graph it resolved, where they are known already.
+function Grounds(source::IndexGraph, s, up = ancestors(s.graph))
     graph, live = s.graph, s.live
     values = graph.values
     n = length(values)
@@ -77,7 +85,7 @@ function Grounds(source::IndexGraph, s)
         live[id] && push!(followers[r], id)
     end
     foreach(unique!, followers)
-    recurring = recurrences(graph)
+    recurring = s.resolution.recurring
     # Scans first, so that a fold along a scan's axes rides its sweep, wherever
     # it is in the graph; folds by key last, so that they join a group over
     # their iteration where one forms. Then the maps, constants and inputs
@@ -88,10 +96,43 @@ function Grounds(source::IndexGraph, s)
     crossings = filter(id -> values[id].definition isa Crossed, 1:n)
     seeds = Seed[[RecurrenceSeed(k) for k in eachindex(recurring)]; [CrossingSeed(id) for id in crossings]; [FoldSeed(id) for id in folds];
         [MapSeed(id) for id in maps]]
-    up = ancestors(graph)
     crossed = BitVector(v.definition isa Crossed for v in values)
     awaits = any(crossed) ? [count(up[id] .& crossed) for id in 1:n] : zeros(Int, n)
-    Grounds(source, graph, live, s.results, up, readers(graph), followers, awaits, recurring, seeds)
+    Grounds(s.resolution, source, graph, live, s.results, up, s.resolution.users, followers, awaits, recurring, seeds)
+end
+
+"""
+    Grounds(before::Grounds, s) -> Grounds
+
+The grounds of what `storing` decided of `before`'s source in other forms
+(`s`), from `before`'s: the ancestors and the masks (see `masked`) of each
+value no value it reads, directly or through others, is defined otherwise
+in `s` are `before`'s, and the rest are found again (see `defined_below`). A
+change of forms changes the definitions of the readers of the sites it
+changes and of the forms' values, and what is found by walking up from what
+reads them alone: found whole, each form tried was a pass over every pair of
+values, and the masks of every value its kernels read, four fifths of a
+form's trial near the plan before. The two graphs number their values alike.
+"""
+function Grounds(before::Grounds, s)
+    again = defined_below(s.graph, BitVector(a !== b for (a, b) in zip(before.graph.values, s.graph.values)))
+    masks_inherited!(s.graph, before.graph, again)
+    Grounds(before.source, s, ancestors_below(s.graph, before.up, again))
+end
+
+"""
+    redefined(before::Grounds, grounds::Grounds) -> BitVector
+
+The values that forming reads otherwise in `grounds` than in `before`,
+grounds of one source in two resolutions of its sites: those defined
+otherwise, those that run in one and not the other, and those read by other
+values (`users`, `followers`). Nothing where the two are one.
+"""
+function redefined(before::Grounds, grounds::Grounds)
+    n = length(grounds.graph.values)
+    before === grounds && return falses(n)
+    BitVector(before.graph.values[v] !== grounds.graph.values[v] || before.live[v] != grounds.live[v] ||
+        before.users[v] != grounds.users[v] || before.followers[v] != grounds.followers[v] for v in 1:n)
 end
 
 """
@@ -105,14 +146,14 @@ no second.
 """
 function passes(grounds::Grounds, s, i::Inputs, context, before = nothing)
     stored = copy(s.stored)
-    grouped = formation(grounds, context(Kernels(copy(stored), grounds.up)), i.fixed, s.riders, replay(before, 1, stored, i.fixed, s.riders))
+    grouped = formation(grounds, context(Kernels(copy(stored), grounds.up)), i.fixed, s.riders, replay(before, grounds, 1, stored, i.fixed, s.riders))
     p = kernels(grounds, grouped.kernels)
     n = length(grounds.graph.values)
     recomputed_by_reader = filter(id -> !any(set -> id in set, i.fixed) && recomputable(p, grounds.users, id, grounds.live, grounds.results, s.materialized), 1:n)
     regrouped = grouped
     if !isempty(recomputed_by_reader)
         stored[recomputed_by_reader] .= false
-        regrouped = formation(grounds, context(Kernels(stored, grounds.up)), i.fixed, s.riders, replay(before, 2, stored, i.fixed, s.riders))
+        regrouped = formation(grounds, context(Kernels(stored, grounds.up)), i.fixed, s.riders, replay(before, grounds, 2, stored, i.fixed, s.riders))
         p = kernels(grounds, regrouped.kernels)
     end
     # Within a preparation that verifies, every plan the cover tries.
@@ -149,7 +190,7 @@ end
 
 # Forming with no formation before: none taken, nothing to note of what
 # changed (see `Replay`).
-replay(::Nothing, pass, stored, fixed, riders) = nothing
+replay(::Nothing, grounds, pass, stored, fixed, riders) = nothing
 taken(::Nothing, seed, cx) = nothing
 grew!(::Nothing, f) = nothing
 passed!(::Nothing, seed) = nothing

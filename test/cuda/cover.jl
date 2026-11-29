@@ -235,7 +235,8 @@ end
 @testset "unmeasured, a matrix-vector product steps as its estimate ranks" begin
     # A decoding step's down projection: 2560 outputs of weights in
     # BFloat16 kept 32 rows to a block, summing 9216 of the gate's silu
-    # times the up projection, which each step computes. Measuring nothing,
+    # times the up projection, which the cover stores apart or each step
+    # computes, as it prices them (see `revisited_maps`). Measuring nothing,
     # the first claim steps 32 along the sum, and the tile of the
     # generator's offer estimated best stands beside it among the options:
     # no variant the generator offers of it is estimated below it by more
@@ -251,7 +252,8 @@ end
     step(o) = (s = o.claim.schedule; s.tiling[ext.sweep_axis(s)].tile)
     withenv("TEMPEST_CACHE" => dir) do
         ex = prepare(p, CuArray(w), CuArray(gate), CuArray(up); target, measure = :none)
-        k = only(k for (k, d) in enumerate(ex.decisions) if d !== nothing && d.choice.implementation isa ext.cuTileGenerator)
+        product(k, d) = d !== nothing && d.choice.implementation isa ext.cuTileGenerator && !isempty(ex.plan.groups[k].reductions)
+        k = only(k for (k, d) in enumerate(ex.decisions) if product(k, d))
         d = ex.decisions[k]
         claim = only(o for o in d.options if o.implementation isa ext.cuTileGenerator && o.order == 1 && o !== d.choice)
         @test d.how === :estimated && d.choice.order == 1
@@ -264,6 +266,29 @@ end
                 C.estimate_error(decider, d.choice.implementation, work(d.choice.claim), work(c)) >= d.choice.estimate
         end
         @test agree(C.leaves(outputs(execute!(ex))), [interpret(p, w, gate, up)]; rtol = 1.0e-2)
+    end
+end
+
+@testset "unmeasured, a gathered matrix-vector product steps as its estimate ranks" begin
+    # A mixture of experts' gate and up products for one token: each chosen
+    # expert's weights in BFloat16, gathered by its index, times the token.
+    # A gather's steps are priced by the runs and the tile it reads, as a
+    # view's are, so the first claim's 32 columns, 64 bytes of each row, do
+    # not estimate best, and a longer step is chosen.
+    w = BFloat16s.BFloat16.(data(2560, 1152, 12; scale = 0.01))
+    experts, x = [3, 9, 1, 12, 5, 7, 11, 2], single(data(2560, 1))
+    p = trace((w, e, x) -> Einops.@einsum(w[:, :, e], x, "i o k, i t -> o k t"), w, experts, x)
+    target = T.CUDATarget(T.cuTileGenerator())
+    dir = mktempdir()
+    rates = C.rates_path(target)
+    isfile(rates) && (mkpath(joinpath(dir, "tuning")); cp(rates, joinpath(dir, "tuning", basename(rates))))
+    ext = Base.get_extension(Tempest, :cuTileExt)
+    step(o) = (s = o.claim.schedule; s.tiling[ext.sweep_axis(s)].tile)
+    withenv("TEMPEST_CACHE" => dir) do
+        ex = prepare(p, CuArray(w), CuArray(experts), CuArray(x); target, measure = :none)
+        d = only(d for d in ex.decisions if d !== nothing && d.choice.implementation isa ext.cuTileGenerator)
+        @test d.how === :estimated && step(d.choice) > 32
+        @test agree(C.leaves(outputs(execute!(ex))), [interpret(p, w, experts, x)]; rtol = 1.0e-2)
     end
 end
 
@@ -326,7 +351,7 @@ end
     # value with a product by zero, share no read: cuTile proposes them
     # apart, each a kernel. Of one factor with each state, they share it, and
     # are proposed as one group.
-    proposed(p) = (d = C.Decider(target, C.lower(p); measure = :none); C.candidates(T.cuTileGenerator(), target, C.generator_plan(d)))
+    proposed(p) = (d = C.Decider(target, C.lower(p); measure = :none); (p = C.generator_plan(d); C.candidates(T.cuTileGenerator(), target, p, eachindex(p.groups))))
     a = single(data(64, 4 * 128; scale = 0.1))
     parts(a, s...) = (a[:, 1:128] * fill!(similar(s[1][:, :, 1]), 0), ntuple(k -> a[:, (128k - 127):128k] * s[k][:, :, 1], 4)...)
     found = proposed(trace(parts, a, states...))
