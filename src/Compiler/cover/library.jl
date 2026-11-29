@@ -576,6 +576,9 @@ Implement.build_claim(l::Library, claim, target, g, buffers, resources) = build(
 with_buffers(b::Binding, buffers) =
     Binding(b.template, b.extents, map(s -> Strided(s.eltype, s.offset, s.size, s.strides, buffers[s.value], s.value), b.arrays))
 with_buffers(bs::Vector{Binding}, buffers) = [with_buffers(b, buffers) for b in bs]
+remap_binding(b::Binding, order) =
+    Binding(b.template, b.extents, map(s -> Strided(s.eltype, s.offset, s.size, s.strides, s.buffer, order[s.value]), b.arrays))
+remap_binding(bs::Vector{Binding}, order) = [remap_binding(b, order) for b in bs]
 
 # A library proposes, for each template that is one fold, each fold that
 # computes the template's term up to its factors (see `factors_stored`) and

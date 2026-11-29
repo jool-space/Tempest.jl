@@ -3,7 +3,7 @@
 # as data. The plan stays the compiler's: a view holds what claims, their
 # estimates and their builds read, and nothing an implementation could change.
 
-public GroupView, ValueView, members, own_domain, product_axes, structure, Structure, numbering, code
+public GroupView, ValueView, members, own_domain, product_axes, structure, Structure, numbering, canonical_view, code
 
 """
 What a view holds of a value: its element type and dims, whether it is a
@@ -189,6 +189,39 @@ function structure_of(g::GroupView)
         x.fold === nothing || push!(code, x.fold)
     end
     (Structure(Any[g.kind, g.domain, g.primary_axes, g.bytes, length(g.reductions), ms, vs], collect(code)), order)
+end
+
+"""
+    canonical_view(group) -> GroupView
+
+`group` with its values numbered `1..n` in the order of `numbering(group)`:
+two groups of one `structure` have equal canonical views, so what an
+implementation claims and estimates on one it claims and estimates on every
+other. Its `reference` is `nothing`; builds receive the group's own view.
+"""
+function canonical_view(g::GroupView)
+    order = numbering(g)
+    numbers = Dict{Int, Int}(v => k for (k, v) in enumerate(order))
+    number(v) = numbers[v]
+    renamed = Dict{Term, Term}()
+    term(t) = t === nothing ? nothing : revalued(t, number, renamed)
+    formulas(es) = es === nothing ? nothing : Affine[revalued(e, number) for e in es]
+    reductions = Int[number(r) for r in g.reductions]
+    outputs = Int[number(o) for o in g.outputs]
+    ms = members(g)
+    terms = Dict{Int, Term}(number(m) => term(g.terms[m]) for m in ms if haskey(g.terms, m))
+    phase = Dict{Int, Int}(number(m) => g.phase[m] for m in ms if haskey(g.phase, m))
+    values = Dict{Int, ValueView}()
+    for (v, x) in g.values
+        masked = x.masked === nothing ? nothing : (formulas(first(x.masked)), last(x.masked))
+        carried = x.carried === nothing ? nothing : (; x.carried.axis, from = term(x.carried.from), x.carried.reverse)
+        values[number(v)] = ValueView(x.eltype, x.dims, x.scalar, x.stored, x.fold, x.reduced, x.keyed,
+            term(x.into), x.scan, masked, formulas(x.observed), carried)
+    end
+    placement = Dict{Int, Union{Nothing, Tuple{Vararg{Affine}}}}(
+        number(m) => g.placement[m] === nothing ? nothing : Tuple(revalued(e, number) for e in g.placement[m])
+        for m in ms if haskey(g.placement, m))
+    GroupView(g.kind, g.domain, reductions, outputs, terms, phase, g.primary_axes, values, placement, g.bytes, nothing)
 end
 
 "A group of no members over `domain`, reading `values`: where a recomputed fold's body runs."

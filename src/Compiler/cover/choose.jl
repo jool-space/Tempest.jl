@@ -150,11 +150,14 @@ mutable struct Decider
     # options, how it was made, and the time measured; and each group's decision.
     decided::Dict{String, Tuple{Int, Symbol, Union{Nothing, Float64}}}
     instances::Dict{Any, Decision}
-    # Each group's options (by `group_identity`) as this cover searches
-    # them, grown from the record; and what the implementations offer for
-    # each, found once in the preparation (see `Offered`).
+    # Each group's options (by `option_key`, its canonical `Structure` for
+    # non-recurrences and `GroupIdentity` for recurrences) as this cover
+    # searches them, grown from the record; what the implementations offer for
+    # each, found once in the preparation (see `Offered`); and each group's
+    # cached option key.
     options::Dict{Any, Vector{Choice}}
     offered::Dict{Any, Offered}
+    keys::Dict{Any, Any}
     # The claims that failed to build, by key.
     failed::Dict{String, Failure}
     # Each recurrence's step planned (by `group_identity`; see `stepped_plan`).
@@ -201,7 +204,7 @@ decider(target, measurable, graph, measure, rates, calibration, calibration_path
     Decider(target, measurable, graph, measure, rates, calibration, calibration_path, Dict{Tuple{Symbol, Symbol}, Line}(), Dict{Symbol, Memory}(),
         devices, Dict{Tuple{Int, Int}, Link}(), Dict{Tuple{Symbol, Symbol, Any}, Float64}(), record, record_path,
         Set{Int}(recompute), Set{Int}(keep), Set{Int}(ride), Any[], Dict{String, Any}(), resources, Dict{String, Tuple{Int, Symbol, Union{Nothing, Float64}}}(), Dict{Any, Decision}(),
-        Dict{Any, Vector{Choice}}(), Dict{Any, Offered}(), Dict{String, Failure}(), Dict{Any, Any}(), steps, wanted, timer)
+        Dict{Any, Vector{Choice}}(), Dict{Any, Offered}(), Dict{Any, Any}(), Dict{String, Failure}(), Dict{Any, Any}(), steps, wanted, timer)
 
 # Forget every decision and each group's options as searched, so that the
 # cover plans again from what the decider knows now: the claims that failed
@@ -447,8 +450,7 @@ estimate is lower by more than the estimate's error (see `estimate_error`).
 The variant found stands at the first claim's order, beside the claims
 among the options.
 """
-function standing(d::Decider, p::Plan, g::Group, os)
-    view = group_view(p, g)
+function standing(d::Decider, p::Plan, g::Group, os, view = claim_view(p, g))
     found = Choice[]
     for i in unique(o.implementation for o in os if o.implementation !== nothing)
         best = argmin(o -> o.estimate, (o for o in os if o.implementation === i))
@@ -482,8 +484,30 @@ form that prices them is fitted over what the package offers.
 estimate_error(d::Decider, implementation, a::Vector{Work}, b::Vector{Work}) =
     all(stepped, a) && all(stepped, b) ? memory!(d, package_name(implementation)).error : ESTIMATE_ERROR
 
-"What the implementations offer for a group (see `Offered`), found once by its identity."
-offered!(d::Decider, p::Plan, g::Group) = get!(() -> offered(d, p, g), d.offered, group_identity(p, g))
+# What groups alike share in `d.offered`, `d.options` and `d.instances`: a
+# group's canonical `Structure` (so identical layers claim, price and decide
+# once), or its `GroupIdentity` for a recurrence, whose floor holds a stepped
+# plan of its own.
+function option_key(d::Decider, p::Plan, g::Group)
+    id = group_identity(p, g)
+    g.kind isa RecurrenceKind && return id
+    get!(d.keys, id) do
+        structure(group_view(p, g))
+    end
+end
+
+# The view an implementation claims and estimates on: numbered by first
+# appearance (`canonical_view`) so groups of one `Structure` share claims and
+# options, or the group's own view for a recurrence.
+claim_view(p::Plan, g::Group, view::GroupView = group_view(p, g)) =
+    g.kind isa RecurrenceKind ? view : canonical_view(view)
+
+# Translate a claim made on `canonical_view` to a group's own value ids.
+remap_claim(implementation, claim, order) = claim
+remap_claim(::Library, claim, order) = remap_binding(claim, order)
+
+"What the implementations offer for a group (see `Offered`), found once by its canonical structure."
+offered!(d::Decider, p::Plan, g::Group) = get!(() -> offered(d, p, g), d.offered, option_key(d, p, g))
 
 """
 What the implementations offer for each of `groups`, `(plan, group)` each,
@@ -492,21 +516,22 @@ are, as a group's claims and estimates are of the group, the target and the
 implementations alone (see `side_by_side`), and kept here, by the caller.
 """
 function offer!(d::Decider, groups)
-    fresh = Dict{GroupIdentity, Tuple{Plan, Group}}()
+    fresh = Dict{Any, Tuple{Plan, Group}}()
     for (p, g) in groups
-        id = group_identity(p, g)
-        haskey(d.offered, id) || haskey(fresh, id) || (fresh[id] = (p, g))
+        key = option_key(d, p, g)
+        haskey(d.offered, key) || haskey(fresh, key) || (fresh[key] = (p, g))
     end
-    ids = collect(keys(fresh))
-    for (id, found) in zip(ids, side_by_side(id -> offered(d, fresh[id]...), ids, d.target))
-        d.offered[id] = found
+    isempty(fresh) && return nothing
+    keys_list = collect(keys(fresh))
+    for (key, found) in zip(keys_list, side_by_side(k -> offered(d, fresh[k]...), keys_list, d.target))
+        d.offered[key] = found
     end
     nothing
 end
 
 function offered(d::Decider, p::Plan, g::Group)
     tally!(:options)
-    view = group_view(p, g)
+    view = claim_view(p, g)
     # The protocol is called in the latest world here and wherever the
     # compiler calls it, as a callback is: kernel packages add methods to it
     # as they load, and were a call to bind the one method a package saw
@@ -523,7 +548,7 @@ end
 function priced!(d::Decider, p::Plan, g::Group)
     found = offered!(d, p, g)
     if length(found.claims) < length(found.said)
-        view = group_view(p, g)
+        view = claim_view(p, g)
         append!(found.claims, [choice(d, p, g, view, i, c, k, told) for (i, c, k, told) in found.said])
     end
     found.claims
@@ -533,20 +558,19 @@ close_call(a, b) = max(a, b) <= ESTIMATE_ERROR * min(a, b)
 
 """
 Choose how a group runs: the cheapest estimate, unless measurements of the
-close calls disagree beyond the noise. Groups alike choose once, by rank among
-their options, which each group's own claims realize: a claim holds the ids of
-its group's values, so one taken from another group would build on its buffers.
+close calls disagree beyond the noise. Groups alike share one decision, their
+canonical claims translated to each group's values when built.
 """
 function decide(d::Decider, p::Plan, g::Group)
-    get!(d.instances, group_identity(p, g)) do
+    get!(d.instances, option_key(d, p, g)) do
         os = searched_options!(d, p, g)
         k, how, measured = get!(() -> choose(d, os), d.decided, canonical(p, g))
         Decision(os[k], os, how, measured, failures(d, p, g))
     end
 end
 
-"A group's options, found once by its identity."
-options!(d::Decider, p::Plan, g::Group) = get!(() -> options(d, p, g), d.options, group_identity(p, g))
+"A group's options, found once by its canonical structure."
+options!(d::Decider, p::Plan, g::Group) = get!(() -> options(d, p, g), d.options, option_key(d, p, g))
 
 # A group's options, searched (see `search!`): searched already, or alike a
 # group that was, the search grows them from the record and measures
@@ -556,10 +580,11 @@ options!(d::Decider, p::Plan, g::Group) = get!(() -> options(d, p, g), d.options
 # `build_option!`), and it loses every measurement, a plan that needs it
 # every comparison.
 function searched_options!(d::Decider, p::Plan, g::Group)
+    key = option_key(d, p, g)
     os = options!(d, p, g)
     search!(d, [(p, g, os)])
     while any(o -> o.implementation !== nothing && haskey(d.failed, o.key), os)
-        os = d.options[group_identity(p, g)] = options(d, p, g)
+        os = d.options[key] = options(d, p, g)
         search!(d, [(p, g, os)])
     end
     os
@@ -603,7 +628,16 @@ function search!(d::Decider, p::Plan)
     offer!(d, [(p, g) for g in p.groups])
     times_claims(d) || return nothing
     price_all!(d, p)
-    search!(d, [(p, g, options!(d, p, g)) for g in p.groups if !haskey(d.decided, canonical(p, g))])
+    seen = Set{Any}()
+    unique_groups = Tuple{Plan, Group, Vector{Choice}}[]
+    for g in p.groups
+        key = option_key(d, p, g)
+        key in seen && continue
+        push!(seen, key)
+        haskey(d.decided, canonical(p, g)) && continue
+        push!(unique_groups, (p, g, options!(d, p, g)))
+    end
+    search!(d, unique_groups)
     nothing
 end
 
@@ -661,15 +695,15 @@ end
 # `Said`), then priced here, in the groups' order and each group's, as the
 # rates it applies are fitted on first need.
 function price_variants!(d::Decider, groups, grown)
-    seen = Set{Tuple{GroupIdentity, Tuple{String, Int}}}()
+    seen = Set{Tuple{Any, Tuple{String, Int}}}()
     unpriced = Tuple{Plan, Group, Choice, Int, Any}[]
     for ((p, g, _), new) in zip(groups, grown), (o, j, c) in new
-        at = (group_identity(p, g), (o.key, j))
+        at = (option_key(d, p, g), (o.key, j))
         haskey(offered!(d, p, g).variants, last(at)) || at in seen || (push!(seen, at); push!(unpriced, (p, g, o, j, c)))
     end
-    told = side_by_side(((p, g, o, _, c),) -> said(d.target, o.implementation, c, group_view(p, g)), unpriced, d.target)
+    told = side_by_side(((p, g, o, _, c),) -> said(d.target, o.implementation, c, claim_view(p, g)), unpriced, d.target)
     for ((p, g, o, j, c), t) in zip(unpriced, told)
-        offered!(d, p, g).variants[(o.key, j)] = choice(d, p, g, group_view(p, g), o.implementation, c, o.order + 1, t)
+        offered!(d, p, g).variants[(o.key, j)] = choice(d, p, g, claim_view(p, g), o.implementation, c, o.order + 1, t)
     end
 end
 
@@ -703,12 +737,18 @@ function price_all!(d::Decider, p::Plan)
     measures(d) || return nothing
     needs = Set{Tuple{Symbol, Symbol, Any}}()
     named(@nospecialize(f)) = applied_function(f)
-    for g in p.groups, (_, _, _, told) in offered!(d, p, g).said, w in told.work
-        class = product_class(d.target, w.factor)
-        foreach(((f, _),) -> push!(needs, (:streamed, :any, named(f))), w.applied)
-        foreach(((f, _),) -> push!(needs, (:swept, class, named(f))), w.swept)
-        foreach(((f, _),) -> push!(needs, (:inner, class, named(f))), w.inner)
-        foreach(((f, _),) -> push!(needs, (:stepped, :any, named(f))), w.stepped)
+    seen = Set{Any}()
+    for g in p.groups
+        key = option_key(d, p, g)
+        key in seen && continue
+        push!(seen, key)
+        for (_, _, _, told) in offered!(d, p, g).said, w in told.work
+            class = product_class(d.target, w.factor)
+            foreach(((f, _),) -> push!(needs, (:streamed, :any, named(f))), w.applied)
+            foreach(((f, _),) -> push!(needs, (:swept, class, named(f))), w.swept)
+            foreach(((f, _),) -> push!(needs, (:inner, class, named(f))), w.inner)
+            foreach(((f, _),) -> push!(needs, (:stepped, :any, named(f))), w.stepped)
+        end
     end
     key((regime, class, f)) = join(("applied", regime, class, APPLIED[findfirst(((_, g),) -> g == f, APPLIED)][1]), " ")
     unfitted = [n for n in needs if !haskey(d.applied, n) && !haskey(d.calibration, key(n))]
@@ -995,9 +1035,12 @@ end
 resources!(r::Resources, i) = @lock r.lock get!(() -> Base.invokelatest(resources, i, r.target), r.made, i)
 
 # Build a choice on `buffers`, with the executable's resources `r`.
-build_choice(target, p::Plan, g::Group, o::Choice, buffers, r::Resources) =
-    o.implementation === nothing ? floor_run(g.kind, target, p, g, buffers) :
-    Base.invokelatest(build_claim, o.implementation, o.claim, target, group_view(p, g), buffers, resources!(r, o.implementation))
+function build_choice(target, p::Plan, g::Group, o::Choice, buffers, r::Resources)
+    o.implementation === nothing && return floor_run(g.kind, target, p, g, buffers)
+    view = group_view(p, g)
+    claim = g.kind isa RecurrenceKind ? o.claim : remap_claim(o.implementation, o.claim, numbering(view))
+    Base.invokelatest(build_claim, o.implementation, claim, target, view, buffers, resources!(r, o.implementation))
+end
 
 # Build a choice on the decider's buffers and resources, once, to measure it:
 # its key names the group alike, so the first of them builds for all. A

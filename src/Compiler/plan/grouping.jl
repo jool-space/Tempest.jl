@@ -188,34 +188,72 @@ function carried_pairs(graph, id, key, carriers)
     pairs
 end
 
+# Whether `r.index` is the identity over a value of `ndims` axes.
+function is_identity_index(index, ndims::Int)
+    length(index) == ndims || return false
+    for (k, e) in enumerate(index)
+        e.constant == 0 && length(e.terms) == 1 && e.terms[1].second == 1 && e.terms[1].first === Var(k) || return false
+    end
+    true
+end
+
+# The reads of values outside `carriers` whose index mentions `key.value`,
+# reachable from a `Pointwise` carrier `u` through `Pointwise` carriers alone,
+# expressed over `u`'s own axes (memoized per carrier so deep residual chains
+# walk each carrier once instead of per reduction).
+function carrier_key_reads(graph, u, key, carriers, memo)
+    get!(memo, u) do
+        val = graph.values[u]
+        d = Domain(val.dims)
+        found = Tuple{Int, Vector{Affine}}[]
+        seen = Set{Tuple{Int, Vector{Affine}}}()
+        for r in reads(val.definition)
+            if haskey(carriers, r.value) && graph.values[r.value].definition isa Pointwise
+                prev = carrier_key_reads(graph, r.value, key, carriers, memo)
+                isempty(prev) && continue
+                id_idx = is_identity_index(r.index, length(graph.values[r.value].dims))
+                for (src, idx) in prev
+                    sub = id_idx ? idx : Affine[substitute(e, r.index, d) for e in idx]
+                    (src, sub) in seen || (push!(seen, (src, sub)); push!(found, (src, sub)))
+                end
+            elseif !haskey(carriers, r.value)
+                any(e -> any(a -> a.value == key.value, gathers!(Indirect[], e)), r.index) || continue
+                sub = collect(Affine, r.index)
+                (r.value, sub) in seen || (push!(seen, (r.value, sub)); push!(found, (r.value, sub)))
+            end
+        end
+        found
+    end
+end
+
 # The reads fold `id` makes, through the maps among `carriers` its operand
 # reads, of a tile through `key`: of a value outside them, at an index over
 # the fold's iteration that holds the key at the fold's pairs and otherwise
 # mentions no pair, an axis it reduces and one it keeps. Each as the value
 # read and that index.
-function tile_reads(graph, id, key, carriers)
+function tile_reads(graph, id, key, carriers, memo = Dict{Int, Vector{Tuple{Int, Vector{Affine}}}}())
     v = graph.values[id]
     d = Domain(v.definition.iteration)
     pairs = own_axes(v)[carriers[id]]
     kept = setdiff(own_axes(v), pairs)
     found = Tuple{Int, Vector{Affine}}[]
     seen = Set{Tuple{Int, Vector{Affine}}}()
-    function walk(o::Read, index)
-        (o.value, index) in seen && return
-        push!(seen, (o.value, index))
-        u = graph.values[o.value]
-        if haskey(carriers, o.value) && u.definition isa Pointwise
-            for r in reads(u.definition)
-                walk(r, [substitute(e, Tuple(index), d) for e in r.index])
-            end
-        elseif !haskey(carriers, o.value)
-            keyed = any(e -> any(a -> is_key(a, key, pairs, graph.values, d.extents), gathers!(Indirect[], e)), index)
-            keyed && !any(e -> mentions_apart(e, pairs, key, graph.values, d.extents), index) &&
-                any(e -> any(n -> mentions(e, n), v.definition.reduced), index) && any(e -> any(n -> mentions(e, n), kept), index) &&
-                push!(found, (o.value, index))
-        end
+    function check!(src, index)
+        (src, index) in seen && return
+        push!(seen, (src, index))
+        keyed = any(e -> any(a -> is_key(a, key, pairs, graph.values, d.extents), gathers!(Indirect[], e)), index)
+        keyed && !any(e -> mentions_apart(e, pairs, key, graph.values, d.extents), index) &&
+            any(e -> any(n -> mentions(e, n), v.definition.reduced), index) && any(e -> any(n -> mentions(e, n), kept), index) &&
+            push!(found, (src, index))
     end
-    walk(v.definition.operand, collect(Affine, v.definition.operand.index))
+    o = v.definition.operand
+    if haskey(carriers, o.value) && graph.values[o.value].definition isa Pointwise
+        for (src, idx) in carrier_key_reads(graph, o.value, key, carriers, memo)
+            check!(src, Affine[substitute(e, o.index, d) for e in idx])
+        end
+    elseif !haskey(carriers, o.value)
+        check!(o.value, collect(Affine, o.index))
+    end
     found
 end
 
@@ -254,36 +292,98 @@ of the tile bound them to, as a gather reads within its value, and a key no
 read bounds has no region. A
 recurrence's values carry no key, and a value carries one key, the first.
 """
+# A tiny binary min-heap over value ids, so a forward walk visits reachable
+# values in strictly ascending id order without scanning the whole graph.
+function push_min!(heap::Vector{Int}, x::Int)
+    push!(heap, x)
+    i = length(heap)
+    while i > 1
+        p = i >> 1
+        heap[p] <= heap[i] && break
+        heap[p], heap[i] = heap[i], heap[p]
+        i = p
+    end
+end
+
+function pop_min!(heap::Vector{Int})
+    top = heap[1]
+    last_val = pop!(heap)
+    if !isempty(heap)
+        heap[1] = last_val
+        i, n = 1, length(heap)
+        while true
+            l, r = i << 1, (i << 1) + 1
+            s = l <= n && heap[l] < heap[i] ? l : i
+            r <= n && heap[r] < heap[s] && (s = r)
+            s == i && break
+            heap[i], heap[s] = heap[s], heap[i]
+            i = s
+        end
+    end
+    top
+end
+
 function key_regions(graph::IndexGraph)
     values = graph.values
-    stepped = falses(length(values))
+    n = length(values)
+    stepped = falses(n)
     foreach(span -> stepped[span] .= true, recurrence_regions(graph))
     found = PairKey[]
+    starts = Dict{PairKey, Vector{Int}}()
     for (id, v) in enumerate(values)
         v.definition isa Union{Pointwise, Reduction} && !stepped[id] || continue
         for o in operands(v.definition), e in operand_expressions(o), a in gathers!(Indirect[], e)
             k = pair_key(a, reading_extents(v), values)
-            k === nothing || k[1] in found || push!(found, k[1])
+            k === nothing && continue
+            key = k[1]
+            list = get!(starts, key) do
+                push!(found, key)
+                Int[]
+            end
+            (isempty(list) || last(list) != id) && push!(list, id)
         end
     end
+    isempty(found) && return KeyRegion[]
     claimed = copy(stepped)
     users = readers(graph)
     results = Set(r for o in graph.results for r in read_values(o))
     regions = KeyRegion[]
+    queued = falses(n)
+    heap = Int[]
+    touched = Int[]
     for key in found
         carriers = Dict{Int, Vector{Int}}()
-        for id in (key.value + 1):length(values)
+        empty!(heap)
+        empty!(touched)
+        for id in starts[key]
+            id > key.value && !claimed[id] && !queued[id] || continue
+            queued[id] = true
+            push!(touched, id)
+            push_min!(heap, id)
+        end
+        while !isempty(heap)
+            id = pop_min!(heap)
             claimed[id] && continue
             pairs = carried_pairs(graph, id, key, carriers)
             pairs === nothing && continue
             own = own_axes(values[id])
-            carriers[id] = [findfirst(==(n), own) for n in pairs]
+            carriers[id] = [findfirst(==(ax), own) for ax in pairs]
+            for u in users[id]
+                u > id && !claimed[u] && !queued[u] || continue
+                queued[u] = true
+                push!(touched, u)
+                push_min!(heap, u)
+            end
+        end
+        for id in touched
+            queued[id] = false
         end
         lo, hi = key.lo, key.hi
         products = Int[]
+        pw_memo = Dict{Int, Vector{Tuple{Int, Vector{Affine}}}}()
         for (id, pairs) in carriers
             values[id].definition isa Reduction || continue
-            tiles = tile_reads(graph, id, key, carriers)
+            tiles = tile_reads(graph, id, key, carriers, pw_memo)
             isempty(tiles) && continue
             push!(products, id)
             bounds = key_bounds(graph, tiles, key, own_axes(values[id])[pairs], values[id].definition.iteration)
