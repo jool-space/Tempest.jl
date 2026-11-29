@@ -149,7 +149,9 @@ end
 # index say, is a constant vector of the program read there. Base's method for
 # a position of another type than `Int` converts it and reads again, which for
 # a traced position recurses until the stack overflows.
-Base.getindex(t::Tuple{Vararg{Number}}, i::Traced{<:Integer}) = TracedArray(i.tape, constant!(i.tape, collect(t)))[i]
+Base.getindex(t::Tuple{Vararg{Number}}, i::Traced{<:Integer}) =
+    isempty(t) || any(x -> x isa Traced, t) ? throw(ArgumentError(TUPLE_AT_TRACED)) :
+    TracedArray(i.tape, constant!(i.tape, collect(t)))[i]
 Base.getindex(::Tuple, ::Traced{<:Integer}) = throw(ArgumentError(TUPLE_AT_TRACED))
 
 const TUPLE_AT_TRACED = "a tuple read at a traced position is a constant vector of the program, which holds numbers: \

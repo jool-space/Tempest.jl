@@ -1336,8 +1336,9 @@ function estimated(::cuTileGenerator, claim::Claim, target, g::GroupView)
         keyed_visits = [Reread(visited(a) - moved(a), moved(a), 1.0) for a in stored if apart(a.buffer) > 1]
         i == main || return Work(bytes; rereads = keyed_visits, passed, blocks)
         along_grid = [a for a in stored if rereads(a.buffer) > 0]
-        read_again = Reread(sum(a -> visited(a) * rereads(a.buffer), along_grid; init = 0.0), sum(visited, along_grid; init = 0.0), blocks)
-        Work(bytes; rereads = [keyed_visits; read_again], passed, flops, recomputed, factor, blocks, split = s.splits > 1, applied = streaming, swept, inner,
+        rereads_all = isempty(along_grid) ? keyed_visits :
+            [keyed_visits; Reread(sum(a -> visited(a) * rereads(a.buffer), along_grid; init = 0.0), sum(moved, along_grid; init = 0.0), blocks)]
+        Work(bytes; rereads = rereads_all, passed, flops, recomputed, factor, blocks, split = s.splits > 1, applied = streaming, swept, inner,
             steps, step_runs, stepped, refold_steps)
     end
 end

@@ -149,7 +149,7 @@ function recomputable_folds(graph, kept = Set{Int}(); pinned = Set{Int}(), forms
     selected = Set{Int}()
     for v in eachindex(values)
         d = values[v].definition
-        d isa Reduction && !(v in results) && !materialized[v] && !(v in kept) && !(v in pinned) || continue
+        s.live[v] && d isa Reduction && !(v in results) && !materialized[v] && !(v in kept) && !(v in pinned) || continue
         consumers = fold_consumers(values, users, results, materialized, v)
         consumers !== nothing && !isempty(consumers) || continue
         own = Tuple(var(k) for k in eachindex(d.iteration) if !(k in d.reduced))
@@ -391,9 +391,11 @@ another and not with it, the others in the program's own.
 function sites(graph::IndexGraph)
     found = Choose[]
     forms = site_forms(graph)
+    isempty(forms) && return found
+    default_live = running_values_for(graph, 0, 1)
     for site in sort!(collect(keys(forms)))
         law, count = forms[site]
-        live, some, every = form_values(graph, site, count)
+        live, some, every = form_values(graph, site, count, default_live)
         for k in 2:count
             push!(found, Choose(site, k, law, findall(live[k] .& .!every), findall(some .& .!live[k])))
         end

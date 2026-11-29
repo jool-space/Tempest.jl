@@ -102,10 +102,12 @@
     @test count(n -> n.op isa C.Constant && n.op.value isa Array, trace(x -> x .* [1.0, 2.0, 3.0]', x).nodes) == 1
     @test interpret(trace(x -> (sum(x), Dict(:a => 1)), x), x)[2] == Dict(:a => 1)
     # So is a tuple of numbers, read at a traced position as a constant
-    # vector; a tuple of arrays is refused there.
+    # vector; a tuple of arrays, of traced numbers, or an empty tuple is refused there.
     flagged(x, i) = x .* (1.0, 2.0, 3.0)[i[1]]
     @test interpret(trace(flagged, x, [2]), x, [2]) == flagged(x, [2])
     @test occursin("a tuple read at a traced position", message(() -> trace((x, i) -> (x, 2 .* x)[i[1]], x, [2])))
+    @test occursin("a tuple read at a traced position", message(() -> trace((x, i) -> (sum(x), 1.0)[i[1]], x, [2])))
+    @test occursin("a tuple read at a traced position", message(() -> trace(i -> ()[i[1]], [1])))
 end
 
 # A traced number stands for a number of its type wherever one may be, but

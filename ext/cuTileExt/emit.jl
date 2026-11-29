@@ -324,7 +324,7 @@ gathers(t::Load) = any(e -> !isempty(indirect_values(e)), t.index)
 
 # Whether term `t` addresses memory element by element where a view may not:
 # a load that gathers or wraps, or a position read through an index.
-addressed(t::Term) = t isa Load ? gathers(t) || wraps(t) : t isa Ix && !isempty(indirect_values(t.expr))
+addressed(t::Term) = t isa Load ? gathers(t) || wraps(t) || backward(t) : t isa Ix && !isempty(indirect_values(t.expr))
 
 indirect_atoms(e::Affine) = [x for (a, _) in e.terms for x in indirect_atoms(a)]
 indirect_atoms(::Var) = Indirect[]

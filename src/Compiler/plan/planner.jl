@@ -44,8 +44,10 @@ program's own (see `resolved`).
 function plan(graph::IndexGraph; fixed = Vector{Int}[], recompute = (), store = (), ride = (), forms = ())
     tally!(:plans)
     i = Inputs(; fixed, recompute, store, ride, forms)
-    s = storing(graph; i.recompute, i.store, i.ride, i.forms)
-    first(passes(Grounds(graph, s), s, i, Plain))
+    resolved_graph = with_stored_results(resolved(graph, i.forms))
+    up = ancestors(resolved_graph)
+    s = storing(Resolution(graph, i.forms, resolved_graph, up); i.recompute, i.store, i.ride)
+    first(passes(Grounds(graph, s, up), s, i, Plain))
 end
 
 """

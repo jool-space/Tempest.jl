@@ -59,14 +59,29 @@ written(x, indices, c) = update(x, index_inputs(x.tape, indices)..., c)
 # those positions alone, where the layout's contents written back whole would
 # copy them and write over all of the layout. Elements of a reshape at a
 # selection are no selection of its parent's, so a reshape is written whole.
+# Drop trailing singleton axes of `c` belonging to indices past `n` (which
+# index virtual trailing axes of extent one of `x`).
+function trim_trailing_indices(tape, n, indices, c)
+    length(indices) <= n && return (indices, c)
+    extra = sum(i -> i isa Integer ? 0 : ndims(i), indices[(n + 1):end]; init = 0)
+    if extra > 0
+        dims = tape.nodes[c].dims
+        c = record!(tape, Reshape(), (c,), dims[1:(end - extra)], tape.nodes[c].eltype)
+    end
+    (indices[1:n], c)
+end
+
 function written_through(op::Select, x, indices, c)
     selected = map(i -> i isa IndexInput ? TracedArray(x.tape, x.layout.inputs[i.input - 1]) : i, op.indices)
-    (indices === nothing ? selected : composed(selected, indices), c)
+    indices === nothing && return (selected, c)
+    indices, c = trim_trailing_indices(x.tape, ndims(x), indices, c)
+    (composed(selected, indices), c)
 end
 
 function written_through(op::Permute, x, indices, c)
     p, back = x.layout.parent, invperm(op.perm)
     indices === nothing && return (nothing, record!(p.tape, Permute(Tuple(back)), (c,), p.dims, eltype(p)))
+    indices, c = trim_trailing_indices(p.tape, ndims(x), indices, c)
     at = ntuple(k -> get(indices, k, 1), ndims(x))
     # The written elements' axes, a block an index, in the parent's order.
     widths = map(i -> i isa Integer ? 0 : ndims(i), at)

@@ -24,8 +24,10 @@ end
 
 function Planned(graph::IndexGraph, i::Inputs)
     tally!(:plans)
-    s = storing(graph; i.recompute, i.store, i.ride, i.forms)
-    grounds = Grounds(graph, s)
+    resolved_graph = with_stored_results(resolved(graph, i.forms))
+    up = ancestors(resolved_graph)
+    s = storing(Resolution(graph, i.forms, resolved_graph, up); i.recompute, i.store, i.ride)
+    grounds = Grounds(graph, s, up)
     p, first, second = passes(grounds, s, i, Recording)
     Planned(p, i, grounds, first, second)
 end
@@ -47,12 +49,20 @@ from `p`'s, and a kernel that read a value they redefine forms again (see
 function replanned(p::Planned, change::Inputs)
     i = merge(p.inputs, change)
     tally!(:plans)
-    resolution = i.forms == p.inputs.forms ? p.grounds.resolution : Resolution(p.grounds.source, i.forms)
-    s = storing(resolution; i.recompute, i.store, i.ride)
-    # A result copied in one resolution and read as it is in another numbers
-    # the two graphs apart, and nothing formed in one is of the other.
-    length(s.graph.values) == length(p.grounds.graph.values) || return Planned(p.grounds.source, i)
-    grounds = i.forms == p.inputs.forms ? p.grounds : Grounds(p.grounds, s)
+    if i.forms == p.inputs.forms
+        s = storing(p.grounds.resolution; i.recompute, i.store, i.ride)
+        grounds = p.grounds
+    else
+        resolved_graph = with_stored_results(resolved(p.grounds.source, i.forms))
+        # A result copied in one resolution and read as it is in another numbers
+        # the two graphs apart, and nothing formed in one is of the other.
+        length(resolved_graph.values) == length(p.grounds.graph.values) || return Planned(p.grounds.source, i)
+        again = defined_below(resolved_graph, BitVector(a !== b for (a, b) in zip(p.grounds.graph.values, resolved_graph.values)))
+        masks_inherited!(resolved_graph, p.grounds.graph, again)
+        up = ancestors_below(resolved_graph, p.grounds.up, again)
+        s = storing(Resolution(p.grounds.source, i.forms, resolved_graph, up); i.recompute, i.store, i.ride)
+        grounds = Grounds(p.grounds.source, s, up)
+    end
     plan, first, second = passes(grounds, s, i, Recording, p)
     q = Planned(plan, i, grounds, first, second)
     if crosschecking()
@@ -83,6 +93,7 @@ struct Replay
     up::Vector{BitVector}
     restored::BitVector
     redefined::BitVector
+    redefined_any::Bool
     lost::BitVector
     gained::BitVector
     changed::BitVector
@@ -96,8 +107,8 @@ function replay(p::Planned, grounds::Grounds, pass, stored, fixed, riders)
     restored = BitVector(stored .!= before.stored)
     redefined_here = redefined(p.grounds, grounds)
     changed = restored .| redefined_here
-    r = Replay(grounds.graph, before, fixed, riders, grounds.up, restored, redefined_here, falses(n), falses(n), changed, findall(changed),
-        Tuple{Vector{Int}, Set{Int}}[])
+    r = Replay(grounds.graph, before, fixed, riders, grounds.up, restored, redefined_here, any(redefined_here), falses(n), falses(n), changed,
+        findall(changed), Tuple{Vector{Int}, Set{Int}}[])
     # A set fixed there and not here takes its kernel away.
     for k in (length(fixed) + 1):length(before.fixed)
         j = get(before.at, FixedSeed(k), 0)
@@ -183,7 +194,7 @@ function unchanged(r::Replay, f::Formed, cx)
     for w in f.walks
         roots = view(f.roots, start:w.stop)
         start = w.stop + 1
-        w.found === direct || alike(r, w, roots) || depends(r.graph, cx, w.reads, Set(w.group)) == (w.found !== apart_from) || return false
+        (!r.redefined_any && w.found === direct) || alike(r, w, roots) || depends(r.graph, cx, w.reads, Set(w.group)) == (w.found !== apart_from) || return false
     end
     true
 end
@@ -192,7 +203,7 @@ end
 # it found there, as far as what differs tells without walking.
 function alike(r::Replay, w::Walk, roots)
     covers(v) = any(x -> x == v || r.up[x][v], roots)
-    w.found === apart_from && return !any(((ms, rs),) -> any(covers, ms) && !all(covers, rs), r.reformed)
+    !r.redefined_any && w.found === apart_from && return !any(((ms, rs),) -> any(covers, ms) && !all(covers, rs), r.reformed)
     fewer_changes_than_words = 64 * length(r.changes) < length(r.changed)
     for x in roots
         r.changed[x] && return false

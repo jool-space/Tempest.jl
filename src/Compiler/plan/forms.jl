@@ -160,11 +160,9 @@ function resolved(graph::IndexGraph, forms)
     r = IndexGraph(values, graph.arguments, Operand[remap(o, ids) for o in graph.results], graph.result_dims, graph.result_scalar,
         graph.result_eltype, graph.rewrites, graph.backward, graph.devices)
     running = running_values(r)
-    for (site, v) in enumerate(graph.values)
-        v.definition isa OneOf || continue
-        for id in first(v.definition.forms).value:site
-            running[id] || (r.values[id] = Value(Unchosen(), values[id].dims, values[id].eltype, values[id].scalar))
-        end
+    for id in eachindex(r.values)
+        running[id] || r.values[id].definition isa Union{Input, ConstantArray, Unchosen} ||
+            (r.values[id] = Value(Unchosen(), values[id].dims, values[id].eltype, values[id].scalar))
     end
     r
 end
@@ -184,14 +182,53 @@ function site_forms(graph::IndexGraph)
     found
 end
 
+# What runs of `graph` with `site` computed in its `form`th form and every
+# other site in form 1, without copying or rewriting `graph`.
+function running_values_for(graph::IndexGraph, site::Int, form::Int)
+    values = graph.values
+    live = falses(length(values))
+    for o in graph.results, r in read_values(o)
+        live[r] = true
+    end
+    changed = true
+    while changed
+        changed = false
+        for id in length(values):-1:1
+            live[id] || continue
+            d = values[id].definition
+            if d isa OneOf
+                chosen = d.forms[d.site == site ? form : 1].value
+                live[chosen] || (live[chosen] = true; changed = true)
+                continue
+            end
+            for o in operands(d), r in read_values(o)
+                live[r] || (live[r] = true; changed = true)
+            end
+            if d isa Carried
+                for r in read_values(d.from)
+                    live[r] || (live[r] = true; changed = true)
+                end
+            end
+        end
+    end
+    for (id, v) in enumerate(values)
+        v.definition isa OneOf && (live[id] = false)
+    end
+    live
+end
+
 """
-    form_values(graph, site, count) -> Vector{BitVector}, BitVector, BitVector
+    form_values(graph, site, count, default_live) -> Vector{BitVector}, BitVector, BitVector
 
 What runs of `graph` with `site` in each of its `count` forms and every
 other site in the program's own (see `running_values`), and the values that
 run in some of them and in all.
 """
-function form_values(graph::IndexGraph, site, count)
-    live = [running_values(resolved(graph, Dict(site => k))) for k in 1:count]
+function form_values(graph::IndexGraph, site, count, default_live = running_values_for(graph, 0, 1))
+    live = Vector{BitVector}(undef, count)
+    live[1] = default_live
+    for k in 2:count
+        live[k] = running_values_for(graph, site, k)
+    end
     live, reduce(.|, live), reduce(.&, live)
 end

@@ -67,6 +67,12 @@ end
     @test C.with_forms(distinct, C.form_laws(T.CPUTarget())) === distinct
     repeated = lowered(product(Int32[2, 2, 1, 2]), w, x)
     @test C.site_forms(C.with_forms(repeated, C.form_laws(T.CPUTarget()))) == Dict(1 => ("GroupedByKey", 5))
+    # A 2D constant key read flattened (`vec`) exercises `distinct_constant` on Mod/Div expressions.
+    flat_prod(perm) = (w, x) -> dropdims(sum(w[:, :, vec(perm)] .* reshape(x, 6, 1, 4); dims = 1); dims = 1)
+    flat_distinct = lowered(flat_prod(Int32[2 1; 4 3]), w, x)
+    @test C.with_forms(flat_distinct, C.form_laws(T.CPUTarget())) === flat_distinct
+    flat_repeated = lowered(flat_prod(Int32[2 1; 2 2]), w, x)
+    @test C.site_forms(C.with_forms(flat_repeated, C.form_laws(T.CPUTarget()))) == Dict(1 => ("GroupedByKey", 5))
 end
 
 @testset "setup plans the graph with forms, and decisions replay" begin

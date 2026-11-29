@@ -291,12 +291,14 @@ function key_regions(graph::IndexGraph)
         end
         # A key no product's read bounds, `(k + 1) mod n` where the lowering
         # took the read to lie within the axis, holds keys the bucketing
-        # cannot count by.
+        # cannot count by; and a dense `(P, R)` bucketing scan is bounded to
+        # avoid multi-gigabyte tables on vocab-sized key ranges.
         hi - lo < typemax(Int32) || continue
-        # A key of one value leaves nothing to bucket, and one the program
-        # holds as a constant whose pairs hold distinct values shares no
+        P, R = prod(key.dims), hi - lo + 1
+        # A key of one value or one pair leaves nothing to bucket, and one the
+        # program holds as a constant whose pairs hold distinct values shares no
         # tile: its forms only add work, as GPT's rotary half swap would.
-        (isempty(products) || lo >= hi || distinct_constant(graph, key)) && continue
+        (isempty(products) || P <= 1 || lo >= hi || R > 4096 || P * R > 32_000_000 || distinct_constant(graph, key)) && continue
         leads = Set(products)
         for id in sort!(collect(keys(carriers)); rev = true)
             any(in(leads), users[id]) && push!(leads, id)
@@ -313,8 +315,8 @@ end
 function distinct_constant(graph, key)
     d = graph.values[key.value].definition
     d isa ConstantArray || return false
-    at(pair) = Tuple(isconstant(e) ? e.constant + 1 : pair[e.terms[1].first.n] for e in key.index)
-    allunique(d.data[at(pair)...] for pair in Iterators.product((1:n for n in key.dims)...))
+    at(pair) = Tuple(evaluate_index(e, pair) + 1 for e in key.index)
+    allunique(d.data[at(pair)...] for pair in Iterators.product((0:(n - 1) for n in key.dims)...))
 end
 
 ## The bucketing and the members in slot order.

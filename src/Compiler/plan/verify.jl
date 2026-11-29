@@ -156,6 +156,10 @@ function verify_owners(p::Plan, reads)
             invalid(1, value_name(p, m), " is a member of ", kernel_name(p, k), ", but its owner is ", p.owner[m] == 0 ? "no kernel" : kernel_name(p, p.owner[m]))
     end
     for v in eachindex(graph.values)
+        d = graph.values[v].definition
+        d isa OneOf && invalid(1, value_name(p, v), " is an unresolved OneOf site")
+        d isa Unchosen && (p.stored[v] || p.owner[v] > 0) &&
+            invalid(1, value_name(p, v), " is unchosen, yet stored or owned by a kernel")
         p.stored[v] && p.owner[v] > 0 && holder[v] != p.owner[v] &&
             invalid(1, value_name(p, v), " is stored by ", kernel_name(p, p.owner[v]), ", which does not compute it")
     end

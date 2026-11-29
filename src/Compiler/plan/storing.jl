@@ -26,11 +26,11 @@ struct Resolution
     results::Set{Int}
 end
 
-function Resolution(source::IndexGraph, forms = Dict{Int, Int}())
-    graph = with_stored_results(resolved(source, forms))
+function Resolution(source::IndexGraph, forms = Dict{Int, Int}(), graph::IndexGraph = with_stored_results(resolved(source, forms)),
+        up::Union{Nothing, Vector{BitVector}} = nothing)
     live, results = running_values(graph), result_value_set(graph)
-    Resolution(source, Dict{Int, Int}(forms), graph, live, readers(graph), feeding(graph), read_counts(graph, live, results), recurrences(graph),
-        results)
+    Resolution(source, Dict{Int, Int}(forms), graph, live, readers(graph), feeding(graph), read_counts(graph, live, results),
+        recurrences(graph, up), results)
 end
 
 # What `plan` decides before it forms kernels, of `graph` with each site in

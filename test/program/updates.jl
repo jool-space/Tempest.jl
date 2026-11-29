@@ -169,3 +169,13 @@ end
     # A constant of the program cannot change.
     @test occursin("a constant of the program", message(() -> trace(x -> T.gradient(w -> (w .= 0; sum(x)), data(3)), x)))
 end
+
+@testset "writes through views and permutations with trailing singleton indices" begin
+    a = data(4, 3)
+    v = data(4, 1)
+    f_view(a, v) = (y = copy(a); view(y, :, 2)[:, 1:1] = v; y)
+    @test interpret(trace(f_view, a, v), a, v) == f_view(a, v)
+    w = data(3, 4, 1)
+    f_perm(a, w) = (y = copy(a); PermutedDimsArray(y, (2, 1))[:, :, 1:1] = w; y)
+    @test interpret(trace(f_perm, a, w), a, w) == f_perm(a, w)
+end

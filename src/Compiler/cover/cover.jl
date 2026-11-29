@@ -446,14 +446,18 @@ value riding reads, or where the graphs number their values apart; and the graph
 `identities!`).
 """
 function region(d::Decider, p::Plan, was::Plan, known, failed, changed_forms)
-    ids, _ = identities!(known, p)
+    ids, after = identities!(known, p)
     ids_was, before = identities!(known, was)
     made = [k for k in eachindex(p.groups) if !(ids[k] in before)]
+    removed = [j for j in eachindex(was.groups) if !(ids_was[j] in after)]
     a = Around(p, Vector{Int}[])
     groups = Set(made)
     for k in made
         foreach(v -> union!(groups, a.reading[v]), a.owned[k])
         foreach(v -> p.owner[v] == 0 || push!(groups, p.owner[v]), group_reads(p.graph, p.groups[k]))
+    end
+    for j in removed
+        foreach(v -> v <= length(p.owner) && p.owner[v] != 0 && push!(groups, p.owner[v]), group_reads(was.graph, was.groups[j]))
     end
     if length(d.failed) > failed
         foreach(k -> isempty(failures(d, p, p.groups[k])) || push!(groups, k), eachindex(p.groups))
@@ -461,7 +465,7 @@ function region(d::Decider, p::Plan, was::Plan, known, failed, changed_forms)
     owner(q, ids_q, v) = q.owner[v] == 0 ? nothing : ids_q[q.owner[v]]
     # Two graphs of other lengths, a result copied in one form and not in
     # the other, number their values apart.
-    values = length(p.stored) != length(was.stored) || any(k -> p.groups[k].kind isa RecurrenceKind, made) ? trues(length(p.stored)) :
+    values = changed_forms || length(p.stored) != length(was.stored) || any(k -> p.groups[k].kind isa RecurrenceKind, made) ? trues(length(p.stored)) :
         BitVector(p.stored[v] != was.stored[v] || owner(p, ids, v) != owner(was, ids_was, v) for v in eachindex(p.stored))
     Region(sort!(collect(groups)), values, changed_forms)
 end

@@ -289,7 +289,7 @@ function floor_estimate(::Union{ReductionKind, ScanKind, PointwiseKind, Crossing
     items = prod(kept; init = 1)
     s = group_split(p.graph, g, split)
     first_axis = findfirst(>(1), kept)
-    side = first_axis === nothing ? 1 : s === nothing ? lanes : s.side
+    side = first_axis === nothing ? 1 : min(kept[first_axis], s === nothing ? lanes : s.side)
     again = points * sum(t -> refold_visits(t, p.graph, first_axis, side), folds; init = 0.0)
     blocks = s === nothing ? items / 256 : items * s.parts * s.lanes / 256
     rereads = again > 0 ? [Reread(again, held, blocks)] : Reread[]
