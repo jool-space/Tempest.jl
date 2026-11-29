@@ -665,10 +665,11 @@ function weigh!(cv::Covering, at::Planned, proposed)
     pricing = Dict{ProposalKey, Bool}()
     foreach(((q, i, k),) -> haskey(pricing, k) || (pricing[k] = can_price(cv, trials[k], q, i)), keyed)
     _, shared = identities!(cv.known, p)
-    offer!(cv.d, [(trials[k], g) for k in unique(k for (_, _, k) in keyed) if pricing[k]
-        for (g, id) in zip(trials[k].groups, first(identities!(cv.known, trials[k]))) if !(id in shared)])
+    trial_groups = [(trials[k], g) for k in unique(k for (_, _, k) in keyed) if pricing[k]
+        for (g, id) in zip(trials[k].groups, first(identities!(cv.known, trials[k]))) if !(id in shared)]
+    offer!(cv.d, trial_groups)
     cv.clock = lap!(:cover_trials, cv.clock)
-    search_ahead!(cv.d, p, keyed, trials, pricing)
+    search_ahead!(cv.d, trial_groups)
     cv.clock = lap!(:cover_search_ahead, cv.clock)
     ranked = Tuple{Float64, Proposal, Union{Nothing, Implementation}, ProposalKey}[]
     for (q, i, k) in keyed
@@ -820,30 +821,11 @@ function refind!(cv::Covering, was)
     weigh!(cv, cv.current, fresh)
 end
 
-# The groups by which the trials of plan `base` that are priced (`pricing`,
-# by key) differ from it, searched together as the starting plan's are, by a
-# decider that measures: each stage's kernels compile side
-# by side for every trial, rather than group by group as each trial is
-# priced. `keyed` holds each proposal with its key, `trials` each key's plan.
-function search_ahead!(d::Decider, base::Plan, keyed, trials, pricing)
-    times_claims(d) || return nothing
-    shared = Set(group_identity(base, g) for g in base.groups)
-    ahead, seen, searched = Tuple{Plan, Group, Vector{Choice}}[], Set{GroupIdentity}(), Set{ProposalKey}()
-    for (_, _, k) in keyed
-        k in searched && continue
-        push!(searched, k)
-        p = trials[k]
-        pricing[k] || continue
-        for g in p.groups
-            id = group_identity(p, g)
-            (id in shared || id in seen || haskey(d.decided, canonical(p, g))) && continue
-            push!(seen, id)
-            push!(ahead, (p, g, options!(d, p, g)))
-        end
-    end
-    search!(d, ahead)
-    nothing
-end
+# The groups by which the trials of a plan that are priced differ from it,
+# searched together as the starting plan's are, by a decider that measures:
+# each stage's kernels compile side by side for every trial, rather than group
+# by group as each trial is priced.
+search_ahead!(d::Decider, trial_groups) = times_claims(d) ? search_groups!(d, trial_groups) : nothing
 
 each_value_fixed_once(proposals) = allunique(Iterators.flatten(fixes(x) for x in proposals))
 

@@ -618,6 +618,45 @@ function measured_ranks(d::Decider, os)
 end
 
 """
+Search how each of `pairs`, `(plan, group)` each, runs, all of them at once:
+what implementations offer for them is found side by side (`offer!`), any
+scalar functions they apply are priced together (`price_all!`), and each
+stage's kernels compile side by side and are timed one at a time across every
+undecided group (see `search!`), retrying together any group whose claim
+failed to build. Groups alike share one search by `option_key`.
+"""
+function search_groups!(d::Decider, pairs)
+    isempty(pairs) && return nothing
+    offer!(d, pairs)
+    times_claims(d) || return nothing
+    price_all!(d, pairs)
+    seen = Set{Any}()
+    groups = Tuple{Plan, Group, Vector{Choice}}[]
+    for (p, g) in pairs
+        key = option_key(d, p, g)
+        key in seen && continue
+        push!(seen, key)
+        haskey(d.decided, canonical(p, g)) && continue
+        push!(groups, (p, g, options!(d, p, g)))
+    end
+    isempty(groups) && return nothing
+    search!(d, groups)
+    while true
+        retry = Tuple{Plan, Group, Vector{Choice}}[]
+        for (p, g, os) in groups
+            any(o -> o.implementation !== nothing && haskey(d.failed, o.key), os) || continue
+            key = option_key(d, p, g)
+            os2 = d.options[key] = options(d, p, g)
+            push!(retry, (p, g, os2))
+        end
+        isempty(retry) && break
+        search!(d, retry)
+        groups = retry
+    end
+    nothing
+end
+
+"""
 Search how `p`'s groups run, all of them at once: each stage's kernels compile
 side by side and are timed one at a time, for every group, rather than group
 by group (see `search!` on groups); each decision then finds its options
@@ -625,22 +664,7 @@ searched. Groups decided already search nothing here. What the
 implementations offer for the groups is found first, side by side (see
 `offer!`), measuring or not.
 """
-function search!(d::Decider, p::Plan)
-    offer!(d, [(p, g) for g in p.groups])
-    times_claims(d) || return nothing
-    price_all!(d, p)
-    seen = Set{Any}()
-    unique_groups = Tuple{Plan, Group, Vector{Choice}}[]
-    for g in p.groups
-        key = option_key(d, p, g)
-        key in seen && continue
-        push!(seen, key)
-        haskey(d.decided, canonical(p, g)) && continue
-        push!(unique_groups, (p, g, options!(d, p, g)))
-    end
-    search!(d, unique_groups)
-    nothing
-end
+search!(d::Decider, p::Plan) = search_groups!(d, [(p, g) for g in p.groups])
 
 """
 Search the options of each of `groups`, `(plan, group, options)` each, in
@@ -734,12 +758,12 @@ end
 # at a time on first need. A function the table does not name is priced as
 # addition, as `price!` prices it. The claims and their work are those each
 # group's options are priced from (see `Offered`), found once.
-function price_all!(d::Decider, p::Plan)
+function price_all!(d::Decider, pairs)
     measures(d) || return nothing
     needs = Set{Tuple{Symbol, Symbol, Any}}()
     named(@nospecialize(f)) = applied_function(f)
     seen = Set{Any}()
-    for g in p.groups
+    for (p, g) in pairs
         key = option_key(d, p, g)
         key in seen && continue
         push!(seen, key)
@@ -756,6 +780,8 @@ function price_all!(d::Decider, p::Plan)
     isempty(unfitted) || fit_applied_all!(d, unfitted)
     nothing
 end
+
+price_all!(d::Decider, p::Plan) = price_all!(d, [(p, g) for g in p.groups])
 
 # The choice among options `os`, sorted by estimate and searched (see
 # `search!`): the rank of the best estimate, unless a measurement beats its
@@ -816,6 +842,7 @@ function compare(d::Decider, b::Plan, a::Plan, known = IdDict{Plan, Any}())
     ids_b, ib = identities!(known, b)
     only_a = [(a, g) for (g, id) in zip(a.groups, ids_a) if !(id in ib)]
     only_b = [(b, g) for (g, id) in zip(b.groups, ids_b) if !(id in ia)]
+    search_groups!(d, [only_a; only_b])
     decided(side) = [(p, g, decide(d, p, g)) for (p, g) in side]
     da, db = decided(only_a), decided(only_b)
     ea = sum(x -> x[3].choice.estimate, da; init = 0.0)
