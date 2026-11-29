@@ -499,3 +499,36 @@ C.Implement.loaded(::Type{NotLoaded}) = false
     # One of Tempest's own cannot be made before its package loads.
     @test occursin("needs Nothing loaded", message(() -> C.Implement.needs(NotLoaded(), :Nothing)))
 end
+
+@testset "cuTile compiler hints share one generated function" begin
+    Ext = Base.get_extension(Tempest, :cuTileExt)
+    a, b = Float32.(data(128, 64; scale = 0.1)), Float32.(data(64, 128; scale = 0.1))
+    p = C.plan(C.lower(trace((a, b) -> a * b, a, b)))
+    g = only(p.groups)
+    gv = C.group_view(p, g)
+    target = T.CUDATarget(T.cuTileGenerator(); precision = :tf32)
+    base = first(Ext.product_claims(target, gv))
+    s = base.schedule
+    with_occ = Ext.Claim(Ext.TileSchedule(s.sketch, s.tiling, s.splits, 2, s.swizzle, s.precision, s.options))
+    with_workers = Ext.Claim(Ext.TileSchedule(s.sketch, s.tiling, s.splits, s.occupancy, s.swizzle, s.precision,
+        Ext.ProductOptions(8, s.options.transposes, s.options.inner)))
+    # Occupancy and worker-warp hints share one emitted key (and generated function),
+    # while schedule_key and compiled CuFunctions remain distinct.
+    @test Ext.emitted_key(s) == Ext.emitted_key(with_occ.schedule) == Ext.emitted_key(with_workers.schedule)
+    @test Ext.schedule_key(base) != Ext.schedule_key(with_occ)
+    @test Ext.schedule_key(base) != Ext.schedule_key(with_workers)
+    d = C.Decider(target, p.graph; measure = :none)
+    bufs = C.buffers!(d, p, g)
+    r = C.Resources(target)
+    run_base, _ = C.Implement.build_claim(T.cuTileGenerator(), base, target, gv, bufs, C.resources!(r, T.cuTileGenerator()))
+    emitted_count = length(Ext.EMITTED.table)
+    emitted_entry = get(Ext.EMITTED, (Ext.derived(gv), Ext.emitted_key(s), Int[]), nothing)
+    @test emitted_entry !== nothing
+    run_workers, _ = C.Implement.build_claim(T.cuTileGenerator(), with_workers, target, gv, bufs, C.resources!(r, T.cuTileGenerator()))
+    run_occ, _ = C.Implement.build_claim(T.cuTileGenerator(), with_occ, target, gv, bufs, C.resources!(r, T.cuTileGenerator()))
+    @test length(Ext.EMITTED.table) == emitted_count
+    @test get(Ext.EMITTED, (Ext.derived(gv), Ext.emitted_key(with_workers.schedule), Int[]), nothing) === emitted_entry
+    @test only(run_base.launches).fun !== only(run_workers.launches).fun
+    @test only(run_base.launches).fun !== only(run_occ.launches).fun
+    run_workers()
+end

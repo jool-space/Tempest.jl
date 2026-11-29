@@ -58,6 +58,7 @@ struct Offered
     claims::Vector{Choice}
     keys::Dict{Tuple{String, Int}, String}
     variants::Dict{Tuple{String, Int}, Choice}
+    parents::Dict{String, String}
 end
 
 "An option that failed to build: what `explain` calls what runs it (see `label`), the group (by `canonical`), and why, in a line."
@@ -542,7 +543,7 @@ function offered(d::Decider, p::Plan, g::Group)
     implementing = crosses(g.kind) ? () : implementations(d.target)
     told = Tuple{Implementation, Any, Int, Said}[(i, c, k, said(d.target, i, c, view))
         for i in implementing for (k, c) in enumerate(Base.invokelatest(claims, i, d.target, view))]
-    Offered(told, Choice[], Dict{Tuple{String, Int}, String}(), Dict{Tuple{String, Int}, Choice}())
+    Offered(told, Choice[], Dict{Tuple{String, Int}, String}(), Dict{Tuple{String, Int}, Choice}(), Dict{String, String}())
 end
 
 # A group's claims priced as choices, once.
@@ -696,19 +697,29 @@ end
 # and of each within the noise of it (of every measured option under `:all`),
 # that were not tried and did not fail to build, each `(option, place,
 # claim)` by the option it varies and its place among that option's variants.
+# A variant expands further only when it also improved on the option that
+# introduced it beyond the noise, so multi-axis options stop once they plateau.
 function growth(d::Decider, p::Plan, g::Group, os::Vector{Choice})
     grown = Tuple{Choice, Int, Any}[]
     timed = [(o, d.record[o.key]) for o in os if o.implementation !== nothing && haskey(d.record, o.key)]
     isempty(timed) && return grown
     best = minimum(last, timed)
     isfinite(best) || return grown
-    from = [o for (o, t) in timed if d.measure === :all || t <= best / (1 - d.rates.noise)]
     found = offered!(d, p, g)
+    function expands(o, t)
+        d.measure === :all && return true
+        t <= best / (1 - d.rates.noise) || return false
+        parent = get(found.parents, o.key, nothing)
+        parent === nothing && return true
+        !haskey(d.record, parent) || t < (1 - d.rates.noise) * d.record[parent]
+    end
+    from = [o for (o, t) in timed if expands(o, t)]
     keys = Set(o.key for o in os)
     for o in from, (j, c) in enumerate(o.variants)
         key = get!(() -> choice_key(d, p, g, o.implementation, c), found.keys, (o.key, j))
         (key in keys || haskey(d.failed, key)) && continue
         push!(keys, key)
+        get!(found.parents, key, o.key)
         push!(grown, (o, j, c))
     end
     grown
