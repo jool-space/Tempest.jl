@@ -20,7 +20,7 @@ using Republic: @republic
 using Tempest: CUDATarget
 @republic republic=false inherit=:public using Tempest.Compiler.IR
 @republic republic=false inherit=:public import Tempest.Compiler.Implement
-using Tempest.Compiler: Plan, ReductionKind, group_view, group_views
+using Tempest.Compiler: Plan, group_views
 
 # cuTile's generator, `Tempest.cuTileGenerator`: one implementation for every
 # group a sketch can schedule, which can be made once this extension loads.
@@ -827,11 +827,8 @@ recomputing_fits(c) = all(m -> terms_expressible(c, (c.g.terms[m],); stats = tru
 # products that share nothing gain nothing there and hold many sums at once.
 function candidates(::cuTileGenerator, target::CUDATarget, p::Plan, groups)
     found = []
-    for k in groups
-        grp = p.groups[k]
-        grp.kind isa ReductionKind && length(grp.reductions) > 1 || continue
-        g = group_view(p, grp)
-        product_axes(g) === nothing || continue
+    for g in group_views(p, [k for k in groups if length(p.groups[k].reductions) > 1])
+        g.kind === :reduction && product_axes(g) === nothing || continue
         alike = Dict{Any, Vector{Int}}()
         for r in g.reductions
             axes = product_axes(g, r)
