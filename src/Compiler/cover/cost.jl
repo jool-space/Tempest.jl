@@ -199,9 +199,8 @@ loaded_bytes_parts(t::Apply, graph, known) = sum(a -> loaded_bytes(a, graph, kno
 loaded_bytes_parts(t::Term, graph, known) = 0.0
 
 "Bytes a group moves: what it reads from storage once, and what it writes."
-function group_bytes(p::Plan, g::Group)
+function group_bytes(p::Plan, g::Group, reads::Set{Int} = group_reads(p.graph, g))
     graph = p.graph
-    reads = group_reads(graph, g)
     loaded(a) = any(m -> haskey(g.terms, m) && a in stored_reads(g.terms[m]) || a in key_reads(graph, m), members(g))
     for v in members(g)
         starts_from_storage(graph, v) || continue

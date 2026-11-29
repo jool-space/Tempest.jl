@@ -10,21 +10,43 @@ and its reference kernels.
 """
 function group_view(p::Plan, g::Group)
     graph = p.graph
-    roots = [g.terms[m] for m in members(g) if haskey(g.terms, m)]
-    seen = Set{Int}(members(g))
+    ms = members(g)
+    roots = [g.terms[m] for m in ms if haskey(g.terms, m)]
+    direct = direct_reads(graph, g)
+    reads = copy(direct)
+    seen = Set{Int}(ms)
+    union!(seen, direct)
     for t in subterms(roots; nested = true)
         t isa Union{Load, Stat, Recomputed} && push!(seen, t.value)
     end
-    foreach(t -> union!(seen, stored_reads(t)), roots)
-    foreach(m -> union!(seen, keyed_reads(graph, m)), members(g))
-    # The inputs a value's mask reads, as a length the device holds, which
-    # the group reads (`group_reads`).
-    foreach(v -> union!(seen, mask_reads(graph, v)), collect(seen))
-    values = Dict(v => value_view(p, v) for v in seen)
-    places = Dict{Int, Union{Nothing, Tuple{Vararg{Affine}}}}(m => placement(graph, g, m) for m in members(g))
+    # Fetch each value's mask and observed formulas once, reusing them both for
+    # `ValueView` and for the inputs the masks read (`group_reads`).
+    values = Dict{Int, ValueView}()
+    sizehint!(values, length(seen))
+    extra = Int[]
+    mreads = Int[]
+    in_group = Set{Int}(ms)
+    for v in seen
+        mask = masked(graph, v)
+        obs = observed(graph, v)
+        values[v] = value_view(p, v, mask, obs)
+        if mask !== nothing || obs !== nothing
+            empty!(mreads)
+            mask_reads_from!(mreads, graph, mask, obs)
+            append!(extra, mreads)
+            if v in direct || v in in_group
+                union!(reads, mreads)
+            end
+        end
+    end
+    for u in extra
+        haskey(values, u) || (values[u] = value_view(p, u))
+    end
+    setdiff!(reads, ms)
+    places = Dict{Int, Union{Nothing, Tuple{Vararg{Affine}}}}(m => placement(graph, g, m) for m in ms)
     reference(target, buffers) = build_floor(target, p, g, buffers)
     GroupView(kind_name(g.kind), g.domain, copy(g.reductions), copy(g.outputs), g.terms, g.phase,
-        primary_axes(graph, g), values, places, group_bytes(p, g), reference)
+        primary_axes(graph, g), values, places, group_bytes(p, g, reads), reference)
 end
 
 """
@@ -38,12 +60,12 @@ what a package's precompile workload claims.
 group_views(p::Plan, groups = eachindex(p.groups)) = [group_view(p, p.groups[k]) for k in groups]
 group_views(ex::Executable) = group_views(ex.plan)
 
-function value_view(p::Plan, v)
+function value_view(p::Plan, v, mask = masked(p.graph, v), obs = observed(p.graph, v))
     val = p.graph.values[v]
     d = val.definition
     fold, reduced = d isa Union{Reduction, Keyed} ? (d.fold, folded_axes(d)) : d isa Scan ? (d.fold, ()) : (nothing, ())
     scan = d isa Scan ? (; d.reverse, d.exclusive) : nothing
     into = d isa Keyed && d.into !== nothing ? stored_term(d.into) : nothing
     carried = d isa Carried ? (; d.axis, from = stored_term(d.from), d.reverse) : nothing
-    ValueView(val.eltype, val.dims, val.scalar, p.stored[v], fold, reduced, d isa Keyed, into, scan, masked(p.graph, v), observed(p.graph, v), carried)
+    ValueView(val.eltype, val.dims, val.scalar, p.stored[v], fold, reduced, d isa Keyed, into, scan, mask, obs, carried)
 end

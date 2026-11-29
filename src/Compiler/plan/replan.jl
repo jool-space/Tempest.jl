@@ -18,6 +18,7 @@ struct Planned
     plan::Plan
     inputs::Inputs
     grounds::Grounds
+    storing::Any
     first::Formation
     second::Formation
 end
@@ -29,7 +30,7 @@ function Planned(graph::IndexGraph, i::Inputs)
     s = storing(Resolution(graph, i.forms, resolved_graph, up); i.recompute, i.store, i.ride)
     grounds = Grounds(graph, s, up)
     p, first, second = passes(grounds, s, i, Recording)
-    Planned(p, i, grounds, first, second)
+    Planned(p, i, grounds, s, first, second)
 end
 
 """
@@ -50,7 +51,8 @@ function replanned(p::Planned, change::Inputs)
     i = merge(p.inputs, change)
     tally!(:plans)
     if i.forms == p.inputs.forms
-        s = storing(p.grounds.resolution; i.recompute, i.store, i.ride)
+        s = i.recompute == p.inputs.recompute && i.store == p.inputs.store && i.ride == p.inputs.ride ?
+            p.storing : storing(p.grounds.resolution; i.recompute, i.store, i.ride)
         grounds = p.grounds
     else
         resolved_graph = with_stored_results(resolved(p.grounds.source, i.forms))
@@ -64,12 +66,12 @@ function replanned(p::Planned, change::Inputs)
         grounds = Grounds(p.grounds.source, s, up)
     end
     plan, first, second = passes(grounds, s, i, Recording, p)
-    q = Planned(plan, i, grounds, first, second)
+    q = Planned(plan, i, grounds, s, first, second)
     if crosschecking()
         whole = grounds === p.grounds ? grounds : Grounds(p.grounds.source, s)
         grounds.up == whole.up || error("the ancestors of a change of forms, found near those of the plan before, differ from those found whole")
         plan_whole, grouped, regrouped = passes(whole, s, i, Recording)
-        agree(q, Planned(plan_whole, i, whole, grouped, regrouped), p)
+        agree(q, Planned(plan_whole, i, whole, s, grouped, regrouped), p)
     end
     q
 end

@@ -151,7 +151,11 @@ function passes(grounds::Grounds, s, i::Inputs, context, before = nothing)
     grouped = formation(grounds, context(Kernels(copy(stored), grounds.up)), i.fixed, s.riders, replay(before, grounds, 1, stored, i.fixed, s.riders))
     p = kernels(grounds, grouped.kernels)
     n = length(grounds.graph.values)
-    recomputed_by_reader = filter(id -> !any(set -> id in set, i.fixed) && recomputable(p, grounds.users, id, grounds.live, grounds.results, s.materialized), 1:n)
+    fixed_in = falses(n)
+    for set in i.fixed, v in set
+        fixed_in[v] = true
+    end
+    recomputed_by_reader = filter(id -> p.stored[id] && !fixed_in[id] && recomputable(p, grounds.users, id, grounds.live, grounds.results, s.materialized), 1:n)
     regrouped = grouped
     if !isempty(recomputed_by_reader)
         stored[recomputed_by_reader] .= false

@@ -614,27 +614,32 @@ function Implement.candidates(l::Library, target, p::Plan, groups)
         nothing
     end
     found = Candidate[]
-    propose!(sets, stored) = (q = Candidate(sets, stored); q in found || push!(found, q))
-    for g in group_views(p, groups)
-        g.kind === :reduction || continue
+    seen = Set{Candidate}()
+    propose!(sets, stored) = (q = Candidate(sets, stored); q in seen || (push!(seen, q); push!(found, q)))
+    for k in groups
+        grp = p.groups[k]
+        grp.kind isa ReductionKind || continue
         folds_alike = Dict{Any, Vector{Int}}()
-        for r in g.reductions
+        ms = members(grp)
+        for r in grp.reductions
             m = stored_for(r)
             m === nothing && continue
-            length(members(g)) > 1 || !isempty(last(m)) || continue
+            length(ms) > 1 || !isempty(last(m)) || continue
             propose!([[r]], last(m))
             push!(get!(() -> Int[], folds_alike, m), r)
         end
         for ((_, stored), rs) in folds_alike
             length(rs) > 1 && propose!([sort(rs)], stored)
         end
-        roots = [g.terms[m] for m in members(g) if haskey(g.terms, m)]
+        roots = Term[grp.terms[m] for m in ms if haskey(grp.terms, m)]
         for t in subterms(roots; nested = true)
             t isa Recomputed || continue
             m = stored_for(t.value)
             m === nothing || propose!([[t.value]], last(m))
         end
-        length(g.reductions) > 1 && isempty(Implement.claims(l, target, g)) || continue
+        length(grp.reductions) > 1 || continue
+        g = group_view(p, grp)
+        isempty(Implement.claims(l, target, g)) || continue
         classes = Dict{Any, Vector{Pair{Int, Binding}}}()
         for r in g.reductions
             b = bindings(l, target, member_view(g, r))

@@ -52,9 +52,15 @@ Base.@nospecializeinfer same_ops(@nospecialize(a), @nospecialize(b)) =
 
 "Whether nodes `m` and `n`, `p` apart, are the same up to renaming, as a loop's are."
 function alike_nodes(m::Node, n::Node, p)
-    m.dims == n.dims && m.eltype === n.eltype && m.scalar == n.scalar && length(m.inputs) == length(n.inputs) &&
+    mi, ni = m.inputs, n.inputs
+    m.dims == n.dims && m.eltype === n.eltype && m.scalar == n.scalar && length(mi) == length(ni) &&
         alike_ops(m.op, n.op) || return false
-    all(((a, b),) -> a == b || a - b == p, zip(m.inputs, n.inputs))
+    for j in 1:length(mi)
+        a = mi[j]::Int
+        b = ni[j]::Int
+        (a == b || a - b == p) || return false
+    end
+    true
 end
 
 # Whether nodes `m` and `n` hold values of one type: a loop's state keeps its.
@@ -65,9 +71,14 @@ same_type(m::Node, n::Node) = m.dims == n.dims && m.eltype === n.eltype && m.sca
 # both steps, a value of the type of what the other reads of the step before it.
 function entered(nodes, k, p, first)
     m, n = nodes[k + p], nodes[k]
-    same_type(m, n) && length(m.inputs) == length(n.inputs) && alike_ops(m.op, n.op) || return false
-    all(((a, b),) -> a == b || a - b == p || (first - p <= a < first && b < first - p && same_type(nodes[a], nodes[b])),
-        zip(m.inputs, n.inputs))
+    mi, ni = m.inputs, n.inputs
+    same_type(m, n) && length(mi) == length(ni) && alike_ops(m.op, n.op) || return false
+    for j in 1:length(mi)
+        a = mi[j]::Int
+        b = ni[j]::Int
+        (a == b || a - b == p || (first - p <= a < first && b < first - p && same_type(nodes[a], nodes[b]))) || return false
+    end
+    true
 end
 
 # A recurrence's step folds: one of maps alone fuses with the next into a
@@ -116,6 +127,7 @@ each search from a node further down reuses.
 """
 struct WindowSearch
     nodes::Vector{Node}
+    backward::BitSet
     lo::Int
     alike::Dict{UInt, Vector{Int}}
     signatures::Vector{UInt}
@@ -124,7 +136,7 @@ struct WindowSearch
     runs::Dict{Int, Tuple{Int, Int}}
 end
 
-function WindowSearch(nodes, lo, hi)
+function WindowSearch(nodes, lo, hi, backward = BitSet())
     alike = Dict{UInt, Vector{Int}}()
     signatures, earlier, rarer = UInt[], Int[], Int[]
     # The nodes so far each with fewer before it than every later one.
@@ -141,7 +153,7 @@ function WindowSearch(nodes, lo, hi)
         push!(rarer, isempty(fewest) ? lo - 1 : fewest[end])
         push!(fewest, k)
     end
-    WindowSearch(nodes, lo, alike, signatures, earlier, rarer, Dict{Int, Tuple{Int, Int}}())
+    WindowSearch(nodes, backward, lo, alike, signatures, earlier, rarer, Dict{Int, Tuple{Int, Int}}())
 end
 
 """
@@ -203,10 +215,11 @@ search, in turn; which of them rolls is the loop's to say (see
 `rolled_window`).
 """
 function periodic_windows(search::WindowSearch, last)
-    (; nodes, lo) = search
+    (; nodes, backward, lo) = search
     found = NamedTuple{(:first, :period, :periods, :priced), Tuple{Int, Int, Int, Bool}}[]
     accepted = Int[]
     n = nodes[last]
+    can_roll(k) = !(k in backward) && rollable(nodes[k])
     for p in Periods(search, last)
         (last - lo + 1) ÷ p < 2 && break
         # Every period is a multiple of one.
@@ -217,19 +230,21 @@ function periodic_windows(search::WindowSearch, last)
             periods = (last - i) ÷ p + 1
             periods >= 2 || continue
             push!(accepted, p)
-            all(k -> rollable(nodes[k]), (last - periods * p + 1):last) || continue
+            all(can_roll, (last - periods * p + 1):last) || continue
             first = last - periods * p + 1
             # The period before, reading where the loop starts what each
             # step after reads of the step before, is the loop's first step.
-            if first - p >= lo && all(k -> rollable(nodes[k]) && entered(nodes, k, p, first), (first - p):(first - 1))
+            if first - p >= lo && all(k -> can_roll(k) && entered(nodes, k, p, first), (first - p):(first - 1))
                 first -= p
                 periods += 1
             end
         else
             # Two steps, the second reading the first's values where the
-            # first reads those from before it.
+            # first reads those from before it. Check the last node first to
+            # reject non-entering pairs in O(1).
             first = last - 2p + 1
-            first >= lo && all(k -> rollable(nodes[k]) && rollable(nodes[k + p]) && entered(nodes, k, p, first + p), first:(first + p - 1)) || continue
+            first >= lo && can_roll(last - p) && entered(nodes, last - p, p, first + p) &&
+                all(k -> can_roll(k) && can_roll(k + p) && entered(nodes, k, p, first + p), first:(last - p - 1)) || continue
             push!(accepted, p)
             periods = 2
         end
@@ -248,12 +263,12 @@ each of its nodes: a heat equation's 800 slices of its source took 0.9 s to
 trace.
 """
 function run_start(search::WindowSearch, last, p)
-    (; nodes, lo, runs) = search
+    (; nodes, backward, lo, runs) = search
     start, stop = get(runs, p, (0, 0))
     start < last <= stop && return start
     last == start && return last
     i = last
-    while i - p >= lo && rollable(nodes[i]) && alike_nodes(nodes[i], nodes[i - p], p)
+    while i - p >= lo && !(i in backward) && !(i - p in backward) && rollable(nodes[i]) && alike_nodes(nodes[i], nodes[i - p], p)
         i -= 1
     end
     runs[p] = (i, last)
@@ -386,9 +401,9 @@ function roll_window(nodes::Vector{Node}, backward, lo, hi, required)
     hi - lo + 1 >= 2 || return nothing
     # The window ends at the last node alike one a period back, of those
     # whose loop can be written.
-    search = WindowSearch(nodes, lo, hi)
+    search = WindowSearch(nodes, lo, hi, backward)
     for at in hi:-1:lo
-        rollable(nodes[at]) || continue
+        (at in backward || !rollable(nodes[at])) && continue
         for window in periodic_windows(search, at)
             rewritten = rolled_window(nodes, backward, window, required)
             rewritten === nothing || return rewritten
@@ -636,6 +651,7 @@ function rolled(nodes::Vector{Node}, backward::BitSet, lo, required)
     ROLLING[] || return nodes, backward, collect(eachindex(nodes))
     first_nodes, first_backward, at = rolled_windows(nodes, backward, lo, required)
     kept, kept_backward, live_at = pruned(first_nodes, first_backward, lo, map(r -> at[r], required))
+    first_nodes === nodes && length(kept) == length(nodes) && return nodes, backward, collect(eachindex(nodes))
     second_nodes, second_backward, again = rolled_windows(kept, kept_backward, lo, map(r -> live_at[at[r]], required))
     second_nodes === kept && first_nodes === nodes && return nodes, backward, collect(eachindex(nodes))
     second_nodes, second_backward, map(i -> i == 0 || live_at[i] == 0 ? 0 : again[live_at[i]], at)

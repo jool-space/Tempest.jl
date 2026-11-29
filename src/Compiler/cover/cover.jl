@@ -43,7 +43,15 @@ struct Around
     followers::Vector{Vector{Int}}
 end
 
-function Around(p::Plan, sets)
+function graph_followers(graph::IndexGraph)
+    followers = [Int[] for _ in graph.values]
+    for (id, v) in enumerate(graph.values), o in operands(v.definition), r in read_values(o)
+        push!(followers[r], id)
+    end
+    followers
+end
+
+function Around(p::Plan, sets, followers = graph_followers(p.graph))
     owned = [Int[] for _ in p.groups]
     for (v, k) in enumerate(p.owner)
         k == 0 || push!(owned[k], v)
@@ -57,10 +65,6 @@ function Around(p::Plan, sets)
     reading = [Int[] for _ in p.graph.values]
     for (j, g) in enumerate(p.groups), r in direct_reads(p.graph, g)
         push!(reading[r], j)
-    end
-    followers = [Int[] for _ in p.graph.values]
-    for (id, v) in enumerate(p.graph.values), o in operands(v.definition), r in read_values(o)
-        push!(followers[r], id)
     end
     Around(owned, map(place, eachindex(p.groups)), reading, followers)
 end
@@ -240,13 +244,12 @@ end
 # value of a recurrence's step stays its group's: joined, a second kernel
 # wrote it, and a neural ODE's weights' gradient read it wrong in one
 # preparation in three.
-function joins(p::Plan, groups = eachindex(p.groups))
-    a = Around(p, Vector{Int}[])
+function joins(p::Plan, groups = eachindex(p.groups), a::Around = Around(p, Vector{Int}()))
     found = Join[]
     for k in groups
         g = p.groups[k]
         g.kind isa Union{ReductionKind, PointwiseKind} || continue
-        for v in sort!(collect(group_reads(p.graph, g)))
+        for v in sort!(collect(direct_reads(p.graph, g)))
             j = p.owner[v]
             j == 0 || j == k || p.groups[j].kind isa RecurrenceKind || push!(found, Join(v, sort!([a.owned[k]; v])))
         end
@@ -258,8 +261,7 @@ end
 # one of them at several positions: each kernel's a proposal to recompute
 # them there (see `RecomputeMaps`). A map read at one position, as a
 # product reads its factor, is not read shifted.
-function shifted_maps(p::Plan, groups = eachindex(p.groups))
-    a = Around(p, Vector{Int}[])
+function shifted_maps(p::Plan, groups = eachindex(p.groups), a::Around = Around(p, Vector{Int}()))
     found = RecomputeMaps[]
     for k in groups
         g = p.groups[k]
@@ -391,7 +393,8 @@ steps, and each form of each site but the program's own (`choices`, see
 A candidate or a join whose set `seen` holds already, and a storing it
 holds, is not proposed again.
 """
-function proposals(d::Decider, base::Plan, region::Region = whole_plan(base), seen::Seen = Seen(); forms = Dict{Int, Int}(), choices = sites(d.graph))
+function proposals(d::Decider, base::Plan, region::Region = whole_plan(base), seen::Seen = Seen();
+        forms = Dict{Int, Int}(), choices = sites(d.graph), a::Around = Around(base, Vector{Int}()))
     found = Tuple{Proposal, Union{Nothing, Implementation}}[]
     (; proposed, fixing) = seen
     for i in implementations(d.target), x in Base.invokelatest(candidates, i, d.target, base, region.groups)
@@ -401,12 +404,12 @@ function proposals(d::Decider, base::Plan, region::Region = whole_plan(base), se
         push!(proposed, q)
         push!(fixing, fixes(q))
     end
-    for q in joins(base, region.groups)
+    for q in joins(base, region.groups, a)
         q.group in fixing && continue
         push!(found, (q, nothing))
         push!(fixing, q.group)
     end
-    foreach(q -> push!(found, (q, nothing)), shifted_maps(base, region.groups))
+    foreach(q -> push!(found, (q, nothing)), shifted_maps(base, region.groups, a))
     if region.graph && any_recomputes_folds(d.target)
         for v in sort!(collect(recomputable_folds(d.graph, d.kept; pinned = d.pinned, forms)))
             push!(found, (Recompute(v), nothing))
@@ -445,12 +448,11 @@ value riding reads, or where the graphs number their values apart; and the graph
 (`changed_forms`). `known` holds the plans' groups' identities (see
 `identities!`).
 """
-function region(d::Decider, p::Plan, was::Plan, known, failed, changed_forms)
+function region(d::Decider, p::Plan, was::Plan, known, failed, changed_forms, a::Around = Around(p, Vector{Int}()))
     ids, after = identities!(known, p)
     ids_was, before = identities!(known, was)
     made = [k for k in eachindex(p.groups) if !(ids[k] in before)]
     removed = [j for j in eachindex(was.groups) if !(ids_was[j] in after)]
-    a = Around(p, Vector{Int}[])
     groups = Set(made)
     for k in made
         foreach(v -> union!(groups, a.reading[v]), a.owned[k])
@@ -502,7 +504,7 @@ function cover(d::Decider)
     cv = Covering(d, based, lap!(:cover_start, clock))
     search!(d, based.plan)
     cv.clock = lap!(:cover_search, cv.clock)
-    proposed = proposals(d, based.plan, whole_plan(based.plan), cv.seen; forms = based.inputs.forms, choices = cv.choices)
+    proposed = proposals(d, based.plan, whole_plan(based.plan), cv.seen; forms = based.inputs.forms, choices = cv.choices, a = around(cv, based.plan, cv.taken))
     foreach(((q, _),) -> push!(cv.proposed, q), proposed)
     cv.clock = lap!(:cover_proposals, cv.clock)
     weigh!(cv, based, proposed)
@@ -564,6 +566,7 @@ mutable struct Covering
     const known::IdDict{Plan, Tuple{Vector{GroupIdentity}, Set{GroupIdentity}}}
     const places::Places
     const arounds::IdDict{Plan, Around}
+    const followers::IdDict{IndexGraph, Vector{Vector{Int}}}
     const ahead::Dict{ProposalKey, Task}
     const spawned::Vector{Task}
     clock::Any
@@ -573,15 +576,19 @@ function Covering(d::Decider, based::Planned, clock)
     # What the starting plan stores: a set that does not form one group
     # there, where a trial would first form it, is not tried. A set holding a
     # pinned fold changes what is stored.
-    start = storing(based.grounds.resolution; recompute = d.pinned, ride = d.rides)
+    start = based.storing
     base = based.plan
+    known = IdDict{Plan, Tuple{Vector{GroupIdentity}, Set{GroupIdentity}}}()
+    _, kept = identities!(known, base)
     Covering(d, based, start, sites(d.graph), based, Proposal[], Considered[], Set{Proposal}(), Seen(), length(d.failed), Weighed[], Dict{String, Vector{Weighed}}(),
-        Set(group_identity(base, g) for g in base.groups), Dict{ProposalKey, Union{Nothing, Tuple{Comparison, Union{Nothing, Implementation}}}}(),
-        IdDict{Plan, Tuple{Vector{GroupIdentity}, Set{GroupIdentity}}}(), Places(), IdDict{Plan, Around}(), Dict{ProposalKey, Task}(), Task[], clock)
+        kept, Dict{ProposalKey, Union{Nothing, Tuple{Comparison, Union{Nothing, Implementation}}}}(),
+        known, Places(), IdDict{Plan, Around}(), IdDict{IndexGraph, Vector{Vector{Int}}}(), Dict{ProposalKey, Task}(), Task[], clock)
 end
 
 # The neighbourhoods of plan `p`, reached by taking `taken`.
-around(cv::Covering, p::Plan, taken) = get!(() -> Around(p, inputs(cv.d, taken).fixed), cv.arounds, p)
+around(cv::Covering, p::Plan, taken) = get!(cv.arounds, p) do
+    Around(p, inputs(cv.d, taken).fixed, get!(() -> graph_followers(p.graph), cv.followers, p.graph))
+end
 
 # Whether `set` forms one group in the starting plan, or holds a pinned fold.
 function forms_one_group(cv::Covering, set)
@@ -720,7 +727,7 @@ function take_in_order!(cv::Covering)
         end
         isempty(taking) && continue
         take_class!(cv, taking)
-        cv.kept = Set(group_identity(cv.current.plan, g) for g in cv.current.plan.groups)
+        cv.kept = last(identities!(cv.known, cv.current.plan))
         cv.current === was && continue
         empty!(cv.ahead)
         cv.clock = lap!(:cover_loop, cv.clock)
@@ -795,14 +802,15 @@ those found over the whole plan are compared with them.
 """
 function refind!(cv::Covering, was)
     p, forms = cv.current.plan, cv.current.inputs.forms
-    within = region(cv.d, p, was.plan, cv.known, cv.failed, forms != was.inputs.forms)
+    a = around(cv, p, cv.taken)
+    within = region(cv.d, p, was.plan, cv.known, cv.failed, forms != was.inputs.forms, a)
     crosscheck = crosschecking() ? copy(cv.seen) : nothing
-    found = proposals(cv.d, p, within, cv.seen; forms, choices = cv.choices)
+    found = proposals(cv.d, p, within, cv.seen; forms, choices = cv.choices, a)
     cv.failed = length(cv.d.failed)
     cv.clock = lap!(:cover_proposals, cv.clock)
     fresh = filter(((q, _),) -> !(q in cv.proposed), found)
     if crosscheck !== nothing
-        everywhere = filter(((q, _),) -> !(q in cv.proposed), proposals(cv.d, p, whole_plan(p), crosscheck; forms, choices = cv.choices))
+        everywhere = filter(((q, _),) -> !(q in cv.proposed), proposals(cv.d, p, whole_plan(p), crosscheck; forms, choices = cv.choices, a))
         Set(first.(everywhere)) == Set(first.(fresh)) ||
             error("the proposals found in the region an edit changed differ from those found in the whole plan: ",
                 setdiff(Set(first.(everywhere)), Set(first.(fresh))), " found in the whole plan alone")

@@ -51,10 +51,22 @@ a length the device holds: a kernel that reads or stores `v` may read them to
 bound its sweep (see `masked` and `observed`), and needs run after no other
 kernel to.
 """
+function mask_reads_from!(into, graph::IndexGraph, mask, obs)
+    if mask !== nothing
+        for e in first(mask), u in indirect_values(e)
+            graph.values[u].definition isa Union{Input, ConstantArray} && push!(into, u)
+        end
+    end
+    if obs !== nothing
+        for e in obs, u in indirect_values(e)
+            graph.values[u].definition isa Union{Input, ConstantArray} && push!(into, u)
+        end
+    end
+    into
+end
+
 function mask_reads(graph::IndexGraph, v)
-    mask = masked(graph, v)
-    formulas = [mask === nothing ? Affine[] : first(mask); something(observed(graph, v), Affine[])]
-    [u for e in formulas for u in indirect_values(e) if graph.values[u].definition isa Union{Input, ConstantArray}]
+    mask_reads_from!(Int[], graph, masked(graph, v), observed(graph, v))
 end
 
 """
