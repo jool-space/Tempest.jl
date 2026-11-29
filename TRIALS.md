@@ -300,9 +300,15 @@ local clone at a6fbe468f), not yet run by us on several GPUs; NCCL.jl 1.0 by
 hand between steps compiled for a device each, one process driving every
 device (`NCCL.Communicators`), the route that stays whatever is decided
 here; PyTorch's `DistributedDataParallel` and a model placed by a device
-map; and, watched and not built, a load that reduces over devices inside a
-kernel (Tile IR 13.5's multimem view operations, on architectures and links
-none of our machines has). Judged on a machine of three RTX A6000s, each
+map; Dagger.jl, the Julia package nearest to the two changes, where
+`@stencil` over a `DArray` of CUDA arrays on several devices exchanges a
+grid's edges by `@neighbors` with nothing written by hand, and
+`spawn_datadeps` places tasks over devices round-robin and copies what each
+reads between them (`src/array/stencil.jl`, `src/datadeps/`,
+`ext/CUDAExt.jl` at 70cf94d), each task an opaque call scheduled at some
+100 μs and no graph captured; and, watched and not built, a load that
+reduces over devices inside a kernel (Tile IR 13.5's multimem view
+operations, on architectures and links none of our machines has). Judged on a machine of three RTX A6000s, each
 against the same program written by hand with NCCL.jl and its challenger run
 by its own script: a model placed over two and three devices, its results
 the one-device program's and its step against the sum of its parts with the
