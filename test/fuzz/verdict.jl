@@ -11,11 +11,19 @@ const MEASURED = [
     :cuda_repeat => Float32,
 ]
 
-# Relative to the reference's norm, by element type; finite differences are
-# the derivative to about the square root of Float64's precision; two runs on
-# a device agree bitwise, and so does a program placed on two devices with
-# the program on one.
-const TOLERANCE = Dict(Float64 => 1.0e-8, Float32 => 2.0e-3, :grad_fd => 1.0e-4, :cuda_repeat => 0.0, :fwd_devices => 0.0, :grad_devices => 0.0)
+isdefined(@__MODULE__, :Agreement) || include(joinpath(@__DIR__, "..", "fixtures", "agreement.jl"))
+
+# A stage agrees within a multiple of what eager Julia loses in its element
+# type (see check.jl's `relerr`): on the device a small one
+# (`Agreement.AGREES`); on the CPU in Float64 1024, since the CPU executor
+# sums term by term in order where eager Julia sums in pairs, and reached
+# 129 over 233 cases (seeds 1:100; 101:220, 1:12 and 20453 at the largest
+# extents, 19 Nov 2026) where the device reached 2.3 over 13. Finite
+# differences are the derivative to about the square root of Float64's
+# precision, relative to its size; two runs on a device agree bitwise, and so
+# does a program placed on two devices with the program on one.
+const TOLERANCE = Dict(Float64 => 1024.0, Float32 => Agreement.AGREES, :grad_fd => 1.0e-4, :cuda_repeat => 0.0, :fwd_devices => 0.0,
+    :grad_devices => 0.0)
 
 tolerance(stage) = get(TOLERANCE, stage, TOLERANCE[Dict(MEASURED)[stage]])
 

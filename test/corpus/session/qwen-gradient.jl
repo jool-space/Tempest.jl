@@ -12,6 +12,9 @@ import Tempest
 
 const CKPT = get(ENV, "TEMPEST_CORPUS_QWEN", joinpath(homedir(), "models", "Qwen", "Qwen3.5-4B"))
 
+# What the program reads beside its own file: the checkpoint.
+reads() = [CKPT]
+
 tokens_of(shape) = shape === :doubled ? (32, 1) : (16, 1)
 
 # The tokens, drawn on the host from the vocabulary.
@@ -26,11 +29,12 @@ function instance(shape)
         note = "$(tokens_of(shape)) tokens")
 end
 
-# The same function untraced: on the host, the weights widened to Float32,
-# the gradient Tempest's interpreter's.
-function untraced(shape)
+# The same function untraced: on the host, the weights widened to Float32
+# where `widened`, else as the checkpoint holds them, the gradient Tempest's
+# interpreter's.
+function untraced(shape, widened)
     m = Vallmo.load(CKPT; Ctx = first(tokens_of(shape)))
-    w = Vallmo.mapleaves(x -> eltype(x) === BFloat16s.BFloat16 ? Float32.(x) : x, m.weights)
+    w = widened ? Vallmo.mapleaves(x -> eltype(x) === BFloat16s.BFloat16 ? Float32.(x) : x, m.weights) : m.weights
     tokens = draw(size(w.embed_tokens.weight, 2), tokens_of(shape))
     Tempest.withgradient(w -> Vallmo.loss(w, m.config, tokens), w)
 end

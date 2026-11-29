@@ -66,8 +66,9 @@
 # each kernel, alike where two preparations reached one plan. Then it takes
 # the step's outputs from the inputs as given and compares them with the step
 # run eagerly in Float64 on the same inputs, widened, computed once a run of
-# this command and kept for its processes: the agreement is the largest error
-# of any output relative to that output's largest magnitude, the note saying
+# this command and kept for its processes: the agreement is the largest
+# discrepancy of any output, its error in units of what the step run eagerly
+# on the inputs as given loses (test/fixtures/agreement.jl), the note saying
 # which output and the first output's. Last it times the step as replays of a
 # captured graph of a few milliseconds of steps, the minimum over samples
 # (measure.jl). With `--challengers`, each challenger then runs by its own
@@ -349,17 +350,21 @@ end
 
 # The session's references: each shape's outputs of the program untraced,
 # computed where they are not kept already, in a process of their own before
-# the session's, and kept in TEMPEST_CORPUS_REFERENCES.
+# the session's, and kept in TEMPEST_CORPUS_REFERENCES, in the directory of
+# the program's reference key (session/call.jl's `reference_key`). The key
+# needs the program's `reads`, which only the session's environment loads,
+# so the process computes it, and writes the directory to the file it is
+# given (`.where` beside its log), which the runs then read.
 function references!(program, shapes, directory)
     kept = mkpath(get(ENV, "TEMPEST_CORPUS_REFERENCES", joinpath(directory, "references")))
-    missing = filter(shape -> !isfile(joinpath(kept, "$(program_name(program))-$shape.jls")), shapes)
-    isempty(missing) && return kept
     log = joinpath(directory, "logs", "$(program_name(program))-references-$(stamp()).log")
-    println("references of $(program_name(program)) at $(join(missing, ", ")): ", log)
-    cmd = `$(Base.julia_cmd()) --startup-file=no --project=$(joinpath(HERE, "session")) $(joinpath(HERE, "run.jl")) --reference $kept $program $missing`
+    where = replace(log, r"\.log$" => ".where")
+    println("references of $(program_name(program)) at $(join(shapes, ", ")): ", log)
+    cmd = `$(Base.julia_cmd()) --startup-file=no --project=$(joinpath(HERE, "session")) $(joinpath(HERE, "run.jl")) --reference $kept $where $program $shapes`
     status = open(io -> run(pipeline(ignorestatus(cmd); stdout = io, stderr = io)), log, "w").exitcode
     status == 0 || error("the references of $program failed (exit $status); see $log")
-    kept
+    isfile(where) || error("the references of $program name no directory; see $log")
+    read(where, String)
 end
 
 function challengers(program, shape, directory)
@@ -455,21 +460,22 @@ function session_module(program)
     m
 end
 
-# The references of a program at shapes: its outputs untraced, by the
-# program's own `untraced` where it has one, else its step on its arguments
-# widened to Float64 on the host, kept as `held` (session/call.jl).
+# The references of a program at shapes: its outputs untraced on the host,
+# its arrays widened and as given (`untraced_outputs`, session/call.jl),
+# where they are not kept already in the directory of its reference key,
+# which it writes to the file `where` last.
 function reference_worker(args)
-    kept, program, shapes = args[1], args[2], args[3:end]
+    kept, where, program, shapes = args[1], args[2], args[3], args[4:end]
     m = session_module(program)
+    at = mkpath(joinpath(kept, "$(program_name(program))-$(Base.invokelatest(() -> m.reference_key(program_file(program))))"))
     for shape in shapes
-        seconds = @elapsed outputs = Base.invokelatest() do
-            isdefined(m, :untraced) && return m.untraced(Symbol(shape))
-            case = m.instance(Symbol(shape))
-            m.compared_of(case, case.step(map(m.wide, case.args)...), case.args)
-        end
-        Base.invokelatest(() -> m.reference!(joinpath(kept, "$(program_name(program))-$shape.jls"), outputs))
+        path = joinpath(at, "$(program_name(program))-$shape.jls")
+        isfile(path) && continue
+        seconds = @elapsed exact, lost = Base.invokelatest(() -> (m.untraced_outputs(Symbol(shape), true), m.untraced_outputs(Symbol(shape), false)))
+        Base.invokelatest(() -> m.reference!(path, exact, lost))
         println("reference of $(program_name(program)) at $shape in ", round(seconds; digits = 1), " s")
     end
+    write(where, at)
 end
 
 # A program is a corpus file's name or the path of a file elsewhere: its file,

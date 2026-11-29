@@ -12,9 +12,15 @@ include(joinpath(@__DIR__, "..", "bench", "gpt.jl"))
 using Random
 import Tempest as T
 
+# The text the small and doubled shapes train on.
+const CORPUS = joinpath(@__DIR__, "..", "..", "docs", "src")
+
+# What the program reads beside its own file: the bench it includes and its text.
+reads() = [joinpath(@__DIR__, "..", "bench", "gpt.jl"), CORPUS]
+
 function configuration(shape, rng)
     if shape in (:small, :doubled)
-        corpus = GPT.load_corpus(joinpath(@__DIR__, "..", "..", "docs", "src"))
+        corpus = GPT.load_corpus(CORPUS)
         cfg = (; vocabulary = length(corpus.chars), hidden = 128, heads = 4, kv_heads = 2, head_dim = 32, ffn = 384, layers = 4,
             T = 64, B = shape === :doubled ? 32 : 16)
         return cfg, corpus.data

@@ -32,7 +32,7 @@ function fits(path, kind)
     (c.family === :loop) == kind.loop || return false
     try
         for shape in (:small, :doubled)
-            r = Base.invokelatest(m.untraced, shape)
+            r = Base.invokelatest(m.untraced, shape, true)
             all(x -> all(isfinite, x), Base.invokelatest(Tempest_leaves, r)) || return false
         end
         true
