@@ -17,6 +17,7 @@ Tempest.Compiler.replay!
 Tempest.Compiler.outputs
 Tempest.Compiler.forget_session!
 Tempest.Compiler.precompile_calls
+Tempest.Compiler.MutableState
 ```
 
 ## Plans

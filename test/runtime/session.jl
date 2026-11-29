@@ -284,23 +284,19 @@ end
 
 # Mutable state a kernel's code reads, of a package loaded from its image,
 # changed in place: nothing is defined, so the session stands and the image
-# vouches for the binding as before. cuTile reads the field where it generates
-# the kernel (`emit_getfield!`), and the kernel kept answers with the value it
-# read. Closed by one of two rules, the user's to choose: a kernel's code may
-# not read mutable state (refused, as a constant array and a variable already
-# are), or the state is known by its content.
+# vouches for the binding as before, and a kernel would answer with the value
+# it read as it was generated. The program is refused, on every target.
 push!(LOAD_PATH, joinpath(@__DIR__, "..", "fixtures", "packages"))
 const ImageConstant = Base.require(@__MODULE__, :ImageConstant)
 scaled_by_config(x) = sum(ImageConstant.configured.(x) .* x; dims = 1)
 
-if CUDA_FUNCTIONAL
-    @testset "waiting on a rule for mutable state a kernel's code reads, changed in a session" begin
-        x = single(data(256, 64)) ./ 4
-        first = Base.invokelatest(scaled_run, scaled_by_config, x, T.CUDATarget())
-        @test first.got ≈ first.expected
+@testset "a program whose code reads a package's mutable state is refused, before and after the state is changed" begin
+    x = single(data(256, 64)) ./ 4
+    for target in (CUDA_FUNCTIONAL ? (T.CUDATarget(), T.CPUTarget()) : (T.CPUTarget(),))
+        refused() = message(() -> Base.invokelatest(scaled_run, scaled_by_config, x, target))
+        @test startswith(refused(), "MutableState: configured applied to Float32, reads the constant `ImageConstant.CONFIG`")
         ImageConstant.CONFIG.slope = 3.0f0
-        second = Base.invokelatest(scaled_run, scaled_by_config, x, T.CUDATarget())
-        @test_broken second.got ≈ second.expected
+        @test startswith(refused(), "MutableState: configured applied to Float32")
         ImageConstant.CONFIG.slope = 2.0f0
     end
 end

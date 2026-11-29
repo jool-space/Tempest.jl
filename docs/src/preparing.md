@@ -71,6 +71,19 @@ apart, so that a scalar function a kernel package cannot lower runs on the
 floor and the rest of the group on the package. [`explain`](@ref) names the
 claims that failed.
 
+## Mutable host state
+
+The code a program applies to elements, a scalar function or a fold's, may
+hold no mutable host state: a field of a constant mutable struct, a `Ref`, an
+array or a dictionary a constant holds, a global variable, or a closure's or
+a callable's mutable field. A kernel holds a host value as it was when it
+was built, where Julia reads the state at every call, so a program whose code
+holds such a value is refused as it is prepared, on every target, with a
+[`MutableState`](@ref Tempest.Compiler.MutableState) that names the function,
+the state and the remedy: pass the state to the program as an argument, or
+make it immutable. A function Tempest traces through, rather than applies,
+reads the state as it is traced, and the program holds the number it read.
+
 ## State
 
 `replaces` declares state, as pairs `result => argument` of positions among

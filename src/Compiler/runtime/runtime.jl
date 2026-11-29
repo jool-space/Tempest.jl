@@ -257,7 +257,9 @@ function setup(program::Program; target, placement = Placement(target, program),
     tables = Tables()
     target = at_home(target, first(placement.devices))
     in_tables(tables) do
-        # Each phase marked (see `phase`).
+        # Each phase marked (see `phase`). A program whose code holds mutable
+        # host state is refused before anything is planned or built for it.
+        phase(() -> refuse_mutable_state(program), :state)
         lowered = phase(() -> lower(program), :lower)
         rewritten = permits_rewrites(target) ? phase(() -> rewrite(lowered; rounded = rounded_backward(target)), :rewrite) : lowered
         pairs = replacements(program, replaces)
