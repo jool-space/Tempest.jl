@@ -117,9 +117,9 @@ include("runtime/stepped.jl")
 
 # The kernel cache, what a program's code may hold, and the front door.
 include("runtime/cache.jl")
-include("runtime/state.jl")
 include("runtime/search.jl")
 include("runtime/compile.jl")
+include("runtime/state.jl")
 
 # The process's counts of kernels loaded and compiled and of deciders whose
 # decisions were replayed or reached (`cache_counts`, `reached_counts`).

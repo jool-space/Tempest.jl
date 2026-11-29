@@ -1239,7 +1239,7 @@ const TracedIndex = Union{Traced{<:Integer}, TracedArray{<:Integer}}
 const PlainIndex = Union{Integer, AbstractRange{<:Integer}, Colon}
 for k in 0:3
     plain = [Symbol(:i, j) for j in 1:k]
-    @eval Base.getindex(x::Array{<:Number}, $((:($i::PlainIndex) for i in plain)...), t::TracedIndex, rest...) =
+    @eval Base.getindex(@nospecialize(x::Array{<:Number}), $((:($i::PlainIndex) for i in plain)...), @nospecialize(t::TracedIndex), @nospecialize(rest...)) =
         TracedArray(t.tape, constant!(t.tape, x))[$(plain...), t, rest...]
 end
 

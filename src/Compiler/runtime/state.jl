@@ -117,19 +117,21 @@ end
 # infers and optimizes it, with the method holding it where that is a callee;
 # nothing where it holds none. `walked` holds the signatures walked, so that
 # recursion ends, the first of them the code's own.
-function held_state(@nospecialize(sig), walked)
+function held_state(@nospecialize(sig), walked, method::Union{Nothing, Method} = nothing)
     sig in walked && return nothing
     own = isempty(walked)
     push!(walked, sig)
     # A builtin's code is Julia's own, and inference reads none of it.
-    fieldtype(sig, 1) <: Core.Builtin && return nothing
+    unwrapped = Base.unwrap_unionall(sig)
+    unwrapped isa DataType && !isempty(unwrapped.parameters) && fieldtype(unwrapped, 1) <: Core.Builtin && return nothing
     for (ir, _) in Base.code_ircode_by_type(sig)
         for (stmt, type) in zip(ir.stmts.stmt, ir.stmts.type)
             found = held_operands(stmt)
             found = something(found, type isa Core.Const ? held_value(type.val, "what a call returns") : nothing, Some(nothing))
-            found === nothing || return (; through = own ? nothing : Base._which(sig).method, found...)
+            found === nothing || return (; through = own ? nothing : method !== nothing ? method : Base._which(sig).method, found...)
             stmt isa Expr && stmt.head === :invoke && type !== Union{} || continue
-            callee = held_state(instance(stmt.args[1]).specTypes, walked)
+            mi = instance(stmt.args[1])
+            callee = held_state(mi.specTypes, walked, mi.def isa Method ? mi.def : nothing)
             callee === nothing || return callee
         end
     end
