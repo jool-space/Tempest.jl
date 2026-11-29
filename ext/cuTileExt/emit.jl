@@ -424,7 +424,7 @@ apply_tiles(t::Apply, args) = t.f isa Cast ? converted_tile(t.eltype, only(args)
 # Statements for `roots`, each subterm once, at the tile of block indices
 # `indices` (one per tile axis). `names` maps terms already in scope (loads
 # hoisted out of a loop, reductions) to their symbols.
-Base.@nospecializeinfer function emit_tiles!(k::TileKernel, statements, c::Context, @nospecialize(roots), @nospecialize(names), @nospecialize(indices...))
+Base.@nospecializeinfer function emit_tiles!(k::TileKernel, statements, c::Context, @nospecialize(roots), @nospecialize(names), @nospecialize(indices...); planar::Bool = true)
     for t in subterms(roots; known = t -> haskey(names, t))
         if t isa Lit
             names[t] = t.value
@@ -438,7 +438,7 @@ Base.@nospecializeinfer function emit_tiles!(k::TileKernel, statements, c::Conte
             continue
         end
         name = gensym(:t)
-        matrix = Ref{Any}(nothing)
+        matrix = planar ? Ref{Any}(nothing) : nothing
         expr = if t isa Load
             load_tile(k, c, t, indices)
         elseif t isa Recomputed
@@ -455,6 +455,7 @@ Base.@nospecializeinfer function emit_tiles!(k::TileKernel, statements, c::Conte
         end
         push!(statements, :($name = $expr))
         names[t] = name
+        planar || continue
         P = plane(c, t)
         P === nothing && continue
         if t isa Apply && !any_element(a -> names[a] isa Vector, t.args)

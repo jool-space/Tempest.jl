@@ -210,7 +210,7 @@ function late_kernel(c::Context, ms, rs, workspaces)
     k.grid = (prod(counts; init = 1),)
     names = Dict{Term, Any}()
     load_folds!(k, k.body, c, rs, names, indices, workspaces)
-    emit_tiles!(k, k.body, c, terms_of(c, ms), names, indices...)
+    emit_tiles!(k, k.body, c, terms_of(c, ms), names, indices...; planar = false)
     store_values!(k, k.body, c, ms, names, indices...)
     k
 end
