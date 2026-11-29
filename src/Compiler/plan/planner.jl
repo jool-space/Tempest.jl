@@ -583,7 +583,7 @@ function kernels(grounds::Grounds, k::Kernels)
     for o in graph.results, r in read_values(o)
         external[r] = true
     end
-    for (j, g) in enumerate(groups), r in get!(() -> group_reads(graph, g), k.reads, j)
+    for (j, g) in enumerate(groups), r in get!(() -> direct_reads(graph, g), k.reads, j)
         owner[r] != j && (external[r] = true)
     end
     # The folds a fold over other than the primary axes reads stay stored: a
@@ -591,15 +591,19 @@ function kernels(grounds::Grounds, k::Kernels)
     for g in groups, r in g.reductions, s in stats(g.terms[r])
         primary(graph, g, r) || (external[s] = true)
     end
-    for g in groups
+    for (j, g) in enumerate(groups)
         stepwise(g.kind) && continue
+        trimmed = false
         for m in members(g)
             external[m] && continue
             stored[m] = false
+            n_out = length(g.outputs)
             filter!(!=(m), g.outputs)
+            trimmed |= length(g.outputs) != n_out
         end
+        trimmed && delete!(k.reads, j)
     end
-    order = order_groups(graph, groups, owner)
+    order = order_groups(graph, groups, owner, k.reads)
     position = invperm(order)
     Plan(graph, stored, groups[order], map(o -> o == 0 ? 0 : position[o], owner))
 end
@@ -614,10 +618,11 @@ end
 # step's 1354 kernels at 32 layers. The order the kernels of several devices
 # run in is chosen once they are decided, by the times estimated for them
 # (see `run_order`).
-function order_groups(graph, groups, owner)
+function order_groups(graph, groups, owner, reads = nothing)
     n = length(groups)
     needs = map(eachindex(groups)) do k
-        deps = Set(owner[r] for r in group_reads(graph, groups[k]) if owner[r] > 0)
+        rs = reads === nothing ? direct_reads(graph, groups[k]) : get(() -> direct_reads(graph, groups[k]), reads, k)
+        deps = Set(owner[r] for r in rs if owner[r] > 0)
         delete!(deps, k)
         deps
     end

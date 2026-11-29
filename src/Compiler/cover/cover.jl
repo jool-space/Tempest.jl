@@ -55,7 +55,7 @@ function Around(p::Plan, sets)
         seeded_at(g.kind, g, owned[j])
     end
     reading = [Int[] for _ in p.graph.values]
-    for (j, g) in enumerate(p.groups), r in group_reads(p.graph, g)
+    for (j, g) in enumerate(p.groups), r in direct_reads(p.graph, g)
         push!(reading[r], j)
     end
     followers = [Int[] for _ in p.graph.values]
@@ -454,10 +454,10 @@ function region(d::Decider, p::Plan, was::Plan, known, failed, changed_forms)
     groups = Set(made)
     for k in made
         foreach(v -> union!(groups, a.reading[v]), a.owned[k])
-        foreach(v -> p.owner[v] == 0 || push!(groups, p.owner[v]), group_reads(p.graph, p.groups[k]))
+        foreach(v -> p.owner[v] == 0 || push!(groups, p.owner[v]), direct_reads(p.graph, p.groups[k]))
     end
     for j in removed
-        foreach(v -> v <= length(p.owner) && p.owner[v] != 0 && push!(groups, p.owner[v]), group_reads(was.graph, was.groups[j]))
+        foreach(v -> v <= length(p.owner) && p.owner[v] != 0 && push!(groups, p.owner[v]), direct_reads(was.graph, was.groups[j]))
     end
     if length(d.failed) > failed
         foreach(k -> isempty(failures(d, p, p.groups[k])) || push!(groups, k), eachindex(p.groups))
@@ -657,7 +657,9 @@ function weigh!(cv::Covering, at::Planned, proposed)
     # is priced below.
     pricing = Dict{ProposalKey, Bool}()
     foreach(((q, i, k),) -> haskey(pricing, k) || (pricing[k] = can_price(cv, trials[k], q, i)), keyed)
-    offer!(cv.d, [(trials[k], g) for k in unique(k for (_, _, k) in keyed) if pricing[k] for g in trials[k].groups])
+    _, shared = identities!(cv.known, p)
+    offer!(cv.d, [(trials[k], g) for k in unique(k for (_, _, k) in keyed) if pricing[k]
+        for (g, id) in zip(trials[k].groups, first(identities!(cv.known, trials[k]))) if !(id in shared)])
     cv.clock = lap!(:cover_trials, cv.clock)
     search_ahead!(cv.d, p, keyed, trials, pricing)
     cv.clock = lap!(:cover_search_ahead, cv.clock)
@@ -897,11 +899,14 @@ function recomputed_maps(p::Plan, g::Group)
     sort!(found)
 end
 
-# Whether `g` applies a function an implementation the target uses cannot lower.
+# Whether `g` applies a function an implementation the target uses cannot lower,
+# cached per canonical group structure.
 function unlowered(d::Decider, p::Plan, g::Group)
-    view = group_view(p, g)
-    any(subterms(Term[view.terms[m] for m in members(view)]; nested = true)) do t
-        t isa Apply && any(i -> !Base.invokelatest(lowers, i, d.target, t, view), implementations(d.target))
+    get!(d.unlowered, option_key(d, p, g)) do
+        view = claim_view(p, g)
+        any(subterms(Term[view.terms[m] for m in members(view)]; nested = true)) do t
+            t isa Apply && any(i -> !Base.invokelatest(lowers, i, d.target, t, view), implementations(d.target))
+        end
     end
 end
 

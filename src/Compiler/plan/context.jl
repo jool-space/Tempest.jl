@@ -268,7 +268,7 @@ function noted(f, cx::Recording, graph, seed)
     g = f()
     # The group the plan holds has its outputs trimmed; the one noted is kept as formed.
     kept = Group(g.kind, g.domain, g.reductions, copy(g.outputs), g.terms, g.phase)
-    g, Formed(seed, kept, group_reads(graph, g), sort(n.stores), sort(n.owners), copy(n.roots), copy(n.walks))
+    g, Formed(seed, kept, direct_reads(graph, g), sort(n.stores), sort(n.owners), copy(n.roots), copy(n.walks))
 end
 
 """
@@ -334,7 +334,7 @@ function depends(graph, cx::Union{Plain, Recording}, reads, group)
             o = k.owner[u]
             (o == 0 || o in kernels) && continue
             push!(kernels, o)
-            for x in get!(() -> group_reads(graph, k.groups[o]), k.reads, o)
+            for x in get!(() -> direct_reads(graph, k.groups[o]), k.reads, o)
                 covered[x] || (pending[x] = true; top = max(top, x))
             end
         end

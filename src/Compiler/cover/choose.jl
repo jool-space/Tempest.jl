@@ -158,6 +158,7 @@ mutable struct Decider
     options::Dict{Any, Vector{Choice}}
     offered::Dict{Any, Offered}
     keys::Dict{Any, Any}
+    unlowered::Dict{Any, Bool}
     # The claims that failed to build, by key.
     failed::Dict{String, Failure}
     # Each recurrence's step planned (by `group_identity`; see `stepped_plan`).
@@ -204,7 +205,7 @@ decider(target, measurable, graph, measure, rates, calibration, calibration_path
     Decider(target, measurable, graph, measure, rates, calibration, calibration_path, Dict{Tuple{Symbol, Symbol}, Line}(), Dict{Symbol, Memory}(),
         devices, Dict{Tuple{Int, Int}, Link}(), Dict{Tuple{Symbol, Symbol, Any}, Float64}(), record, record_path,
         Set{Int}(recompute), Set{Int}(keep), Set{Int}(ride), Any[], Dict{String, Any}(), resources, Dict{String, Tuple{Int, Symbol, Union{Nothing, Float64}}}(), Dict{Any, Decision}(),
-        Dict{Any, Vector{Choice}}(), Dict{Any, Offered}(), Dict{Any, Any}(), Dict{String, Failure}(), Dict{Any, Any}(), steps, wanted, timer)
+        Dict{Any, Vector{Choice}}(), Dict{Any, Offered}(), Dict{Any, Any}(), Dict{Any, Bool}(), Dict{String, Failure}(), Dict{Any, Any}(), steps, wanted, timer)
 
 # Forget every decision and each group's options as searched, so that the
 # cover plans again from what the decider knows now: the claims that failed

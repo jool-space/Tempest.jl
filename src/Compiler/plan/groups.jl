@@ -334,10 +334,10 @@ varies(graph, g::Group, t::Term, a) = any(subterms((t,); nested = true)) do s
     s isa Union{Load, Ix} && mentions(s, a)
 end
 
-# The values a group reads from storage, its own excepted: those its terms
-# load, and the inputs the masks of those and of its members read, which a
-# kernel may read to bound its sweep (`mask_reads`).
-function group_reads(graph, g::Group)
+# The values a group reads directly from storage, its own excepted: those its
+# terms load, and for a fold by key its initial contents. Excludes `mask_reads`,
+# which are always inputs or constants (never owned by any kernel).
+function direct_reads(graph, g::Group)
     reads = Set{Int}()
     for v in members(g)
         if haskey(g.terms, v)
@@ -348,6 +348,15 @@ function group_reads(graph, g::Group)
             end
         end
     end
+    setdiff!(reads, members(g))
+    reads
+end
+
+# The values a group reads from storage, its own excepted: those its terms
+# load, and the inputs the masks of those and of its members read, which a
+# kernel may read to bound its sweep (`mask_reads`).
+function group_reads(graph, g::Group)
+    reads = direct_reads(graph, g)
     for v in [collect(reads); members(g)]
         union!(reads, mask_reads(graph, v))
     end
