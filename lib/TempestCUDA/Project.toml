@@ -1,0 +1,19 @@
+name = "TempestCUDA"
+uuid = "ae7f37c7-6524-4282-98b8-9f3990f8e2c7"
+version = "0.1.0"
+authors = ["AntonOresten <antonoresten@proton.me>"]
+
+[deps]
+CUDACore = "bd0ed864-bdfe-4181-a5ed-ce625a5fdea2"
+Republic = "27243419-9dde-4721-b67c-fd63626fea7f"
+Tempest = "aba8ef0c-1387-4c24-84ad-a51c8dc32f50"
+cuBLAS = "182d3088-87b7-4494-8cad-fc6afaa545bc"
+cuDNN = "02a925ec-e4fe-4b08-9a7e-0d78e3d38ccd"
+cuTile = "0dea8319-8c4a-4662-a73d-20234d115b9a"
+
+[compat]
+CUDACore = "6"
+Republic = "2.3.2"
+cuBLAS = "6"
+cuDNN = "6"
+cuTile = "1.1"
