@@ -19,9 +19,9 @@ throws, naming the difference.
 - `target`: where the program runs; that of the first array among `f` and
   the arguments that has one, else the CPU's.
 - `measure`: which claims are timed: `:none`, the default, none, so that the
-  plan is the one the estimates pick; `:close`, the options whose estimates
-  are close; `:all`, every option. `true` and `false` mean `:close` and
-  `:none`.
+  plan is the one the estimates pick; `:libraries`, the claims of libraries,
+  which build nothing; `:close`, those and the options whose estimates are
+  close; `:all`, every option. `true` and `false` mean `:close` and `:none`.
 - `search`: when they are timed: `:before`, the default, while preparing, so
   that the first call runs the plan measurement picks; `:after`, behind the
   first result, where `compile` returns a `Searching`.
@@ -29,7 +29,7 @@ throws, naming the difference.
   that each call replays. Results are the same either way.
 
 The environment overrides the defaults of `measure` and `search`,
-`TEMPEST_MEASURE` (`none`, `close` or `all`) and `TEMPEST_SEARCH` (`before`
+`TEMPEST_MEASURE` (`none`, `libraries`, `close` or `all`) and `TEMPEST_SEARCH` (`before`
 or `after`), and a keyword given overrides the environment.
 
 ```jldoctest
@@ -61,9 +61,12 @@ function compile(f, @nospecialize(args...); target = default_target((f, args...)
     Searching(c, Search(timer -> searched(program, (f, args...), target, measure, timer); enter = task_state(target)))
 end
 
-# Whether a preparation's decisions are those a search measuring as
-# `measure` says would reach: a settled set it replayed, reached so.
-replays(ex::Executable, measure) = ex.reached.settled && ex.reached.how === level(measure)
+# Whether a preparation's decisions satisfy a search measuring as `measure`
+# says: a settled set it replayed at that level or a stronger one (`:close`
+# satisfies `:libraries`, and both satisfy `:none`).
+satisfies(how::Symbol, want::Symbol) =
+    how === want || want === :libraries && how === :close || want === :none && how in (:close, :libraries)
+replays(ex::Executable, measure) = ex.reached.settled && satisfies(ex.reached.how, level(measure))
 
 # The program prepared again behind its first result, measuring as `measure`
 # says, its timings by `timer`, its arguments bound as `compile` binds them.

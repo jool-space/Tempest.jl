@@ -145,10 +145,11 @@ Plan `program` for the shapes and types of `inputs` and build its kernels on
 
 - `measure`: which claims are timed, where the target can, and kept in the
   tuning record: `:none`, the default, none, though the times in the record
-  are still used; `:close`, the options whose estimates are within the
-  close-call factor of the best; `:all`, every option of every group and
-  both sides of every comparison. `true` and `false` mean `:close` and
-  `:none`, and the environment's `TEMPEST_MEASURE` overrides the default.
+  are still used; `:libraries`, the claims of libraries, which build nothing;
+  `:close`, those and the options whose estimates are within the close-call
+  factor of the best; `:all`, every option of every group and both sides of
+  every comparison. `true` and `false` mean `:close` and `:none`, and the
+  environment's `TEMPEST_MEASURE` overrides the default.
 - `replaces`: state, as pairs `result => argument` of positions among the
   program's results and its arguments, alike in structure, shapes and types:
   after each execution the argument holds the result.

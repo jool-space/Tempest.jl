@@ -259,22 +259,25 @@ settled(r::Reached, d::Decider) = Reached(r.key, r.how, !files_written(d) && ise
     replayable(d, key) -> Reached or nothing
 
 The decisions decider `d` may replay, kept under its `key` or, for a
-decider that measures nothing, under the key it would have measuring close
-calls, which it prefers: settled, and the record and the rates file it reads
-holding what they rested on, no claim having failed to build in this
-preparation.
+decider that builds nothing to time (`:none` or `:libraries`), under a
+stronger settled level it agrees with on the record that level left
+(`:close`, and for `:none`, `:libraries` too): settled, and the record and
+the rates file it reads holding what they rested on, no claim having failed
+to build in this preparation.
 
-A cover that measures nothing reaches what a settled cover measuring close
-calls reached, on the record that cover left: the two read the record alike
-(`measured_ranks`, `refuted`, `choose`, `expand!`, `compare`), and differ in
-the measuring alone, which wrote nothing, and in the searches ahead of the
-decisions, whose groups the cover measuring nothing decides too. One
-measuring every option is not so replayed: it measured options a decision
-stands by the estimate against.
+A cover that measures nothing or only libraries reaches what a settled cover
+measuring close calls (or libraries, for `:none`) reached, on the record that
+cover left: they read the record alike (`at_its_time`, `measured_ranks`,
+`refuted`, `choose`, `expand!`, `compare`), and differ in the measuring alone,
+which wrote nothing, and in the searches ahead of the decisions, whose groups
+the weaker cover decides too. One measuring every option is not so replayed:
+it measured options a decision stands by the estimate against.
 """
 function replayable(d::Decider, key)
     isempty(d.failed) || return nothing
-    for level in (d.measure === :none ? (:close, :none) : (d.measure,))
+    levels = d.measure === :none ? (:close, :libraries, :none) :
+        d.measure === :libraries ? (:close, :libraries) : (d.measure,)
+    for level in levels
         r = load_reached(level === d.measure ? key : decisions_key(d; measure = level))
         r !== nothing && r.settled && r.how === level && holds(d.record, r.record) && holds(d.calibration, r.calibration) && return r
     end

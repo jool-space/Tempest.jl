@@ -237,11 +237,16 @@ function failures(d::Decider, p::Plan, g::Group)
     sort!([f for f in values(d.failed) if f.group == c]; by = f -> (f.implementation, f.reason))
 end
 
-# What is measured: nothing (`:none`), the close calls (`:close`) or every
+# What is measured: nothing (`:none`), the claims of libraries, which build
+# nothing (`:libraries`), those and the close calls (`:close`) or every
 # option (`:all`); `:dry` touches no device at all, pricing claims on nominal
 # rates and reading no record, for a preparation that builds nothing.
+const MEASURE_LEVELS = (:dry, :none, :libraries, :close, :all)
 level(measure::Bool) = measure ? :close : :none
-level(measure::Symbol) = measure
+function level(measure::Symbol)
+    measure in MEASURE_LEVELS || throw(ArgumentError("measure is :none, :libraries, :close, :all or :dry, not :$measure"))
+    measure
+end
 
 # `prepare`'s and `compile`'s default of what is measured: nothing, unless the
 # environment's TEMPEST_MEASURE says otherwise, so that a preparation gives
@@ -251,7 +256,7 @@ level(measure::Symbol) = measure
 # chance, and a test of the plan would then pass by chance.
 function measuring()
     m = Symbol(get(ENV, "TEMPEST_MEASURE", "none"))
-    m in (:none, :close, :all) || throw(ArgumentError("TEMPEST_MEASURE is none, close or all, not $m"))
+    m in (:none, :libraries, :close, :all) || throw(ArgumentError("TEMPEST_MEASURE is none, libraries, close or all, not $m"))
     m
 end
 
@@ -269,6 +274,12 @@ measures(d::Decider) = d.measure !== :dry && d.measurable
 
 "Whether the decider times the claims it weighs: it measures the close calls, or every option."
 times_claims(d::Decider) = d.measure in (:close, :all)
+
+"Whether the decider times a library's claims, which build nothing: it does wherever it times any."
+times_libraries(d::Decider) = d.measure in (:libraries, :close, :all)
+
+"Whether the decider times no claim it would have to build a kernel for, and notes those it would have timed (see `Decider`'s `wanted`)."
+builds_nothing_to_time(d::Decider) = d.measure in (:none, :libraries)
 
 # A group within one preparation: its kind, members, terms and what it stores.
 # One concrete type, so that the sets and tables of identities compile once.
@@ -354,7 +365,8 @@ function choice(d::Decider, p::Plan, g::Group, view, implementation, claim, orde
     seconds_of = own === nothing ? sum(map((w, l) -> seconds(w, d.rates, memory, l, price(w)), work, lines); init = 0.0) : own
     o = Choice(implementation, claim, seconds_of, key,
         any(l -> l !== nothing && l.borrowed, lines), order, told.variants)
-    own === nothing ? o : run_whole(d, p, g, o)
+    own === nothing || return at_its_time(d, p, g, o, times_claims(d))
+    implementation isa Library ? at_its_time(d, p, g, o, times_libraries(d)) : o
 end
 
 """
@@ -381,12 +393,11 @@ timed(::GroupKind) = true
 timed(::CrossingKind) = false
 
 """
-A floor `o` its kind prices itself (see `floor_seconds`), as a recurrence's
-run a step at a time, priced at its run timed whole where the record holds
-that time, as a decider measuring close calls
-takes it here: pricing the run planned its step and timed the step's
-kernels already, and the run is their launches. Its steps' price (see
-`stepped_seconds`) stands where no time does.
+A choice `o` whose estimate is replaced by its time in the record where one is
+held, timed here when `timing` asks: a library's claim, which builds nothing,
+or a floor its kind prices itself (see `floor_seconds`), as a recurrence's run
+a step at a time, whose step's kernels were timed already and whose steps'
+price (see `stepped_seconds`) stands where no time does.
 
 A kernel's time in the record is taken alone, its data in memory (see
 `time_launch`), so that it is one time wherever the kernel runs. A step
@@ -397,8 +408,8 @@ kernels, priced so at 11.43 ms where it runs in 7.30. The run timed whole
 is one time too, the group's as it runs, as a recurrence's single kernel's
 is, and its key names the step's kernels (see `choice_key`).
 """
-function run_whole(d::Decider, p::Plan, g::Group, o::Choice)
-    times_claims(d) && measure!(d, p, g, o)
+function at_its_time(d::Decider, p::Plan, g::Group, o::Choice, timing::Bool)
+    timing && measure!(d, p, g, o)
     t = get(d.record, o.key, Inf)
     isfinite(t) || return o
     Choice(o.implementation, o.claim, t, o.key, o.borrowed, o.order, o.variants)
@@ -450,7 +461,8 @@ function standing(d::Decider, p::Plan, g::Group, os)
                 v = choice(d, p, g, view, i, c, 1, told)
                 v.key in seen && continue
                 push!(seen, v.key)
-                v.estimate * estimate_error(d, i, work, told.work) < best.estimate && ((best, work) = (v, told.work))
+                margin = i isa Library && haskey(d.record, v.key) && haskey(d.record, best.key) ? 1 + d.rates.noise : estimate_error(d, i, work, told.work)
+                v.estimate * margin < best.estimate && ((best, work) = (v, told.work))
             end
             best === from && break
             from = best
@@ -612,7 +624,7 @@ function search!(d::Decider, groups)
         if !isempty(pending) && times_claims(d)
             build_unmeasured!(d, pending)
             foreach(((p, g, o),) -> measure!(d, p, g, o), pending)
-        elseif d.measure === :none
+        elseif builds_nothing_to_time(d)
             foreach(((_, _, o),) -> push!(d.wanted, o.key), pending)
         end
         grown = [growth(d, p, g, os) for (p, g, os) in groups]
@@ -768,7 +780,7 @@ function compare(d::Decider, b::Plan, a::Plan, known = IdDict{Plan, Any}())
     ea = sum(x -> x[3].choice.estimate, da; init = 0.0)
     eb = sum(x -> x[3].choice.estimate, db; init = 0.0)
     close = close_call(ea, eb)
-    measured = d.measure === :all || d.measure in (:close, :none) && (close || any(x -> refuted(d, x[3].choice), [da; db]))
+    measured = d.measure === :all || d.measure !== :dry && (close || any(x -> refuted(d, x[3].choice), [da; db]))
     measured && measure_sides!(d, da, db, close)
     ta = [get(d.record, x[3].choice.key, nothing) for x in da]
     tb = [get(d.record, x[3].choice.key, nothing) for x in db]
@@ -822,7 +834,7 @@ times, and a side stopped by its estimates there lost a comparison whose
 times it won, 16.2 μs against 17.2.
 """
 function measure_sides!(d::Decider, da, db, close)
-    d.measure === :none || build_unmeasured!(d, [(p, g, x.choice) for (p, g, x) in [da; db]])
+    times_claims(d) && build_unmeasured!(d, [(p, g, x.choice) for (p, g, x) in [da; db]])
     if d.measure === :all
         foreach(x -> measure_side!(d, x), [da; db])
         return
@@ -842,7 +854,7 @@ end
 # Time the choice of a group on one side of a comparison, `(plan, group,
 # decision)`, or note it wanted by a decider measuring nothing.
 function measure_side!(d::Decider, (p, g, x))
-    d.measure === :none || return measure!(d, p, g, x.choice)
+    times_claims(d) && return measure!(d, p, g, x.choice)
     haskey(d.record, x.choice.key) || push!(d.wanted, x.choice.key)
     nothing
 end

@@ -422,11 +422,45 @@ if CUDA_FUNCTIONAL
             @test isapprox(only(Array(only(C.leaves(outputs(execute!(b)))))), mlp(x, w); rtol = 1.0e-4)
         end
         # What a preparation measuring close calls settled, one measuring
-        # nothing replays, and crosschecking, its cover reaches it too.
+        # nothing or libraries replays, and crosschecking, its cover reaches it too.
         kept(crosscheck = true) do
             prepare(trace(mlp, x, w), xs...; measure = :close)
             _, replayed, covered = counted(() -> prepare(trace(mlp, x, w), xs...; measure = :none))
             @test (replayed, covered) == (1, 1)
+            _, replayed, covered = counted(() -> prepare(trace(mlp, x, w), xs...; measure = :libraries))
+            @test (replayed, covered) == (1, 1)
         end
+        # Measuring libraries times library claims without compiling generator
+        # claims to time, settles, and is replayed by `:none`.
+        kept(crosscheck = true) do
+            prepare(trace(mlp, x, w), xs...; measure = :libraries)
+            r = C.load_reached(basename(only(decisions_files())))
+            @test r.how === :libraries && r.settled
+            record = C.record_path(T.CUDATarget())
+            @test isfile(record) && any(l -> occursin("cuBLAS", l), eachline(record))
+            @test !any(l -> occursin("cuTile", l), eachline(record))
+            _, replayed, covered = counted(() -> prepare(trace(mlp, x, w), xs...; measure = :none))
+            @test (replayed, covered) == (1, 1)
+        end
+        # `compile(...; measure = :libraries, search = :after)` replays settled
+        # `:libraries` or `:close` decisions without starting a background search.
+        kept() do
+            compile(mlp, xs...; measure = :libraries)
+            @test compile(mlp, xs...; measure = :libraries, search = :after) isa C.Compiled
+        end
+        kept() do
+            compile(mlp, xs...; measure = :close)
+            @test compile(mlp, xs...; measure = :libraries, search = :after) isa C.Compiled
+        end
+    end
+end
+
+@testset "measure level validation" begin
+    @test_throws ArgumentError C.level(:library)
+    withenv("TEMPEST_MEASURE" => "libraries") do
+        @test C.measuring() === :libraries
+    end
+    withenv("TEMPEST_MEASURE" => "library") do
+        @test_throws ArgumentError C.measuring()
     end
 end

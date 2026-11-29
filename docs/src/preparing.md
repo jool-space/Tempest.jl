@@ -32,11 +32,12 @@ and kept in the tuning record.
 | `measure` | what is timed |
 |:--|:--|
 | `:none`, the default | no claim, but the times in the record are still used |
-| `:close` | the options whose estimates are within the close-call factor of the best |
+| `:libraries` | the claims of libraries, which build nothing |
+| `:close` | those and the options whose estimates are within the close-call factor of the best |
 | `:all` | every option of every group and both sides of every comparison |
 
 `true` and `false` mean `:close` and `:none`. The environment's
-`TEMPEST_MEASURE` (`none`, `close` or `all`) overrides the default, and
+`TEMPEST_MEASURE` (`none`, `libraries`, `close` or `all`) overrides the default, and
 `measure` given overrides the environment. On a device other jobs share, a
 close call timed is decided by chance.
 

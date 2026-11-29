@@ -106,7 +106,8 @@ after. Two keywords ask for more.
 | `measure` | what is timed |
 |:--|:--|
 | `:none`, the default | nothing |
-| `:close` | the options whose estimates are close |
+| `:libraries` | the claims of libraries, which build nothing |
+| `:close` | those and the options whose estimates are close |
 | `:all` | every option |
 
 `true` and `false` mean `:close` and `:none`.
