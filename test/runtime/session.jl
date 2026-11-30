@@ -377,3 +377,21 @@ if CUDA_FUNCTIONAL
         end
     end
 end
+
+@testset "once! deduplicates concurrent work within a session" begin
+    t = C.SessionTable{Int, Task}()
+    calls = Threads.Atomic{Int}(0)
+    ready = Base.Event()
+    tasks = [Threads.@spawn C.once!(t, 1) do
+        Threads.atomic_add!(calls, 1)
+        wait(ready)
+        42
+    end for _ in 1:8]
+    sleep(0.02)
+    notify(ready)
+    @test all(==(42), fetch.(tasks))
+    @test calls[] == 1
+    empty!(t)
+    @test C.once!(() -> (Threads.atomic_add!(calls, 1); 99), t, 1) == 99
+    @test calls[] == 2
+end

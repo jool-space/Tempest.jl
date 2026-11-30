@@ -83,6 +83,7 @@ if !isdefined(PrecompileTools, :workload_enabled) || PrecompileTools.workload_en
             ((q, k) -> sum(abs2, attention(q, k, k) .+ q), (q, k)),
             ((q, k) -> sum(abs2, grouped(q, k, k)), (sample(16, 4, 32, 2), sample(16, 2, 32, 2))),
             ((u, w, xs) -> sum(abs2, recurrent(u, w, xs)), (sample(32, 32), sample(32, 16), sample(16, 8, 6))),
+            ((e, w, idx) -> sum(abs2, w * e[:, idx]), (sample(64, 32), sample(32, 64), Int32[1, 3, 2, 1, 4, 2, 3, 1])),
         ]
         @compile_workload Tempest.Compiler.in_own_store() do
             for (f, args) in losses, target in (CUDATarget(cuTileGenerator(); device = 0), CUDATarget(cuTileGenerator(); precision = :tf32, device = 0))
@@ -122,9 +123,32 @@ if !isdefined(PrecompileTools, :workload_enabled) || PrecompileTools.workload_en
                     end
                 end
             end
+            # Exercise scalar lowering trial construction without writing to the
+            # object cache, so `trial_spec` and `content_key` compile once here.
+            for (f, kinds, R) in ((+, ((:tile, Float32), (:tile, Float32)), Float32),
+                    (exp, ((:tile, Float32),), Float32),
+                    (ifelse, ((:tile, Bool), (:tile, Float32), (:literal, 2.0f0)), Float32))
+                src, arrays = trial_spec(f, kinds, R)
+                Tempest.Compiler.content_key("cuTile kernel", src, Tuple{map(Core.Typeof, arrays)...}, alias_groups(arrays); checked = true)
+            end
         end
     end
-    # What runs a compilation on a cache miss, which the workload leaves out
-    # since it would write the cache: 0.4 s of a session's first kernel.
+    # What runs a compilation on a cache miss, and the device launch & trial
+    # entry points, which the workload leaves out since they need a device or
+    # would write the cache.
     precompile(Tuple{Compilation})
+    precompile(Tuple{LoweringTrial})
+    precompile(Tuple{typeof(trial), Any, Any, Any, VersionNumber})
+    precompile(Tuple{typeof(compiled_binary), Any, Any, Any, Any, VersionNumber})
+    precompile(Tuple{typeof(compiled_function), Any, Any, Any, Any})
+    precompile(Tuple{typeof(tile_function), Any, Vector{Any}})
+    precompile(Tuple{typeof(tile_launch), Any, Vector{Any}, Tuple})
+    precompile(Tuple{typeof(TileLaunch), CuFunction, Any, Vector{Any}, Tuple})
+    precompile(Tuple{typeof(build_claim), cuTileGenerator, Claim, CUDATarget, GroupView, Vector{Any}, Nothing})
+    precompile(Tuple{typeof(launch_kernels), Emitted, Vector{Int}, Vector{Any}, TileSchedule, CUDATarget})
+    for T in (Float32, Float16, BFloat16, Int32, Int64, UInt8)
+        precompile(Tuple{typeof(tile_array), CuArray{T, 1, CUDACore.DeviceMemory}, ArgSpec})
+    end
+    precompile(Tuple{TileRun})
+    precompile(Tuple{typeof(repoint!), TileRun, Int, CuArray{Float32, 1, CUDACore.DeviceMemory}})
 end

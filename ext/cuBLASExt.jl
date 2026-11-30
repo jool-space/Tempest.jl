@@ -268,7 +268,7 @@ function repoint!(l::Product, value, buffer)
 end
 
 # Where operand `s` starts when its value is in `buffer`.
-address(buffer, s::Strided) = reinterpret(UInt, pointer(buffer)) + s.offset * sizeof(s.eltype)
+Base.@nospecializeinfer address(@nospecialize(buffer), s::Strided) = reinterpret(UInt, pointer(buffer)) + s.offset * sizeof(s.eltype)
 
 # The matrices of products alike, by arrays of their addresses on the device:
 # each operand's, a matrix per product of the batch of each binding.
@@ -279,7 +279,8 @@ function build(::cuBLASProducts, target::CUDATarget, bs::Vector{Binding}, scratc
     strides = [c.a.batch_stride * sizeof(c.factor), c.b.batch_stride * sizeof(c.factor), c.c.batch_stride * sizeof(c.result)]
     hosts = [[Ptr{Cvoid}(address(s.buffer, s) + i * stride) for s in ss for i in 0:(c.batch - 1)] for (ss, stride) in zip(operands, strides)]
     compute = compute_type(target, c.factor)
-    (Products(scratch, c, compute, length(bs) * c.batch, operands, strides, hosts, map(CuArray, hosts)), BuiltProducts(cs, compute))
+    devices = CuArray{Ptr{Cvoid}, 1}[upload(target, h) for h in hosts]
+    (Products(scratch, c, compute, length(bs) * c.batch, operands, strides, hosts, devices), BuiltProducts(cs, compute))
 end
 
 """
@@ -356,6 +357,16 @@ if !isdefined(PrecompileTools, :workload_enabled) || PrecompileTools.workload_en
             end
         end
     end
+    precompile(Tuple{typeof(resources), cuBLASProducts, CUDATarget})
+    precompile(Tuple{typeof(build), cuBLASProducts, CUDATarget, Binding, Scratch})
+    precompile(Tuple{typeof(build), cuBLASProducts, CUDATarget, Vector{Binding}, Scratch})
+    precompile(Tuple{Product})
+    precompile(Tuple{Products})
+    precompile(Tuple{typeof(repoint!), Product, Int, CuArray{Float32, 1, CUDACore.DeviceMemory}})
+    precompile(Tuple{typeof(repoint!), Products, Int, CuArray{Float32, 1, CUDACore.DeviceMemory}})
+    precompile(Tuple{typeof(configured), Scratch})
+    precompile(Tuple{typeof(handle)})
+    precompile(Tuple{typeof(made)})
 end
 
 end

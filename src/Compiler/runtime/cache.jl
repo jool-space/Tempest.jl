@@ -206,10 +206,13 @@ their `canonical_text`. With `checked`, Tempest's own code is named without its
 identity, for a kernel stored with what its compilation used of that code
 (`dependencies`).
 """
-content_key(@nospecialize(parts...); checked = false) = bytes2hex(sha256(canonical_text(parts...; checked)))
+Base.@nospecializeinfer content_key(@nospecialize(parts...); checked::Bool = false) = _content_key(parts, checked)
+Base.@nospecializeinfer _content_key(@nospecialize(parts), checked::Bool) = bytes2hex(sha256(_canonical_text(parts, checked)))
 
 "The content of `parts` written out, with the identities of the packages they name."
-function canonical_text(@nospecialize(parts...); checked = false)
+Base.@nospecializeinfer canonical_text(@nospecialize(parts...); checked::Bool = false) = _canonical_text(parts, checked)
+
+Base.@nospecializeinfer function _canonical_text(@nospecialize(parts), checked::Bool)
     c = Canonical()
     print(c.io, "julia ", VERSION, " ", Base.GIT_VERSION_INFO.commit, " options ", compiler_options(), "\n")
     for p in parts
@@ -382,7 +385,7 @@ end
 canonical_type(c::Canonical, v::TypeVar) = print(c.io, "var ", v.name)
 canonical_type(c::Canonical, ::Core.TypeofBottom) = print(c.io, "Union{}")
 
-function canonical_definition(c::Canonical, @nospecialize(T::DataType))
+Base.@nospecializeinfer function canonical_definition(c::Canonical, @nospecialize(T::DataType))
     push!(c.seen, T)
     print(c.io, " defined as [", ismutabletype(T) ? "mutable " : "", "<: ")
     canonical_type(c, supertype(T))
@@ -426,13 +429,19 @@ is named by the object alone, since no code changes within a session
 (`session`).
 Sorted, so that code named in any order is named alike.
 """
-definitions(code) = sort!(unique!(String[content_key(x) for x in code if !of_packages(x)]))
+Base.@nospecializeinfer function definitions(@nospecialize(code))
+    out = String[]
+    for x in code
+        of_packages(x) || push!(out, _content_key((x,), false))
+    end
+    sort!(unique!(out))
+end
 
 # Whether all the code `x` is, its type, its type's parameters and what its
 # fields hold, is of packages. A parameter is a type or a value, as a function
 # in `Val{f}`, whose code is as much the type's as a type's would be. An array
 # is its type: its elements are data. A mutable value is walked once.
-function of_packages(@nospecialize(x), seen = Base.IdSet{Any}())
+Base.@nospecializeinfer function of_packages(@nospecialize(x), seen = Base.IdSet{Any}())
     x isa Type && return type_of_packages(x)
     x isa Module && return identified(x)
     type_of_packages(typeof(x)) || return false
@@ -441,7 +450,7 @@ function of_packages(@nospecialize(x), seen = Base.IdSet{Any}())
     all(i -> !isdefined(x, i) || of_packages(getfield(x, i), seen), 1:nfields(x))
 end
 
-function type_of_packages(@nospecialize(T))
+Base.@nospecializeinfer function type_of_packages(@nospecialize(T))
     T = Base.unwrap_unionall(T)
     T isa Union && return all(type_of_packages, Base.uniontypes(T))
     T isa DataType || return true

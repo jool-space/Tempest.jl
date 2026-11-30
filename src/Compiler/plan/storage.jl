@@ -61,10 +61,10 @@ each value takes the smallest slot free for its kernel that fits it, or else
 grows the largest free slot, or else a new one; a slot is free for a kernel
 once every kernel using what it holds runs before it (see `plan_order`).
 """
-function storage(p::Plan, replaces = Pair{Int, Int}[]; in_place = k -> true, seconds = k -> 0.0)
+Base.@nospecializeinfer function storage(p::Plan, replaces = Pair{Int, Int}[]; @nospecialize(in_place = k -> true), @nospecialize(seconds = k -> 0.0))
     reads = [group_reads(p.graph, g) for g in p.groups]
     writes = overwriting(p, reads, replaces, in_place)
-    order = run_order(writes.needs, writes.streams, map(seconds, eachindex(p.groups)))
+    order = run_order(writes.needs, writes.streams, Float64[seconds(k) for k in eachindex(p.groups)])
     position = invperm(order)
     ordered = Plan(p.graph, p.stored, p.groups[order], map(o -> o == 0 ? 0 : position[o], p.owner))
     reading = [sort!(collect(reads[j])) for j in order]
@@ -79,7 +79,7 @@ end
 # arguments they replace (`donated`) and those copied there after the last
 # kernel (`staged`), and the folds by key written over the contents they
 # start from (`overwrites`).
-function overwriting(p::Plan, reads, replaces, in_place)
+Base.@nospecializeinfer function overwriting(p::Plan, reads, replaces, @nospecialize(in_place))
     graph = p.graph
     needs = [Set(p.owner[r] for r in rs if p.owner[r] > 0 && p.owner[r] != k) for (k, rs) in enumerate(reads)]
     # The kernels that read each value, and those that need each kernel.
@@ -162,7 +162,7 @@ end
 # the `k`th reading `reading[k]` and being the plan's kernel `order[k]` before
 # it was so ordered; with each value's lifetime, the pool the slots were taken
 # from, and the values that took the slot of one their kernel reads last.
-function slotting(p::Plan, reading, order, overwrites, in_place)
+Base.@nospecializeinfer function slotting(p::Plan, reading, order, overwrites, @nospecialize(in_place))
     graph = p.graph
     results = result_value_set(graph)
     n = length(graph.values)

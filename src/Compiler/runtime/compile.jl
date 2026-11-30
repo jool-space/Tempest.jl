@@ -602,11 +602,18 @@ workload calls a program where there is no device: compiled there, with the
 target's methods defined, rather than in every session that calls a program.
 """
 function precompile_calls(::Type{T}) where {T <: Target}
-    E = Executable{T}
+    E = Executable
+    precompile(Tuple{typeof(bind!), E, Any, Vararg{Any}})
     precompile(Tuple{typeof(point!), E, Any, Vararg{Any}})
+    precompile(Tuple{typeof(taken!), E})
+    precompile(Tuple{typeof(take_shared!), E})
     precompile(Tuple{typeof(called), E, Passed, Any})
     precompile(Tuple{typeof(capture!), E})
     precompile(Tuple{typeof(build_choice), T, Plan, Group, Choice, Vector{Any}, Resources})
     precompile(Tuple{typeof(resolved_kernel), Any, String})
+    precompile(Tuple{typeof(load_kernel), String})
+    precompile(Tuple{typeof(held), Vector{UInt128}})
+    precompile(Tuple{typeof(held), UInt128})
+    precompile(Tuple{typeof(planned), Setup{Decider}, Decided, Any, Any, Bool})
     nothing
 end

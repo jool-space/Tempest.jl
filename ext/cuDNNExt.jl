@@ -247,6 +247,10 @@ if !isdefined(PrecompileTools, :workload_enabled) || PrecompileTools.workload_en
             end
         end
     end
+    precompile(Tuple{typeof(build), cuDNNAttention, CUDATarget, Binding, Nothing})
+    precompile(Tuple{Attention})
+    precompile(Tuple{typeof(pack!), Attention})
+    precompile(Tuple{typeof(repoint!), Attention, Int, CuArray{Float32, 1, CUDACore.DeviceMemory}})
 end
 
 end

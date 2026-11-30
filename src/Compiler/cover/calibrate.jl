@@ -112,16 +112,28 @@ Base.@nospecializeinfer function applied_function(@nospecialize(f))
     +
 end
 
-function price_applied!(d::Decider, regime, class, f)
-    class = regime_class(regime, class)
-    get!(d.applied, (regime, class, f)) do
-        i = findfirst(((_, g),) -> g == f, APPLIED)
-        i === nothing && return price!(d, regime, class, +)
-        measures(d) || return 0.0
-        get!(d.calibration, join(("applied", regime, class, APPLIED[i][1]), " ")) do
-            fit_applied!(d, regime, class, f)
-        end
+Base.@nospecializeinfer function applied_index(@nospecialize(f))
+    for i in eachindex(APPLIED)
+        APPLIED[i][2] == f && return i
     end
+    nothing
+end
+
+Base.@nospecializeinfer function price_applied!(d::Decider, regime::Symbol, class::Symbol, @nospecialize(f))
+    class = regime_class(regime, class)
+    key = (regime, class, f)
+    found = get(d.applied, key, nothing)
+    found === nothing || return found
+    i = applied_index(f)
+    val = if i === nothing
+        price!(d, regime, class, +)
+    elseif !measures(d)
+        0.0
+    else
+        cal_key = join(("applied", regime, class, APPLIED[i][1]), " ")
+        get(d.calibration, cal_key, nothing) === nothing ? fit_applied!(d, regime, class, f) : d.calibration[cal_key]
+    end
+    d.applied[key] = val
 end
 
 # Every function priced in every regime, for the classes `types` make: those
@@ -181,9 +193,9 @@ function fit_applied_all!(d::Decider, needs)
     end
 end
 
-function fit_applied!(d::Decider, regime, class, f)
+Base.@nospecializeinfer function fit_applied!(d::Decider, regime::Symbol, class::Symbol, @nospecialize(f))
     fit_applied_all!(d, [(regime, class, f)])
-    d.calibration[join(("applied", regime, class, APPLIED[findfirst(((_, g),) -> g == f, APPLIED)][1]), " ")]
+    d.calibration[join(("applied", regime, class, APPLIED[applied_index(f)][1]), " ")]
 end
 
 # The two reference programs that price `f` in a regime for a class: the plain

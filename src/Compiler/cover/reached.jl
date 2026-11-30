@@ -118,7 +118,7 @@ cannot name.
 """
 function decisions_key(d::Decider; measure = d.measure)
     parts = key_parts(d; measure)
-    parts === nothing ? nothing : content_key(parts...)
+    parts === nothing ? nothing : _content_key(parts, false)
 end
 
 """

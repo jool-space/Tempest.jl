@@ -63,10 +63,10 @@ function repoint!(c::Copy, value, buffer)
     c
 end
 
-mutable struct Executable{T <: Target}
+mutable struct Executable
     program::Program
     plan::Plan
-    target::T
+    target::Target
     storage::Storage
     slots::Vector{Any}
     # Per value, its storage, but for a value over an argument's: that is
@@ -727,7 +727,7 @@ julia> outputs(execute!(ex))
  8.0
 ```
 """
-function bind!(ex::Executable, @nospecialize(inputs...))
+Base.@nospecializeinfer function bind!(ex::Executable, @nospecialize(inputs...))
     taken!(ex)
     refuse_devices(ex.target, inputs, input_paths)
     bind_leaves!(ex, leaves(ex.program.input_structure), leaves(inputs), () -> input_paths(inputs))
@@ -776,7 +776,7 @@ writes back a call's arguments and returns its results each on its own
 device, entering each device once, in the order their items first come,
 and each one's items in order. A call on one device enters it once.
 """
-function on_each_device(f, device, target::Target, items)
+Base.@nospecializeinfer function on_each_device(@nospecialize(f), @nospecialize(device), target::Target, items)
     isempty(items) && return nothing
     home = device(first(items))
     if all(x -> device(x) == home, items)
@@ -826,7 +826,7 @@ again is the caller's array only once the caller brings the same array twice
 in a row. The executable holds the arrays it reads and writes until it is
 bound again.
 """
-point!(ex::Executable, @nospecialize(inputs...)) = point_each!(ex, bound(ex, inputs))
+Base.@nospecializeinfer point!(ex::Executable, @nospecialize(inputs...)) = point_each!(ex, bound(ex, inputs))
 
 """
 A call's arrays, one per argument of a program, each with where it lives:

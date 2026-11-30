@@ -59,7 +59,7 @@ include("work.jl")
 
 # The tables of answers a session keeps, the extensions' among them, and
 # forgetting them.
-public SessionTable, forget_session!, session
+public SessionTable, forget_session!, session, once!
 include("session.jl")
 
 # The program level.

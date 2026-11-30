@@ -415,7 +415,7 @@ block_number(a::Mod, @nospecialize(indices)) = :(mod($(block_number(a.e, indices
 # literal never widens a narrow tile; the program's number is of its own type
 # and widens the tile as Julia's arithmetic does, which a number in a `Ref`,
 # handed to the function as it is, keeps.
-over_tiles(f, args) = :($f.($(map(as_typed, args)...)))
+Base.@nospecializeinfer over_tiles(@nospecialize(f), args) = :($f.($(map(as_typed, args)...)))
 as_typed(x::Number) = :($(Ref)($x))
 as_typed(x) = x
 

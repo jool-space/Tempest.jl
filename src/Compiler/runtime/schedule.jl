@@ -164,7 +164,7 @@ end
 # The schedule of `steps`, which touch `touches`, on `target`, its streams
 # and events made where their steps run, and the link out of each device a
 # crossing leaves made once, for every lane from it.
-function Schedule(target::Target, steps::Vector{Step}, touches::Vector{Touches})
+Base.@nospecializeinfer function Schedule(@nospecialize(target::Target), steps::Vector{Step}, touches::Vector{Touches})
     (; waits, runs) = stream_schedule(steps, touches)
     pairs = filter(σ -> first(σ) != last(σ), unique(map(stream_of, steps)))
     devices = unique([map(last ∘ stream_of, steps); map(first, pairs)])
