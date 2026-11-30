@@ -128,7 +128,7 @@ Base.@nospecializeinfer function trial(@nospecialize(f), @nospecialize(kinds), @
     tt = Tuple{map(Core.Typeof, arrays)...}
     groups = alias_groups(arrays)
     try
-        compiled_binary(Tempest.Compiler.generated(source), tt, nothing, groups, arch)
+        compiled_binary(Tempest.Compiler.generated(source), tt, nothing, nothing, groups, arch)
         true
     catch err
         err isa InterruptException && rethrow()
