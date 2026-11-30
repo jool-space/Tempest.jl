@@ -142,15 +142,16 @@ mutable struct TileKernel
     symbols::Dict{ArgSpec, Symbol}
     body::Vector{Any}
     grid::Tuple{Vararg{Int}}
-    occupancy::Union{Nothing, Int}
-    workers::Union{Nothing, Int}
     uses_occupancy::Bool
     uses_workers::Bool
     before::Vector{Pair{Any, Tuple{Workspace, TileKernel}}}
 end
 
-TileKernel(name, grid, occupancy; workers = nothing, uses_occupancy = false, uses_workers = false) =
-    TileKernel(name, ArgSpec[], Dict{ArgSpec, Symbol}(), Any[], grid, occupancy, workers, uses_occupancy, uses_workers, Pair{Any, Tuple{Workspace, TileKernel}}[])
+TileKernel(name, grid; uses_occupancy = false, uses_workers = false) =
+    TileKernel(name, ArgSpec[], Dict{ArgSpec, Symbol}(), Any[], grid, uses_occupancy, uses_workers, Pair{Any, Tuple{Workspace, TileKernel}}[])
+
+kernel_hints(k::TileKernel, s::TileSchedule) =
+    (k.uses_occupancy ? s.occupancy : nothing, k.uses_workers ? s.options.workers : nothing)
 
 # Workspace `w`, under `key`, written by the kernel `f` returns, launched
 # before `k`: once however many of `k`'s reads ask for it.
