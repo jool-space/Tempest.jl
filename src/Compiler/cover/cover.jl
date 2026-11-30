@@ -56,10 +56,15 @@ function Around(p::Plan, sets, followers = graph_followers(p.graph))
     for (v, k) in enumerate(p.owner)
         k == 0 || push!(owned[k], v)
     end
+    fixed_at = zeros(Int, length(p.groups))
+    for (i, s) in enumerate(sets)
+        j = p.owner[first(s)]
+        j > 0 && fixed_at[j] == 0 && (fixed_at[j] = i)
+    end
     function place(j)
+        i = fixed_at[j]
+        i == 0 || return (:fixed, i)
         g = p.groups[j]
-        i = findfirst(s -> p.owner[first(s)] == j, sets)
-        i === nothing || return (:fixed, i)
         seeded_at(g.kind, g, owned[j])
     end
     reading = [Int[] for _ in p.graph.values]
@@ -631,6 +636,76 @@ function trial(cv::Covering, current::Planned, taken, qs)
     replanned_taking(current, taken, qs)
 end
 
+# Whether stored value `u` read by group `g` (which is `cx.kernels.groups[gid]`)
+# could become recomputable into `g` in pass 2 (conservative: returns `false`
+# only when `u` is guaranteed to stay stored, so `g` is invariant across
+# `trim_outputs!` and pass 2).
+function may_recompute_into(grounds::Grounds, materialized::BitVector, cx::Forming, g::Group, gid::Int, u::Int)
+    values = grounds.graph.values
+    v = values[u]
+    v.definition isa Pointwise && v.dims == g.domain || return false
+    (u in grounds.results || materialized[u]) && return false
+    ou = cx.kernels.owner[u]
+    ou > 0 && stepwise(cx.kernels.groups[ou].kind) && return false
+    pending = Int[u]
+    seen = Set{Int}(u)
+    while !isempty(pending)
+        w = pop!(pending)
+        for usr in grounds.users[w]
+            grounds.live[usr] && !(usr in seen) || continue
+            push!(seen, usr)
+            ow = cx.kernels.owner[usr]
+            if ow == gid
+                continue
+            elseif ow > 0
+                return false
+            elseif cx.kernels.stored[usr] || !(values[usr].definition isa Pointwise)
+                return false
+            else
+                push!(pending, usr)
+            end
+        end
+    end
+    true
+end
+
+# Early rejection predicate for a `Recompute(v)` trial: if a newly formed group
+# `g` recomputes `v`, is guaranteed invariant across output trimming and pass 2,
+# and no implementation that recomputes folds claims it, then `recomputed_claimed`
+# is guaranteed to return `false` on the completed plan. Capped to checking at
+# most a few invariant groups so priceable trials pay no extra claim queries.
+function recompute_rejector(d::Decider, v::Int)
+    recomputing = [i for i in implementations(d.target) if Base.invokelatest(recomputes_folds, i, d.target)]
+    target = d.target
+    checked = Ref(0)
+    function reject(grounds::Grounds, s, g::Group, cx::Forming)
+        checked[] >= 4 && return false
+        isempty(g.outputs) && length(g.reductions) == 1 || return false
+        v in recomputed_in(g) || return false
+        graph = grounds.graph
+        gid = length(cx.kernels.groups)
+        rs = get(() -> direct_reads(graph, g), cx.kernels.reads, gid)
+        for u in rs
+            may_recompute_into(grounds, s.materialized, cx, g, gid, u) && return false
+        end
+        checked[] += 1
+        p_tmp = Plan(graph, cx.kernels.stored, Group[g], cx.kernels.owner)
+        view = claim_view(p_tmp, g)
+        !any(i -> !isempty(Base.invokelatest(claims, i, target, view)), recomputing)
+    end
+end
+
+# Like `trial`, returning only the `Plan` (skipping formation recording).
+function trial_plan(cv::Covering, current::Planned, taken, qs)
+    tally!(:trials)
+    if isempty(taken)
+        sets = inputs(cv.d, qs).fixed
+        length(sets) == 1 && !forms_one_group(cv, only(sets)) && return nothing
+    end
+    reject = length(qs) == 1 && first(qs) isa Recompute ? recompute_rejector(cv.d, first(qs).value) : nothing
+    replanned_plan_taking(current, taken, qs; reject)
+end
+
 # A trial's plan alone, which is what is priced: how it formed is kept only
 # for the plans taken, which trials form near.
 plan_of(p) = p === nothing ? nothing : p.plan
@@ -669,7 +744,7 @@ function weigh!(cv::Covering, at::Planned, proposed)
     foreach(((q, _, k),) -> get!(firsts, k, q), keyed)
     cv.clock = lap!(:cover_keys, cv.clock)
     planned = Dict(k => let before = copy(cv.taken)
-        Threads.@spawn(plan_of(trial(cv, at, before, Proposal[q])))
+        Threads.@spawn(trial_plan(cv, at, before, Proposal[q]))
     end for (k, q) in firsts)
     trials = Dict{ProposalKey, Union{Nothing, Plan}}(k => fetch_result(t) for (k, t) in planned)
     # Whether each trial can be priced, by its key's first proposal as it
@@ -789,7 +864,7 @@ function plan_ahead!(cv::Covering, class)
         key = current_key(cv, later[k])
         (haskey(cv.priced, key) || haskey(cv.ahead, key)) && continue
         t = let p = cv.current, before = copy(cv.taken)
-            Threads.@spawn plan_of(trial(cv, p, before, Proposal[q]))
+            Threads.@spawn trial_plan(cv, p, before, Proposal[q])
         end
         cv.ahead[key] = t
         push!(cv.spawned, t)
@@ -800,7 +875,7 @@ end
 function price_ahead(cv::Covering, w::Weighed)
     get!(cv.priced, current_key(cv, w)) do
         t = pop!(cv.ahead, current_key(cv, w), nothing)
-        p = t === nothing ? plan_of(trial(cv, cv.current, cv.taken, Proposal[w.proposal])) : fetch_result(t)
+        p = t === nothing ? trial_plan(cv, cv.current, cv.taken, Proposal[w.proposal]) : fetch_result(t)
         priced_plan(cv, p, cv.current.plan, w.proposal, w.implementation)
     end
 end
@@ -947,6 +1022,16 @@ function replanned_taking(current::Planned, taken, proposals)
     each_value_fixed_once(Iterators.flatten((taken, proposals))) || return nothing
     try
         replanned(current, change(proposals))
+    catch e
+        e isa NotAGroup || rethrow()
+        nothing
+    end
+end
+
+function replanned_plan_taking(current::Planned, taken, proposals; reject = nothing)
+    each_value_fixed_once(Iterators.flatten((taken, proposals))) || return nothing
+    try
+        replanned_plan(current, change(proposals); reject)
     catch e
         e isa NotAGroup || rethrow()
         nothing

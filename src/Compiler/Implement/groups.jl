@@ -73,7 +73,7 @@ The code the parts of `s` name, each once: the functions its terms apply, its
 folds and its values' element types. Structures equal name the same.
 """
 code(s::Structure) = s.code
-Base.:(==)(a::Structure, b::Structure) = a.hash == b.hash && isequal(a.parts, b.parts)
+Base.:(==)(a::Structure, b::Structure) = a === b || (a.hash == b.hash && isequal(a.parts, b.parts))
 Base.hash(s::Structure, h::UInt) = hash(s.hash, h)
 
 # What a value keeps once found, which tasks reading it side by side may each
@@ -200,7 +200,7 @@ implementation claims and estimates on one it claims and estimates on every
 other. Its `reference` is `nothing`; builds receive the group's own view.
 """
 function canonical_view(g::GroupView)
-    order = numbering(g)
+    s, order = structure_numbering(g)
     numbers = Dict{Int, Int}(v => k for (k, v) in enumerate(order))
     number(v) = numbers[v]
     renamed = Dict{Term, Term}()
@@ -221,7 +221,9 @@ function canonical_view(g::GroupView)
     placement = Dict{Int, Union{Nothing, Tuple{Vararg{Affine}}}}(
         number(m) => g.placement[m] === nothing ? nothing : Tuple(revalued(e, number) for e in g.placement[m])
         for m in ms if haskey(g.placement, m))
-    GroupView(g.kind, g.domain, reductions, outputs, terms, phase, g.primary_axes, values, placement, g.bytes, nothing)
+    v = GroupView(g.kind, g.domain, reductions, outputs, terms, phase, g.primary_axes, values, placement, g.bytes, nothing)
+    @atomic v.structure.value = (s, collect(1:length(order)))
+    v
 end
 
 "A group of no members over `domain`, reading `values`: where a recomputed fold's body runs."

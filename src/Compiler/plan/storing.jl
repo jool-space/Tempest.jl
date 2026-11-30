@@ -24,13 +24,64 @@ struct Resolution
     counts::Vector{Int}
     recurring::Vector{Cycle}
     results::Set{Int}
+    base_materialized::BitVector
+    base_stored_by_reads::Vector{Bool}
+    of_positions::Vector{Int}
+    accumulators::Vector{Int}
+    widenings::Vector{Pair{Int, Int}}
 end
 
 function Resolution(source::IndexGraph, forms = Dict{Int, Int}(), graph::IndexGraph = with_stored_results(resolved(source, forms)),
         up::Union{Nothing, Vector{BitVector}} = nothing)
+    values = graph.values
+    n = length(values)
     live, results = running_values(graph), result_value_set(graph)
-    Resolution(source, Dict{Int, Int}(forms), graph, live, readers(graph), feeding(graph), read_counts(graph, live, results),
-        recurrences(graph, up), results)
+    users = readers(graph)
+    feeds = feeding(graph)
+    counts = read_counts(graph, live, results)
+    recurring = recurrences(graph, up)
+    base_materialized = falses(n)
+    for id in 1:n
+        live[id] || continue
+        d = values[id].definition
+        for o in operands(d)
+            foreach(r -> base_materialized[r] = true, gathered_values(o))
+        end
+        d isa Keyed && d.into !== nothing && foreach(r -> base_materialized[r] = true, read_values(d.into))
+        d isa Crossed && (base_materialized[d.operand.value] = base_materialized[id] = true)
+    end
+    base_stored_by_reads = Vector{Bool}(undef, n)
+    of_pos_mask = falses(n)
+    of_positions = Int[]
+    accumulators = Int[]
+    widenings = Pair{Int, Int}[]
+    for id in 1:n
+        d = values[id].definition
+        base_stored_by_reads[id] = if d isa Union{Pointwise, Reduction, Scan, Keyed, Crossed, Unchosen} && !live[id]
+            false
+        elseif id in results || base_materialized[id]
+            true
+        elseif !(d isa Pointwise)
+            true
+        else
+            counts[id] != 1 || fold_slice(values, d)
+        end
+        if d isa Pointwise
+            if all_elements(o -> o isa Literal || o isa IndexOperand || o isa Read && of_pos_mask[o.value], d.operands)
+                of_pos_mask[id] = true
+                push!(of_positions, id)
+            end
+            if live[id] && accumulates(values, id) && any(u -> live[u] && accumulates(values, u), users[id])
+                push!(accumulators, id)
+            end
+            if widened(graph, d)
+                o = only(d.operands)
+                o isa Read && push!(widenings, id => o.value)
+            end
+        end
+    end
+    Resolution(source, Dict{Int, Int}(forms), graph, live, users, feeds, counts, recurring, results,
+        base_materialized, base_stored_by_reads, of_positions, accumulators, widenings)
 end
 
 # What `plan` decides before it forms kernels, of `graph` with each site in
@@ -43,15 +94,24 @@ storing(graph::IndexGraph; recompute = (), store = (), ride = (), forms = Dict{I
 
 function storing(r::Resolution; recompute = (), store = (), ride = ())
     (; graph, live, users, recurring, results) = r
-    riders, between = riders_by_state(graph, live, recurring, users, r.feeds, ride)
-    materialized = read_from_storage(graph, live, store, recurring, riders)
-    recomputed = recomputed_where_read(graph, union(Set{Int}(recompute), values(between)...))
+    riders, between = isempty(ride) ? (Dict{Int, Vector{Pair{Int, Meeting}}}(), Dict{Int, Set{Int}}()) :
+        riders_by_state(graph, live, recurring, users, r.feeds, ride)
+    materialized, added_mat = read_from_storage(r, store, riders)
+    recomputed, recomputed_ids = recomputed_where_read(r, recompute, between)
     s = Storing(graph, live, users, recurring, riders, between, results, materialized, recomputed, r.counts)
-    stored = map(id -> stored_by_reads(s, id), eachindex(graph.values))
-    store_accumulations!(stored, s)
+    stored = copy(r.base_stored_by_reads)
+    values = graph.values
+    for id in added_mat
+        d = values[id].definition
+        (live[id] || !(d isa Union{Pointwise, Reduction, Scan, Keyed, Crossed, Unchosen})) && (stored[id] = true)
+    end
+    for id in recomputed_ids
+        always_stored(s, id) || (stored[id] = false)
+    end
+    store_accumulations!(stored, s, r.accumulators)
     store_recurrences!(stored, s)
-    recompute_maps_of_positions!(stored, s)
-    widen_where_read!(stored, s)
+    recompute_maps_of_positions!(stored, s, r.of_positions)
+    widen_where_read!(stored, s, r.widenings)
     store_riders!(stored, s)
     (; graph, stored, live, results, materialized, riders, resolution = r)
 end
@@ -67,7 +127,7 @@ struct Storing
     between::Dict{Int, Set{Int}}
     results::Set{Int}
     materialized::BitVector
-    recomputed::Vector{Bool}
+    recomputed::BitVector
     counts::Vector{Int}
 end
 
@@ -124,46 +184,69 @@ end
 
 # A gather reads its indices from storage, a fold by key the contents it
 # starts from, and a crossing copies storage on one device into storage on
-# another.
-function read_from_storage(graph, live, store, recurring, riders)
-    values = graph.values
-    materialized = falses(length(values))
-    for id in eachindex(values)
-        live[id] || continue
-        d = values[id].definition
-        for o in operands(d)
-            foreach(r -> materialized[r] = true, gathered_values(o))
-        end
-        d isa Keyed && d.into !== nothing && foreach(r -> materialized[r] = true, read_values(d.into))
-        d isa Crossed && (materialized[d.operand.value] = materialized[id] = true)
+# another (precomputed in `r.base_materialized`); `store` and recurrence
+# starts ridden by a sum are added per call.
+function read_from_storage(r::Resolution, store, riders)
+    values = r.graph.values
+    materialized = copy(r.base_materialized)
+    added = Int[]
+    for v in store
+        materialized[v] || (materialized[v] = true; push!(added, v))
     end
-    foreach(v -> materialized[v] = true, store)
     # A recurrence a sum rides runs a step at a time (see `build_stepped`),
     # which starts each state from storage: a start recomputed in the
     # recurrence's kernel, as `tanh.(a)` read once, left the steps nothing to
     # start from.
-    for recurrence in recurring
-        any(((_, how),) -> folded(how), get(riders, first(recurrence.states), ())) || continue
-        for c in recurrence.states
-            init = values[c].definition.init
-            init isa Read && (materialized[init.value] = true)
+    if !isempty(riders)
+        for recurrence in r.recurring
+            any(((_, how),) -> folded(how), get(riders, first(recurrence.states), ())) || continue
+            for c in recurrence.states
+                init = values[c].definition.init
+                init isa Read && !materialized[init.value] && (materialized[init.value] = true; push!(added, init.value))
+            end
         end
     end
-    materialized
+    materialized, added
 end
 
 # A recomputed fold has no storage, so a map of it is a map of its term, and
 # a map of that one too. Their readers may still be stored; they recompute
 # them inside.
-function recomputed_where_read(graph, asked)
-    values = graph.values
-    maps_of_folds = falses(length(values))
-    for id in eachindex(values)
-        d = values[id].definition
-        d isa Pointwise || continue
-        maps_of_folds[id] = any(o -> o isa Read && (o.value in asked && values[o.value].definition isa Reduction || maps_of_folds[o.value]), d.operands)
+function recomputed_where_read(r::Resolution, recompute, between)
+    values = r.graph.values
+    n = length(values)
+    maps_of_folds = falses(n)
+    recomputed_ids = Int[]
+    isempty(recompute) && isempty(between) && return maps_of_folds, recomputed_ids
+    pending = Int[]
+    seen_red = Set{Int}()
+    function seed_red!(v::Int)
+        values[v].definition isa Reduction && !(v in seen_red) && (push!(seen_red, v); push!(pending, v))
     end
-    [id in asked || maps_of_folds[id] for id in eachindex(values)]
+    for v in recompute
+        seed_red!(v)
+    end
+    for b in Base.values(between), v in b
+        seed_red!(v)
+    end
+    users = r.users
+    while !isempty(pending)
+        w = pop!(pending)
+        for u in users[w]
+            maps_of_folds[u] && continue
+            values[u].definition isa Pointwise || continue
+            maps_of_folds[u] = true
+            push!(recomputed_ids, u)
+            push!(pending, u)
+        end
+    end
+    for v in recompute
+        maps_of_folds[v] || (maps_of_folds[v] = true; push!(recomputed_ids, v))
+    end
+    for b in Base.values(between), v in b
+        maps_of_folds[v] || (maps_of_folds[v] = true; push!(recomputed_ids, v))
+    end
+    maps_of_folds, recomputed_ids
 end
 
 # A reader that reads a value several times at one index computes it once.
@@ -191,11 +274,9 @@ end
 # use, are stored: recomputed, the last one's reader would load every term,
 # a kernel growing with the uses; stored, each is written beside the fold it
 # adds.
-function store_accumulations!(stored, s::Storing)
-    values = s.graph.values
-    for id in eachindex(values)
-        s.live[id] && !stored[id] && !s.recomputed[id] && accumulates(values, id) || continue
-        any(r -> s.live[r] && accumulates(values, r), s.users[id]) && (stored[id] = true)
+function store_accumulations!(stored, s::Storing, accumulators)
+    for id in accumulators
+        !stored[id] && !s.recomputed[id] && (stored[id] = true)
     end
 end
 
@@ -238,14 +319,9 @@ map_of_stored(stored, d) = d isa Pointwise && all(o -> !(o isa Read) || stored[o
 # to recompute where it is read than to load. It is said of what a map
 # reads, not of what is stored: a map a recurrence computes at each step is
 # not stored either, and a map of that one reads what the recurrence stores.
-function recompute_maps_of_positions!(stored, s::Storing)
-    values = s.graph.values
-    of_positions = falses(length(values))
-    for id in eachindex(values)
-        d = values[id].definition
-        d isa Pointwise || continue
-        of_positions[id] = all_elements(o -> o isa Literal || o isa IndexOperand || o isa Read && of_positions[o.value], d.operands)
-        of_positions[id] && !always_stored(s, id) && (stored[id] = false)
+function recompute_maps_of_positions!(stored, s::Storing, of_positions)
+    for id in of_positions
+        always_stored(s, id) || (stored[id] = false)
     end
 end
 
@@ -255,19 +331,15 @@ end
 # as cuDNN computes it, stored its output's gradient so for the product into
 # the values' gradient: the step took 515 μs at TF32 and 900 at full
 # precision, and 412 and 430 widened where read.
-function widen_where_read!(stored, s::Storing)
-    values = s.graph.values
-    for id in eachindex(values)
-        d = values[id].definition
-        stored[id] && widened(s.graph, d) && !always_stored(s, id) || continue
-        o = only(d.operands)
-        o isa Read && stored[o.value] && (stored[id] = false)
+function widen_where_read!(stored, s::Storing, widenings)
+    for (id, src) in widenings
+        stored[id] && !always_stored(s, id) && stored[src] && (stored[id] = false)
     end
 end
 
 function store_riders!(stored, s::Storing)
-    foreach(b -> foreach(u -> stored[u] = false, b), values(s.between))
-    foreach(rs -> foreach(((r, _),) -> stored[r] = true, rs), values(s.riders))
+    foreach(b -> foreach(u -> stored[u] = false, b), Base.values(s.between))
+    foreach(rs -> foreach(((r, _),) -> stored[r] = true, rs), Base.values(s.riders))
 end
 
 # Whether value `v` sums two operands, a fold among them: a step of an accumulation.
@@ -291,34 +363,135 @@ function fold_slice(values, d::Pointwise)
     o isa Read && values[o.value].definition isa Reduction && any(e -> isempty(e.terms), o.index)
 end
 
+# Zero-allocation check matching `o.index == identity_index(dims)`.
+Base.@nospecializeinfer function is_identity_for_dims(@nospecialize(index), @nospecialize(dims))
+    n = nfields(dims)
+    nfields(index) == n || return false
+    for k in 1:n
+        e = getfield(index, k)::Affine
+        e.constant == 0 || return false
+        if getfield(dims, k)::Int == 1
+            isempty(e.terms) || return false
+        else
+            length(e.terms) == 1 && e.terms[1].second == 1 && e.terms[1].first === Var(k) || return false
+        end
+    end
+    true
+end
+
+Base.@nospecializeinfer function any_mentions_gather(@nospecialize(index), w::Int)
+    for i in 1:nfields(index)
+        mentions_gather(getfield(index, i)::Affine, w) && return true
+    end
+    false
+end
+
+function mentions_gather(e::Affine, w::Int)
+    for (a, _) in e.terms
+        mentions_gather_atom(a, w) && return true
+    end
+    false
+end
+mentions_gather_atom(::Var, ::Int) = false
+mentions_gather_atom(a::Union{Div, Mod}, w::Int) = mentions_gather(a.e, w)
+function mentions_gather_atom(a::Indirect, w::Int)
+    a.value == w && return true
+    any_mentions_gather(a.index, w)
+end
+
+Base.@nospecializeinfer function operand_reads_identically(@nospecialize(o::Operand), w::Int, @nospecialize(dims))
+    o isa Literal && return true
+    o isa IndexOperand && return !mentions_gather(o.expr, w)
+    if o isa Read
+        o.value == w && return is_identity_for_dims(o.index, dims)
+        return !any_mentions_gather(o.index, w)
+    end
+    true
+end
+
+Base.@nospecializeinfer function def_reads_identically(d::Definition, w::Int, @nospecialize(dims))
+    if d isa Pointwise
+        ops = d.operands
+        for i in 1:nfields(ops)
+            operand_reads_identically(getfield(ops, i), w, dims) || return false
+        end
+        return true
+    end
+    d isa Union{Reduction, Scan, Crossed} && return operand_reads_identically(d.operand, w, dims)
+    d isa Carried && return operand_reads_identically(d.init, w, dims)
+    for o in operands(d)
+        operand_reads_identically(o, w, dims) || return false
+    end
+    true
+end
+
 # Whether stored pointwise value `id` is read only within one group over its
 # domain, at the domain's index: by the group's members, or by values the
 # group recomputes where it reads them, which read it so in turn.
 function recomputable(p::Plan, users, id, live, results, materialized)
-    v = p.graph.values[id]
+    values = p.graph.values
+    v = values[id]
     v.definition isa Pointwise && p.stored[id] && live[id] && !(id in results) && !materialized[id] || return false
     # What a recurrence computes is read from it: its members read it where
     # a step stored it (see `stepwise`), and recomputed outside, its reader
     # would read the state of each step, which the recurrence stores only
     # where something outside reads it.
-    p.owner[id] > 0 && stepwise(p.groups[p.owner[id]].kind) && return false
-    groups = Set{Int}()
-    pending, seen = [id], Set{Int}()
-    while !isempty(pending)
-        w = pop!(pending)
-        dims = p.graph.values[w].dims
-        for u in users[w]
-            live[u] && !(u in seen) || continue
-            push!(seen, u)
-            all(operands(p.graph.values[u].definition)) do o
-                !(w in read_values(o)) || o isa Read && o.value == w && o.index == identity_index(dims)
-            end || return false
-            p.owner[u] == 0 && !p.stored[u] ? push!(pending, u) : push!(groups, p.owner[u])
+    owner_id = p.owner[id]
+    owner_id > 0 && stepwise(p.groups[owner_id].kind) && return false
+    target_group = 0
+    pending = nothing
+    seen = nothing
+    dims = v.dims
+    for u in users[id]
+        live[u] || continue
+        seen !== nothing && u in seen && continue
+        def_reads_identically(values[u].definition, id, dims) || return false
+        ou = p.owner[u]
+        if ou == 0 && !p.stored[u]
+            if pending === nothing
+                pending = Int[u]
+                seen = Set{Int}()
+                for prev in users[id]
+                    live[prev] && push!(seen, prev)
+                    prev == u && break
+                end
+            else
+                push!(seen, u)
+                push!(pending, u)
+            end
+        else
+            ou == 0 && return false
+            if target_group == 0
+                target_group = ou
+            elseif target_group != ou
+                return false
+            end
+            seen === nothing || push!(seen, u)
         end
     end
-    length(groups) == 1 || return false
-    k = only(groups)
-    k != 0 && k != p.owner[id] && !stepwise(p.groups[k].kind) && p.groups[k].domain == v.dims
+    if pending !== nothing
+        while !isempty(pending)
+            w = pop!(pending)
+            wdims = values[w].dims
+            for u in users[w]
+                live[u] && !(u in seen) || continue
+                push!(seen, u)
+                def_reads_identically(values[u].definition, w, wdims) || return false
+                ou = p.owner[u]
+                if ou == 0 && !p.stored[u]
+                    push!(pending, u)
+                else
+                    ou == 0 && return false
+                    if target_group == 0
+                        target_group = ou
+                    elseif target_group != ou
+                        return false
+                    end
+                end
+            end
+        end
+    end
+    target_group != 0 && target_group != owner_id && !stepwise(p.groups[target_group].kind) && p.groups[target_group].domain == v.dims
 end
 
 # Every result becomes a value read whole, so results are buffers: a result
