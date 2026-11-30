@@ -464,3 +464,124 @@ end
         @test_throws ArgumentError C.measuring()
     end
 end
+
+# Set a file's mtime explicitly for deterministic LRU eviction tests.
+function set_mtime(path, t::Float64)
+    f = Base.Filesystem.open(path, Base.Filesystem.JL_O_WRONLY)
+    try
+        Base.Filesystem.futime(f, t, t)
+    finally
+        close(f)
+    end
+end
+
+@testset "decisions store is bounded by JULIA_OBJCACHE_CAPACITY, least recently read first" begin
+    withenv("JULIA_OBJCACHE_CAPACITY" => nothing) do
+        @test C.decisions_capacity() == C.DEFAULT_DECISIONS_CAPACITY
+    end
+    withenv("JULIA_OBJCACHE_CAPACITY" => "4096") do
+        @test C.decisions_capacity() == 4096
+    end
+    withenv("JULIA_OBJCACHE_CAPACITY" => "0x1000") do
+        @test C.decisions_capacity() == 4096
+    end
+    for bad in ("0", "not-a-number", "-5")
+        withenv("JULIA_OBJCACHE_CAPACITY" => bad) do
+            @test (@test_logs (:warn, r"JULIA_OBJCACHE_CAPACITY") C.decisions_capacity()) == C.DEFAULT_DECISIONS_CAPACITY
+        end
+    end
+
+    x, w = data(8, 4), data(8, 8)
+    f1(x, w) = sum(abs2, tanh.(w * x) .+ 1)
+    f2(x, w) = sum(abs2, tanh.(w * x) .+ 2)
+    f3(x, w) = sum(abs2, tanh.(w * x) .+ 3)
+    f4(x, w) = sum(abs2, tanh.(w * x) .+ 4)
+
+    kept() do
+        prepare(trace(f1, x, w), x, w)
+        p1 = only(decisions_files())
+        prepare(trace(f2, x, w), x, w)
+        p2 = only(filter(!=(p1), decisions_files()))
+        prepare(trace(f3, x, w), x, w)
+        p3 = only(filter(p -> p != p1 && p != p2, decisions_files()))
+        @test length(decisions_files()) == 3
+
+        # Reading a valid decisions file updates its last-read time (mtime);
+        # touching a nonexistent file does not create one; reading a corrupt file
+        # leaves its mtime unchanged.
+        set_mtime(p1, 1000.0)
+        set_mtime(p2, 2000.0)
+        set_mtime(p3, 3000.0)
+        @test C.load_reached(basename(p1)) !== nothing
+        @test mtime(p1) > mtime(p3) > mtime(p2)
+
+        missing_path = joinpath(dirname(p1), "nonexistent-key")
+        C.touch_reached(missing_path)
+        @test !ispath(missing_path)
+
+        corrupt = joinpath(dirname(p1), "corrupt-key")
+        write(corrupt, "not a decisions file")
+        set_mtime(corrupt, 500.0)
+        @test C.load_reached("corrupt-key") === nothing
+        @test mtime(corrupt) == 500.0
+        rm(corrupt)
+
+        # In-flight `.part` files are ignored by pruning.
+        part = joinpath(dirname(p1), "inflight.1.part")
+        write(part, zeros(UInt8, 10_000))
+
+        # Bound to room for two entries: p2 is oldest (never re-read after backdating),
+        # p3 is middle, p1 was refreshed by read; storing p4 evicts p2 and p3 if needed
+        # while keeping the refreshed p1 and the newly written p4.
+        set_mtime(p1, 1000.0)
+        set_mtime(p2, 2000.0)
+        set_mtime(p3, 3000.0)
+        # Replaying p1 refreshes p1 past p2 and p3.
+        _, replayed, covered = counted(() -> prepare(trace(f1, x, w), x, w))
+        @test (replayed, covered) == (1, 0)
+        @test mtime(p1) > mtime(p3) > mtime(p2)
+
+        sz1, sz2, sz3 = filesize(p1), filesize(p2), filesize(p3)
+        # Capacity fits p1 + p4 (two entries), not three.
+        cap = sz1 + max(sz2, sz3) + 256
+        withenv("JULIA_OBJCACHE_CAPACITY" => string(cap)) do
+            prepare(trace(f4, x, w), x, w)
+        end
+        remaining = filter(!endswith(".part"), decisions_files())
+        @test isfile(part)
+        rm(part)
+        @test isfile(p1)
+        @test !isfile(p2)
+        @test sum(filesize, remaining) <= cap
+        # Even under a capacity smaller than a single file, the newly written
+        # entry survives while all older entries are removed.
+        withenv("JULIA_OBJCACHE_CAPACITY" => "1") do
+            prepare(trace(f2, x, w), x, w)
+        end
+        @test length(decisions_files()) == 1 && isfile(p2)
+    end
+
+    # Concurrent reads and writes under a tight bound never error or leave `.part` files.
+    kept() do
+        r_base = begin
+            prepare(trace(f1, x, w), x, w)
+            C.load_reached(basename(only(decisions_files())))
+        end
+        keys_list = ["concurrent-key-$i" for i in 1:12]
+        entries = [C.Reached(merge(fields(r_base), (; key = k))...) for k in keys_list]
+        cap = 3 * filesize(only(decisions_files()))
+        withenv("JULIA_OBJCACHE_CAPACITY" => string(cap)) do
+            @sync for i in 1:24
+                Threads.@spawn begin
+                    r = entries[mod1(i, length(entries))]
+                    C.store_reached(r)
+                    got = C.load_reached(r.key)
+                    @assert got === nothing || got.key == r.key
+                end
+            end
+        end
+        files = decisions_files()
+        @test !any(endswith(".part"), files)
+        @test sum(filesize, files) <= cap
+    end
+end
