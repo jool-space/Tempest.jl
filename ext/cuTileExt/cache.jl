@@ -14,21 +14,21 @@ const ENTRY = "tempest_tile"
 The compiled kernel of `f` for the converted arguments `args`, from the cache
 or compiled through cuTile and kept.
 """
-function tile_function(@nospecialize(f), @nospecialize(args); occupancy = nothing)
+function tile_function(@nospecialize(f), @nospecialize(args); occupancy = nothing, workers = nothing)
     tt = Tuple{map(Core.Typeof, args)...}
     groups = alias_groups(args)
     # Every kernel's function is a type of its own: the key is untyped, and
     # what follows takes the function and its types without specializing, so
     # that no Julia code compiles per kernel.
-    key = Any[CUDACore.context(), f, tt, occupancy, groups]
+    key = Any[CUDACore.context(), f, tt, occupancy, workers, groups]
     asked = Tempest.Compiler.session()
     fun = get(FUNCTIONS, key, nothing)
     fun === nothing || return fun
-    get!(FUNCTIONS, key, compiled_function(f, tt, occupancy, groups), asked)
+    get!(FUNCTIONS, key, compiled_function(f, tt, occupancy, workers, groups), asked)
 end
 
-function compiled_function(@nospecialize(f), @nospecialize(tt), @nospecialize(occupancy), @nospecialize(groups))
-    entry, cubin = compiled_binary(f, tt, occupancy, groups, ct.device_sm_arch())
+function compiled_function(@nospecialize(f), @nospecialize(tt), @nospecialize(occupancy), @nospecialize(workers), @nospecialize(groups))
+    entry, cubin = compiled_binary(f, tt, occupancy, workers, groups, ct.device_sm_arch())
     CuFunction(CuModule(cubin), entry)
 end
 
@@ -37,8 +37,8 @@ end
 # compilation used (`Tempest.Compiler.dependencies`), so that it loads only
 # while that holds, and an edit to Tempest compiles again only the kernels
 # whose code it changed.
-function compiled_binary(@nospecialize(f), @nospecialize(tt), @nospecialize(occupancy), @nospecialize(groups), arch)
-    parts = Any["cuTile kernel", f, tt, occupancy, groups, arch, ct.tileiras_version(), ct.bytecode_version(), ENTRY]
+function compiled_binary(@nospecialize(f), @nospecialize(tt), @nospecialize(occupancy), @nospecialize(workers), @nospecialize(groups), arch)
+    parts = Any["cuTile kernel", f, tt, occupancy, workers, groups, arch, ct.tileiras_version(), ct.bytecode_version(), ENTRY]
     key = Tempest.Compiler.content_key(parts...; checked = true)
     Tempest.Compiler.cached_kernel(Compilation(parts, key), key)
 end
@@ -52,9 +52,9 @@ struct Compilation
 end
 
 function (c::Compilation)()
-    _, f, tt, occupancy, groups, arch = c.parts
+    _, f, tt, occupancy, workers, groups, arch = c.parts
     Base.invokelatest(f, tt) do f, tt
-        job = tile_job(f, tt, occupancy, groups, arch)
+        job = tile_job(f, tt, occupancy, workers, groups, arch)
         cubin = try
             ct.invoke_frozen(ct.compile_or_lookup, job).cubin
         catch err
@@ -77,8 +77,8 @@ function keep_failure(key, err, job)
 end
 
 # cuTile's compilation of `f` for `tt`, which its code runs in cuTile's own world.
-function tile_job(@nospecialize(f), @nospecialize(tt), @nospecialize(occupancy), @nospecialize(groups), arch)
-    ct.invoke_frozen(ct.tile_job, f, tt; sm_arch = arch, occupancy, name = ENTRY, alias_groups = groups)
+function tile_job(@nospecialize(f), @nospecialize(tt), @nospecialize(occupancy), @nospecialize(workers), @nospecialize(groups), arch)
+    ct.invoke_frozen(ct.tile_job, f, tt; sm_arch = arch, occupancy, num_worker_warps = workers, name = ENTRY, alias_groups = groups)
 end
 
 # What a job's compilation used: the dependencies of the kernel's generic
@@ -211,4 +211,5 @@ function (l::TileLaunch)()
 end
 
 "Compile (or load) `f` for `args` and return its launch on `grid`."
-tile_launch(@nospecialize(f), @nospecialize(args), @nospecialize(grid); occupancy = nothing) = TileLaunch(tile_function(f, args; occupancy), f, args, grid)
+tile_launch(@nospecialize(f), @nospecialize(args), @nospecialize(grid); occupancy = nothing, workers = nothing) =
+    TileLaunch(tile_function(f, args; occupancy, workers), f, args, grid)
