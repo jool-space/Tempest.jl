@@ -15,7 +15,7 @@ Tempest.Compiler.device_of(@nospecialize(x::CUDACore.AnyCuArray)) = Tempest.Comp
 # ends. A task on the device already runs `f` as it is: switching costs a
 # call of the driver, 0.2 μs on GB10, and a compiled call enters at its
 # binding, its run and its results.
-Base.@nospecializeinfer function Tempest.Compiler.on_device(@nospecialize(f), ::CUDATarget, device::Int)
+function Tempest.Compiler.on_device(f, ::CUDATarget, device::Int)
     state = CUDACore.task_local_state()
     state !== nothing && CUDACore.deviceid(state.device) == device && return f()
     CUDACore.device!(f, device)
@@ -1108,7 +1108,6 @@ end
 using PrecompileTools: PrecompileTools
 if !isdefined(PrecompileTools, :workload_enabled) || PrecompileTools.workload_enabled(Tempest)
     Tempest.Compiler.precompile_calls(CUDATarget)
-    precompile(Tuple{typeof(Tempest.Compiler.on_device), Any, CUDATarget, Int})
     precompile(Tuple{typeof(Tempest.Compiler.allocate), CUDATarget, Any, Int})
     precompile(Tuple{typeof(Tempest.Compiler.upload), CUDATarget, Any})
     precompile(Tuple{typeof(Tempest.Compiler.upload!), CUDATarget, Any, Any})
