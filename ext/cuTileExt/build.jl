@@ -965,7 +965,7 @@ function build_claim(::cuTileGenerator, claim::Claim, target, g::GroupView, buff
     if e === nothing
         workspaces = Dict{Any, Workspace}()
         kernels = schedule_kernels(c, workspaces; held)
-        e = get!(EMITTED, key, Emitted(kernels, workspaces, Any[Tempest.Compiler.generated(source(k)) for k in kernels], numbers), asked)
+        e = get!(EMITTED, key, Emitted(kernels, workspaces, Any[Tempest.Compiler.GeneratedSource(source(k)) for k in kernels], numbers), asked)
     end
     try
         launch_kernels(e, order, buffers, claim.schedule, target; check_spill)

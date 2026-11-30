@@ -96,7 +96,9 @@ if !isdefined(PrecompileTools, :workload_enabled) || PrecompileTools.workload_en
                     workspaces = Dict{Any, Workspace}()
                     for k in schedule_kernels(Context(g, claim.schedule), workspaces)
                         arrays = unbacked_arguments(g, k, workspaces)
-                        Tempest.Compiler.content_key("cuTile kernel", source(k), Tuple{map(Core.Typeof, arrays)...}, alias_groups(arrays); checked = true)
+                        src = Tempest.Compiler.GeneratedSource(source(k))
+                        Tempest.Compiler.content_key("cuTile kernel", src, Tuple{map(Core.Typeof, arrays)...}, nothing, nothing, alias_groups(arrays), WORKLOAD_ARCH, v"1.0", v"1.0", ENTRY; checked = true)
+                        flatten!(Any[], src)
                         foreach(a -> flatten!(Any[], a), arrays)
                     end
                 end
@@ -132,7 +134,7 @@ if !isdefined(PrecompileTools, :workload_enabled) || PrecompileTools.workload_en
                     (ifelse, ((:tile, Bool), (:tile, Float32), (:literal, Float32, 2.0f0)), Float32))
                 all_tile_kinds(kinds)
                 src, arrays = trial_spec(f, kinds, R)
-                Tempest.Compiler.content_key("cuTile kernel", src, Tuple{map(Core.Typeof, arrays)...}, (); checked = true)
+                Tempest.Compiler.content_key("cuTile kernel", Tempest.Compiler.GeneratedSource(src), Tuple{map(Core.Typeof, arrays)...}, nothing, nothing, (), WORKLOAD_ARCH, v"1.0", v"1.0", ENTRY; checked = true)
             end
         end
     end

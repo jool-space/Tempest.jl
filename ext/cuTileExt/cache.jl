@@ -53,8 +53,9 @@ end
 
 function (c::Compilation)()
     _, f, tt, occupancy, workers, groups, arch = c.parts
-    Base.invokelatest(f, tt) do f, tt
-        job = tile_job(f, tt, occupancy, workers, groups, arch)
+    fn = f isa Tempest.Compiler.GeneratedSource ? Tempest.Compiler.generated(f.source) : f
+    Base.invokelatest(fn, tt) do fn, tt
+        job = tile_job(fn, tt, occupancy, workers, groups, arch)
         cubin = try
             ct.invoke_frozen(ct.compile_or_lookup, job).cubin
         catch err
@@ -159,6 +160,7 @@ function flatten!(out, @nospecialize(x))
         for d in 1:nfields(strides)
             push!(out, getfield(strides, d))
         end
+    elseif x isa Tempest.Compiler.GeneratedSource
     elseif ct.is_ghost_type(T)
     elseif isprimitivetype(T)
         push!(out, x)
