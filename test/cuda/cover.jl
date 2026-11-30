@@ -513,11 +513,14 @@ end
     with_occ = Ext.Claim(Ext.TileSchedule(s.sketch, s.tiling, s.splits, 2, s.swizzle, s.precision, s.options))
     with_workers = Ext.Claim(Ext.TileSchedule(s.sketch, s.tiling, s.splits, s.occupancy, s.swizzle, s.precision,
         Ext.ProductOptions(8, s.options.transposes, s.options.inner)))
-    # Occupancy and worker-warp hints share one emitted key (and generated function),
-    # while schedule_key and compiled CuFunctions remain distinct.
+    # Occupancy and worker-warp hints share one emitted key derived from
+    # schedule_key with blanked hints, while schedule_key and compiled
+    # CuFunctions remain distinct.
+    @test Ext.emitted_key(s) == Ext.schedule_key(Ext.without_hints(s))
     @test Ext.emitted_key(s) == Ext.emitted_key(with_occ.schedule) == Ext.emitted_key(with_workers.schedule)
     @test Ext.schedule_key(base) != Ext.schedule_key(with_occ)
     @test Ext.schedule_key(base) != Ext.schedule_key(with_workers)
+    @test !hasfield(Ext.TileKernel, :occupancy) && !hasfield(Ext.TileKernel, :workers)
     d = C.Decider(target, p.graph; measure = :none)
     bufs = C.buffers!(d, p, g)
     r = C.Resources(target)
@@ -525,6 +528,9 @@ end
     emitted_count = length(Ext.EMITTED.table)
     emitted_entry = get(Ext.EMITTED, (Ext.derived(gv), Ext.emitted_key(s), Int[]), nothing)
     @test emitted_entry !== nothing
+    @test Ext.kernel_hints(only(emitted_entry.kernels), with_occ.schedule) == (2, with_occ.schedule.options.workers)
+    @test Ext.kernel_hints(only(emitted_entry.kernels), with_workers.schedule) == (with_workers.schedule.occupancy, 8)
+    @test Ext.kernel_hints(Ext.TileKernel("plain", ()), with_occ.schedule) == (nothing, nothing)
     run_workers, _ = C.Implement.build_claim(T.cuTileGenerator(), with_workers, target, gv, bufs, C.resources!(r, T.cuTileGenerator()))
     run_occ, _ = C.Implement.build_claim(T.cuTileGenerator(), with_occ, target, gv, bufs, C.resources!(r, T.cuTileGenerator()))
     @test length(Ext.EMITTED.table) == emitted_count

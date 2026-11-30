@@ -204,7 +204,7 @@ end
 # of the positions the folds keep on a block of its own, the folds loaded from
 # where the sweep added into them.
 function late_kernel(c::Context, ms, rs, workspaces)
-    k = TileKernel("outputs of the folds added", (), nothing)
+    k = TileKernel("outputs of the folds added", ())
     kept = kept_axes(c)
     counts = tile_counts(c, kept)
     indices = Any[:(Int32(1)) for _ in c.s.tiling]

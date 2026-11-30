@@ -698,7 +698,13 @@ end
 # that were not tried and did not fail to build, each `(option, place,
 # claim)` by the option it varies and its place among that option's variants.
 # A variant expands further only when it also improved on the option that
-# introduced it beyond the noise, so multi-axis options stop once they plateau.
+# introduced it beyond the noise, so multi-axis options stop once they plateau:
+# across 34 variant-bearing groups in GPT small, LSTM small (with its stepped
+# recurrence), BFloat16 attention (S 512 and 1024) and TF32 attention (S 256)
+# on GB10, 0 `:all` winners sat behind a required neutral step (the synergistic
+# `(workers, transposes)` pair is already offered in one hop), while allowing
+# one neutral step timed up to 2.1× as many options (17 vs 8 on TF32 attention
+# forward) for the same winners.
 function growth(d::Decider, p::Plan, g::Group, os::Vector{Choice})
     grown = Tuple{Choice, Int, Any}[]
     timed = [(o, d.record[o.key]) for o in os if o.implementation !== nothing && haskey(d.record, o.key)]

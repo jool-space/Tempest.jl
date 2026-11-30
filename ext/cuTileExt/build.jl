@@ -1,7 +1,7 @@
 # The launches of a schedule, and building them on device buffers.
 
 function pointwise_kernel(c::Context)
-    k = TileKernel("pointwise", (), c.s.occupancy; uses_occupancy = true)
+    k = TileKernel("pointwise", (); uses_occupancy = true)
     indices, k.grid, _, _ = block_indices!(k.body, c)
     names = emit_tiles!(k, k.body, c, terms_of(c, c.g.outputs), Dict{Term, Any}(), indices...)
     store_values!(k, k.body, c, c.g.outputs, names, indices...)
@@ -14,7 +14,7 @@ end
 function initial_states_kernel(c::Context, r)
     val = c.g.values[r]
     flat = val.stored ? flat_spec(c, r) : ArgSpec(fold_key(r), 0, (storage_length(val),), (1,))
-    k = TileKernel(INITIAL_STATES, (cld(storage_length(val), POINTWISE_ELEMENTS),), nothing)
+    k = TileKernel(INITIAL_STATES, (cld(storage_length(val), POINTWISE_ELEMENTS),))
     index = :(($(ct.bid)(1),))
     t = val.into
     contents = if t isa Load
@@ -136,7 +136,7 @@ end
 # the kernel's loops when they reduce what the loops run over, stored per
 # sweep otherwise.
 function unsplit_kernel(c::Context, workspaces, slots)
-    k = TileKernel(string(c.s.sketch), (), c.s.occupancy; workers = c.s.options.workers, uses_occupancy = true, uses_workers = true)
+    k = TileKernel(string(c.s.sketch), (); uses_occupancy = true, uses_workers = true)
     st = k.body
     heavy = heavy_axis(c, reduce(vcat, reduction_phases(c); init = Int[]))
     indices, grid, chunks, bases = block_indices!(st, c; heavy)
@@ -569,7 +569,7 @@ function split_kernels(c::Context, workspaces, slots)
     earlier = Int[]
     for phase in reduction_phases(c)
         if full
-            k = TileKernel("partial states", (), c.s.occupancy; uses_occupancy = true)
+            k = TileKernel("partial states", (); uses_occupancy = true)
             indices, k.grid = tile_indices!(k.body, c)
             names = Dict{Term, Any}()
             load_folds!(k, k.body, c, earlier, names, indices, workspaces)
@@ -586,7 +586,7 @@ function split_kernels(c::Context, workspaces, slots)
     end
     ms = statistic_outputs(c)
     if !isempty(ms)
-        k = TileKernel("outputs at the folds' positions", (), nothing)
+        k = TileKernel("outputs at the folds' positions", ())
         indices, k.grid, _, _ = block_indices!(k.body, c)
         names = Dict{Term, Any}()
         load_folds!(k, k.body, c, earlier, names, indices, workspaces)
@@ -597,7 +597,7 @@ function split_kernels(c::Context, workspaces, slots)
     outputs = full_outputs(c)
     partial = partial_folds(c)
     if !isempty(outputs) || !isempty(partial) || !isempty(keyed_folds(c))
-        k = TileKernel("outputs", (), nothing)
+        k = TileKernel("outputs", ())
         indices, k.grid = tile_indices!(k.body, c)
         names = Dict{Term, Any}()
         load_folds!(k, k.body, c, earlier, names, indices, workspaces)
@@ -617,7 +617,7 @@ end
 # One phase of a split schedule: blocks over the kept tiles and the splits,
 # each summing its chunk of the swept axis into partial states.
 function split_phase_kernel(c::Context, phase, earlier, workspaces, slots)
-    k = TileKernel("partial states", (), c.s.occupancy; uses_occupancy = true)
+    k = TileKernel("partial states", (); uses_occupancy = true)
     st = k.body
     indices, grid, _, _ = block_indices!(st, c; limit = 2)
     push!(st, :(part = $(ct.bid)($(length(grid) + 1))))
@@ -668,7 +668,7 @@ function merge_kernel(c::Context, rs, slots, workspaces)
         m
     end
     counts = cld.(extents, tiles_m)
-    k = TileKernel("merge", (prod(counts; init = 1),), nothing)
+    k = TileKernel("merge", (prod(counts; init = 1),))
     st = k.body
     idx = linear_indices!(st, counts, :merge_)
     shape = (tiles_m..., width)
@@ -720,7 +720,7 @@ end
 # sweep.
 function scan_kernel(c::Context)
     g = c.g
-    k = TileKernel("scan", (), c.s.occupancy; uses_occupancy = true)
+    k = TileKernel("scan", (); uses_occupancy = true)
     st = k.body
     indices, k.grid, _, _ = block_indices!(st, c)
     p = sweep_axis(c.s)
@@ -776,7 +776,7 @@ end
 # as long (2.1 ms against 0.63 for chunked gated DeltaNet's at T 1024, H 32),
 # its stores waited on.
 function recurrence_kernel(c::Context)
-    k = TileKernel("recurrence", (), c.s.occupancy; uses_occupancy = true)
+    k = TileKernel("recurrence", (); uses_occupancy = true)
     st = k.body
     indices, k.grid, _, _ = block_indices!(st, c)
     states = [m for m in c.g.outputs if c.g.values[m].carried !== nothing]
@@ -900,11 +900,7 @@ const EMITTED = Tempest.Compiler.SessionTable{Tuple{Vector{Any}, Vector{Any}, Ve
 # Schedule key stripped of compiler hints (`occupancy` and `options.workers`),
 # which are passed to `cuTile.tile_job` so variants differing only in hints
 # share one generated Julia function and one inferred `MethodInstance`.
-function emitted_key(s::TileSchedule)
-    opts = ProductOptions(nothing, s.options.transposes, s.options.inner)
-    Any[s.sketch, Any[(Tuple(ax.axes), ax.extent, ax.tile, ax.reduced, ax.chunk) for ax in s.tiling], s.splits,
-        nothing, s.swizzle, s.precision, opts]
-end
+emitted_key(s::TileSchedule) = schedule_key(without_hints(s))
 
 # Schedules that spilled to local memory in this session, keyed by group
 # structure and non-tile schedule parameters (including occupancy): each entry
@@ -993,8 +989,7 @@ function launch_kernels(e::Emitted, order, buffers, schedule, target; check_spil
         k, f = e.kernels[i], e.functions[i]
         # Of whatever type each one's spec makes it (see `field_at`).
         arrays = Any[tile_array(spec.buffer isa Int ? buffers[value(spec.buffer)] : scratch[spec.buffer], spec) for spec in k.args]
-        occupancy = k.uses_occupancy ? schedule.occupancy : nothing
-        workers = k.uses_workers ? schedule.options.workers : nothing
+        occupancy, workers = kernel_hints(k, schedule)
         launch = tile_launch(f, arrays, k.grid; occupancy, workers)
         spilled = check_spill ? local_bytes(launch.fun) : 0
         # A non-product schedule's heuristic occupancy hint (e.g. resident

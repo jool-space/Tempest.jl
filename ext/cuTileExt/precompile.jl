@@ -105,13 +105,15 @@ if !isdefined(PrecompileTools, :workload_enabled) || PrecompileTools.workload_en
                 for (g, d) in zip(Tempest.Compiler.group_views(ex), ex.decisions)
                     d !== nothing && d.choice.implementation isa cuTileGenerator || continue
                     workspaces = Dict{Any, Workspace}()
-                    for k in schedule_kernels(Context(g, d.choice.claim.schedule), workspaces)
+                    s = d.choice.claim.schedule
+                    for k in schedule_kernels(Context(g, s), workspaces)
                         arrays = unbacked_arguments(g, k, workspaces)
                         f = Tempest.Compiler.generated(source(k), Workload)
+                        occupancy, workers = kernel_hints(k, s)
                         # In the world the kernel was defined in, as its
                         # dependencies name it.
                         Base.invokelatest(f, Tuple{map(Core.Typeof, arrays)...}) do f, tt
-                            job = tile_job(f, tt, k.occupancy, k.workers, alias_groups(arrays), WORKLOAD_ARCH)
+                            job = tile_job(f, tt, occupancy, workers, alias_groups(arrays), WORKLOAD_ARCH)
                             ct.invoke_frozen(ct.emit_tile, job)
                             # Dependencies that do not hold as stored just
                             # after the kernel compiled would have a session

@@ -348,7 +348,7 @@ end
 # kernel that reads it spill its registers. Lanes past the extent load zeros,
 # which only widen what the extreme bounds.
 function lanes_extreme(c::Context, a::Indirect, least, axes, counts, key)
-    k = TileKernel(least ? "least of a mask's integer" : "greatest of a mask's integer", (prod(counts),), nothing)
+    k = TileKernel(least ? "least of a mask's integer" : "greatest of a mask's integer", (prod(counts),))
     c = Context(c.g, c.s)
     indices = Vector{Any}(fill(:(Int32(1)), length(c.s.tiling)))
     indices[axes] = linear_indices!(k.body, counts, :tile_)

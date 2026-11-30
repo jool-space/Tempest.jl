@@ -94,6 +94,9 @@ end
 TileSchedule(sketch, tiling, splits, occupancy, swizzle, precision) =
     TileSchedule(sketch, tiling, splits, occupancy, swizzle, precision, PLAIN)
 
+without_hints(s::TileSchedule) = TileSchedule(s.sketch, s.tiling, s.splits, nothing, s.swizzle, s.precision,
+    ProductOptions(nothing, s.options.transposes, s.options.inner))
+
 extent(s::TileSchedule) = Tuple(ax.extent for ax in s.tiling)
 tiles(s::TileSchedule) = Tuple(ax.tile for ax in s.tiling)
 groups(s::TileSchedule) = Tuple(ax.axes for ax in s.tiling)
