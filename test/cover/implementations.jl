@@ -453,3 +453,33 @@ end
     @test only(ex3.decisions).choice.implementation === nothing
     @test isapprox(only(C.leaves(outputs(execute!(ex3)))), ref; rtol = 1.0e-12)
 end
+
+@testset "comparison_measured shares compare's measuring rule including :dry" begin
+    x = data(16, 16)
+    p = trace(x -> sum(exp.(x .+ 1); dims = 1), x)
+    graph = C.rewrite(C.lower(p))
+    # Two distinct plans: default (fused) vs storing the intermediate pointwise map.
+    a = C.plan(graph)
+    mid = only(v for (v, val) in enumerate(graph.values) if val.definition isa C.Pointwise && val.definition.f === exp)
+    b = C.plan(graph; store = [mid])
+    @test length(b.groups) > length(a.groups)
+    target = T.CPUTarget()
+    make_decider(mode) = C.decider(target, true, graph, mode, C.rates(target), C.known_rates(target, :none), nothing,
+        C.Noted(Dict{String, Float64}()), nothing, Union{Nothing, Int}[C.home_device(target)];
+        timer = (_, _) -> 1e-5)
+    withenv("TEMPEST_CACHE" => mktempdir()) do
+        for (mode, expected_nonempty) in ((:dry, false), (:all, true))
+            d = make_decider(mode)
+            @test !isempty(C.comparison_measured(d, b, a)) == expected_nonempty
+        end
+        # Under `:close`, `comparison_measured` agrees with `comparison_sides(...).measured`,
+        # and refuting an estimate on one side flips a non-close comparison to measured.
+        d = make_decider(:close)
+        s = C.comparison_sides(d, b, a)
+        @test !isempty(C.comparison_measured(d, b, a)) == s.measured
+        # Force a refuted estimate on a group of `a` (1000× slower than estimated).
+        (_, _, dec) = first(s.da)
+        d.record[dec.choice.key] = 1000.0 * max(dec.choice.estimate, 1e-6)
+        @test !isempty(C.comparison_measured(d, b, a))
+    end
+end

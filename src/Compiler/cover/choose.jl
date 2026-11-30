@@ -843,6 +843,32 @@ identities!(known, p::Plan) = get!(known, p) do
     (ids, Set(ids))
 end::Tuple{Vector{GroupIdentity}, Set{GroupIdentity}}
 
+# The sides of comparing plan `b` with plan `a`: the groups they do not share,
+# searched and decided, their estimated sums, whether they are a close call,
+# and whether the comparison measures them (a close call or one with a refuted
+# estimate, never under `:dry`, and always under `:all`).
+function comparison_sides(d::Decider, b::Plan, a::Plan, known = IdDict{Plan, Any}())
+    ids_a, ia = identities!(known, a)
+    ids_b, ib = identities!(known, b)
+    only_a = [(a, g) for (g, id) in zip(a.groups, ids_a) if !(id in ib)]
+    only_b = [(b, g) for (g, id) in zip(b.groups, ids_b) if !(id in ia)]
+    search_groups!(d, [only_a; only_b])
+    decided(side) = [(p, g, decide(d, p, g)) for (p, g) in side]
+    da, db = decided(only_a), decided(only_b)
+    ea = sum(x -> x[3].choice.estimate, da; init = 0.0)
+    eb = sum(x -> x[3].choice.estimate, db; init = 0.0)
+    close = close_call(ea, eb)
+    measured = d.measure === :all || d.measure !== :dry && (close || any(x -> refuted(d, x[3].choice), [da; db]))
+    (; da, db, ea, eb, close, measured)
+end
+
+# The choices a comparison of `b` with `a` will measure, or none when
+# estimates decide it.
+function comparison_measured(d::Decider, b::Plan, a::Plan, known = IdDict{Plan, Any}())
+    s = comparison_sides(d, b, a, known)
+    s.measured ? [(p, g, x.choice) for (p, g, x) in [s.da; s.db]] : Tuple{Plan, Group, Choice}[]
+end
+
 # Compare plan `b` with plan `a`. Close calls are measured, and so is a
 # comparison where the record already refutes an estimate on either side, a
 # kernel measured past its estimate's error: an estimate that misprices one
@@ -855,28 +881,18 @@ end::Tuple{Vector{GroupIdentity}, Set{GroupIdentity}}
 # they differ beyond the noise, and the estimates where not.
 function compare(d::Decider, b::Plan, a::Plan, known = IdDict{Plan, Any}())
     tally!(:compared)
-    ids_a, ia = identities!(known, a)
-    ids_b, ib = identities!(known, b)
-    only_a = [(a, g) for (g, id) in zip(a.groups, ids_a) if !(id in ib)]
-    only_b = [(b, g) for (g, id) in zip(b.groups, ids_b) if !(id in ia)]
-    search_groups!(d, [only_a; only_b])
-    decided(side) = [(p, g, decide(d, p, g)) for (p, g) in side]
-    da, db = decided(only_a), decided(only_b)
-    ea = sum(x -> x[3].choice.estimate, da; init = 0.0)
-    eb = sum(x -> x[3].choice.estimate, db; init = 0.0)
-    close = close_call(ea, eb)
-    measured = d.measure === :all || d.measure !== :dry && (close || any(x -> refuted(d, x[3].choice), [da; db]))
-    measured && measure_sides!(d, da, db, close)
-    ta = [get(d.record, x[3].choice.key, nothing) for x in da]
-    tb = [get(d.record, x[3].choice.key, nothing) for x in db]
+    s = comparison_sides(d, b, a, known)
+    s.measured && measure_sides!(d, s.da, s.db, s.close)
+    ta = [get(d.record, x[3].choice.key, nothing) for x in s.da]
+    tb = [get(d.record, x[3].choice.key, nothing) for x in s.db]
     if !any(isnothing, ta) && !any(isnothing, tb)
         ma, mb = sum(ta; init = 0.0), sum(tb; init = 0.0)
-        past(max(ma, mb), min(ma, mb), d.rates.noise) && return Comparison(ma, mb, :measured, (da, db))
-    elseif measured
-        c = stopped(d, da, db, close)
+        past(max(ma, mb), min(ma, mb), d.rates.noise) && return Comparison(ma, mb, :measured, (s.da, s.db))
+    elseif s.measured
+        c = stopped(d, s.da, s.db, s.close)
         c === nothing || return c
     end
-    Comparison(ea, eb, :estimated, (da, db))
+    Comparison(s.ea, s.eb, :estimated, (s.da, s.db))
 end
 
 # Whether time `t` passes time `bound` beyond the noise, as one measurement
@@ -1157,7 +1173,8 @@ end
 # concurrently, so that their kernels compile side by side before they are
 # timed one at a time, alone on the device.
 function build_unmeasured!(d::Decider, options)
-    unmeasured = unique(x -> x[3].key, filter(x -> !haskey(d.record, x[3].key), options))
+    unmeasured = unique(x -> x[3].key, filter(x -> timed(x[2].kind) && !haskey(d.record, x[3].key) && !haskey(d.built, x[3].key), options))
+    isempty(unmeasured) && return nothing
     phase(() -> concurrently(((p, g, o),) -> build_option!(d, p, g, o), unmeasured, d.target), :burst)
 end
 
