@@ -97,8 +97,15 @@ end
     t2 = Threads.@spawn X.all_lowered(applies, g1)
     @test fetch(t1) && fetch(t2)
     after_reload = C.cache_counts()
-    @test after_reload.compiled == before_reload.compiled
-    @test after_reload.loaded - before_reload.loaded == length(X.LOWERED)
+    if C.EDGES
+        @test after_reload.compiled == before_reload.compiled
+        @test after_reload.loaded - before_reload.loaded == length(X.LOWERED)
+    else
+        # Before Julia 1.12 (`!C.EDGES`), the disk kernel cache is disabled;
+        # concurrent callers still deduplicate each unique trial to one compile.
+        @test after_reload.compiled - before_reload.compiled == length(X.LOWERED)
+        @test after_reload.loaded == before_reload.loaded
+    end
     @test length(X.LOWERED) >= 7
     # Literal arguments with distinct types (`Int64` vs `Float32`) do not collide in `LOWERED`.
     p_lit = trace(x -> sum((x .+ 1) .+ (x .+ 1.0f0)), x)
