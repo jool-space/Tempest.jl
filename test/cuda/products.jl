@@ -303,3 +303,29 @@ end
         @test all(l -> Ext.local_bytes(l.fun) == 0, run.launches)
     end
 end
+
+@testset "product_sweep_bytes accounts for recomputed folds so attention backward settles without spilling" begin
+    Ext = Base.get_extension(Tempest, :cuTileExt)
+    # Causal TF32 attention gradient (D=64, H=4, S=256, B=2): recomputes scores
+    # and dP inside backward; counting Recomputed outputs and inner loads keeps
+    # spilling 64×128×32 / 4-warp tiles out statically so prepare settles on one
+    # cover with 0 failed claims and replays warm.
+    q = Float32.(data(64, 4, 256, 2; scale = 0.2))
+    k = Float32.(data(64, 4, 256, 2; scale = 0.2))
+    v = Float32.(data(64, 4, 256, 2; scale = 0.2))
+    p = differentiate(trace((q, k, v) -> sum(abs2, Ops.attention(q, k, v; causal = true)), q, k, v))
+    target = T.CUDATarget(T.cuTileGenerator(); precision = :tf32)
+    withenv("TEMPEST_CACHE" => mktempdir(), "TEMPEST_REPLAY" => "true", "TEMPEST_CROSSCHECK" => "false") do
+        ex = prepare(p, CuArray(q), CuArray(k), CuArray(v); target, measure = :none)
+        @test all(d -> d === nothing || isempty(d.failed), ex.decisions)
+        for run in ex.launches
+            run isa Ext.TileRun || continue
+            @test all(l -> Ext.local_bytes(l.fun) == 0, run.launches)
+        end
+        before = C.reached_counts()
+        prepare(p, CuArray(q), CuArray(k), CuArray(v); target, measure = :none)
+        after = C.reached_counts()
+        @test after.replayed - before.replayed == 1
+        @test after.covered == before.covered
+    end
+end
