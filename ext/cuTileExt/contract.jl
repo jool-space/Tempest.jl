@@ -254,6 +254,15 @@ function product_variants(target, g::GroupView, c::Claim)
     found
 end
 
+# Include the row/column axes of a product schedule in its tuning-record name
+# so square products (`m == n`) do not collide across orientations `(M, N)` and
+# `(N, M)`.
+function record_name(::cuTileGenerator, c::Claim)
+    s = c.schedule
+    s.sketch === :product || return string("cuTileGenerator ", c)
+    string("cuTileGenerator ", c, " axes ", s.tiling[1].axes, "×", s.tiling[3].axes)
+end
+
 # `TEMPEST_PRODUCT_OPTIONS` names every product's options instead, with no
 # variants of them, for experiments: its worker warps or `default`, then
 # `transposed` to add its transposed folds, and the depth of the products

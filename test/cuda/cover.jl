@@ -539,3 +539,24 @@ end
     @test only(run_base.launches).fun !== only(run_occ.launches).fun
     run_workers()
 end
+
+@testset "square product orientations have distinct record names and choice keys" begin
+    Ext = Base.get_extension(Tempest, :cuTileExt)
+    a, b = Float32.(data(128, 64; scale = 0.1)), Float32.(data(64, 128; scale = 0.1))
+    p = C.plan(C.lower(trace((a, b) -> a * b, a, b)))
+    g = only(p.groups)
+    gv = C.group_view(p, g)
+    target = T.CUDATarget(T.cuTileGenerator(); precision = :tf32)
+    cs = Ext.product_claims(target, gv)
+    # Both orientations (M, N) and (N, M) are offered for the 128×128 product;
+    # without the row/column axes in `record_name`, the two orientations print
+    # identically and collide in `d.record` and `d.built`.
+    orientations = unique((c.schedule.tiling[1].axes, c.schedule.tiling[3].axes) for c in cs)
+    @test length(orientations) == 2
+    @test length(cs) == 2 * length(unique(string(c) for c in cs))
+    names = [C.Implement.record_name(T.cuTileGenerator(), c) for c in cs]
+    @test allunique(names)
+    d = C.Decider(target, p.graph; measure = :none)
+    keys = [C.choice_key(d, p, g, T.cuTileGenerator(), c) for c in cs]
+    @test allunique(keys)
+end

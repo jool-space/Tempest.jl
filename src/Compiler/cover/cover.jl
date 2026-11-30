@@ -579,6 +579,7 @@ mutable struct Covering
     const arounds::IdDict{Plan, Around}
     const followers::IdDict{IndexGraph, Vector{Vector{Int}}}
     const ahead::Dict{ProposalKey, Task}
+    const searched_ahead::Set{ProposalKey}
     const spawned::Vector{Task}
     clock::Any
 end
@@ -593,7 +594,7 @@ function Covering(d::Decider, based::Planned, clock)
     _, kept = identities!(known, base)
     Covering(d, based, start, sites(d.graph), based, Proposal[], Considered[], Set{Proposal}(), Seen(), length(d.failed), Weighed[], Dict{String, Vector{Weighed}}(),
         kept, Dict{ProposalKey, Union{Nothing, Tuple{Comparison, Union{Nothing, Implementation}}}}(),
-        known, Places(), IdDict{Plan, Around}(), IdDict{IndexGraph, Vector{Vector{Int}}}(), Dict{ProposalKey, Task}(), Task[], clock)
+        known, Places(), IdDict{Plan, Around}(), IdDict{IndexGraph, Vector{Vector{Int}}}(), Dict{ProposalKey, Task}(), Set{ProposalKey}(), Task[], clock)
 end
 
 # The neighbourhoods of plan `p`, reached by taking `taken`.
@@ -681,6 +682,7 @@ function weigh!(cv::Covering, at::Planned, proposed)
     offer!(cv.d, trial_groups)
     cv.clock = lap!(:cover_trials, cv.clock)
     search_ahead!(cv.d, trial_groups)
+    measure_ahead!(cv, p, [trials[k] for k in unique(k for (_, _, k) in keyed) if pricing[k] && !haskey(cv.priced, k)])
     cv.clock = lap!(:cover_search_ahead, cv.clock)
     ranked = Tuple{Float64, Proposal, Union{Nothing, Implementation}, ProposalKey}[]
     for (q, i, k) in keyed
@@ -725,6 +727,7 @@ function take_in_order!(cv::Covering)
     while !isempty(cv.pending)
         class = pop!(cv.classes, first(cv.pending).edit)
         plan_ahead!(cv, class)
+        search_moved_ahead!(cv, class)
         filter!(w -> w.edit != first(class).edit, cv.pending)
         was = cv.current
         taking = Considered[]
@@ -742,6 +745,7 @@ function take_in_order!(cv::Covering)
         cv.kept = last(identities!(cv.known, cv.current.plan))
         cv.current === was && continue
         empty!(cv.ahead)
+        empty!(cv.searched_ahead)
         cv.clock = lap!(:cover_loop, cv.clock)
         refind!(cv, was)
     end
@@ -837,6 +841,80 @@ end
 # each stage's kernels compile side by side for every trial, rather than group
 # by group as each trial is priced.
 search_ahead!(d::Decider, trial_groups) = times_claims(d) ? search_groups!(d, trial_groups) : nothing
+
+# Build, in one burst, the unmeasured choices of every comparison of `p` with
+# a plan in `trials` that `compare` will measure (`comparison_measured`),
+# rather than building one comparison's 1–3 kernels at a time inside
+# `measure_sides!`.
+function measure_ahead!(cv::Covering, p::Plan, trials)
+    d = cv.d
+    (times_claims(d) && !isempty(trials)) || return nothing
+    pending = Tuple{Plan, Group, Choice}[]
+    for b in trials
+        b === nothing && continue
+        append!(pending, comparison_measured(d, b, p, cv.known))
+    end
+    build_unmeasured!(d, pending)
+    nothing
+end
+
+# Fixed batch size for `search_moved_ahead!`, independent of `Threads.nthreads()`
+# so which moved classes are searched together (and therefore what enters
+# `d.record` before later comparisons) does not depend on thread count.
+const MOVED_BATCH = 8
+
+# When `take_in_order!` reaches a moved class with non-positive original gain,
+# batch `search_ahead!` and `measure_ahead!` across a fixed window of upcoming
+# moved classes with non-positive gain so their groups compile side by side
+# rather than sequentially through `price_ahead`.
+function search_moved_ahead!(cv::Covering, class)
+    times_claims(cv.d) || return nothing
+    first(class).gain <= 0.0 || return nothing
+    k0 = findfirst(w -> moved(cv, w), class)
+    k0 === nothing && return nothing
+    key0 = current_key(cv, class[k0])
+    (key0 in cv.searched_ahead || haskey(cv.priced, key0)) && return nothing
+    upcoming = [class]
+    for w in cv.pending
+        length(upcoming) >= MOVED_BATCH && break
+        w.gain <= 0.0 || continue
+        any(c -> first(c).edit == w.edit, upcoming) && continue
+        c = cv.classes[w.edit]
+        any(u -> moved(cv, u), c) && push!(upcoming, c)
+    end
+    length(upcoming) > 1 || return nothing
+    p = cv.current.plan
+    _, shared = identities!(cv.known, p)
+    tasks = Tuple{Proposal, Union{Nothing, Implementation}, Task}[]
+    seen = Set{ProposalKey}()
+    for later in upcoming
+        k = findfirst(w -> moved(cv, w), later)
+        k === nothing && continue
+        w = later[k]
+        key = current_key(cv, w)
+        (key in seen || key in cv.searched_ahead || haskey(cv.priced, key)) && continue
+        push!(seen, key)
+        push!(cv.searched_ahead, key)
+        t = get!(cv.ahead, key) do
+            t = let cur = cv.current, before = copy(cv.taken), q = w.proposal
+                Threads.@spawn plan_of(trial(cv, cur, before, Proposal[q]))
+            end
+            push!(cv.spawned, t)
+            t
+        end
+        push!(tasks, (w.proposal, w.implementation, t))
+    end
+    ready = Plan[]
+    for (q, i, t) in tasks
+        b = fetch_result(t)
+        can_price(cv, b, q, i) && push!(ready, b)
+    end
+    length(ready) > 1 || return nothing
+    trial_groups = [(b, g) for b in ready for (g, id) in zip(b.groups, first(identities!(cv.known, b))) if !(id in shared)]
+    search_ahead!(cv.d, trial_groups)
+    measure_ahead!(cv, p, ready)
+    nothing
+end
 
 each_value_fixed_once(proposals) = allunique(Iterators.flatten(fixes(x) for x in proposals))
 
