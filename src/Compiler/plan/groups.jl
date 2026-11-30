@@ -191,19 +191,17 @@ kept_dims(domain, axes) = ntuple(k -> k in axes ? 1 : domain[k], length(domain))
 "Whether fold `r` reduces the group's primary axes."
 primary(graph, g::Group, r) = !keyed(graph, r) && fold_axes(graph, r) == primary_axes(graph, g)
 
-const EMPTY_INTS = Int[]
-
 "The values the key of fold by key `v` gathers from; none for any other value."
-key_reads(graph, v) = keyed(graph, v) ? indirect_values((graph.values[v].definition::Keyed).key) : EMPTY_INTS
+key_reads(graph, v) = keyed(graph, v) ? indirect_values((graph.values[v].definition::Keyed).key) : ()
 
 """
 The values fold by key `v` reads besides its elements: those its key gathers
 from, and those of the contents it starts from; none for any other value.
 """
 function keyed_reads(graph, v)
-    keyed(graph, v) || return EMPTY_INTS
+    keyed(graph, v) || return ()
     into = (graph.values[v].definition::Keyed).into
-    append!(key_reads(graph, v), into === nothing ? EMPTY_INTS : read_values(into))
+    append!(key_reads(graph, v), into === nothing ? () : read_values(into))
 end
 
 """
