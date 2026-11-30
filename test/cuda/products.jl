@@ -160,3 +160,65 @@ end
     foreach(_ -> GC.gc(true), 1:3)
     @test count(w -> w.value !== nothing, held) == 0
 end
+
+@testset "product live-tile footprint bound avoids spilling epilogues" begin
+    Ext = Base.get_extension(Tempest, :cuTileExt)
+    target = T.CUDATarget(T.cuTileGenerator(); precision = :tf32)
+    tiles_of(f, args...) = begin
+        p = C.plan(C.lower(trace(f, args...)))
+        g = only(g for g in p.groups if g.kind isa C.ReductionKind)
+        gv = C.group_view(p, g)
+        [(c.schedule.tiling[1].tile, c.schedule.tiling[3].tile) for c in Ext.product_claims(target, gv)]
+    end
+
+    a = Float32.(data(256, 128; scale = 0.1))
+    b = Float32.(data(128, 256; scale = 0.1))
+    c1 = Float32.(data(256, 256; scale = 0.1))
+    c2 = Float32.(data(256, 256; scale = 0.1))
+    idx = Int32.(mod1.(1:256, 256))
+
+    # Plain GEMM fits 128×128 (64 KB accumulator + 32 KB sweep loads <= 128 KB).
+    @test (128, 128) in tiles_of((x, y) -> x * y, a, b)
+
+    # Heavy 2-load, 2-output epilogue (SwiGLU backward shape) exceeds 128 KB at
+    # 128×128 (256 KB) and drops it while keeping 128×64 / 64×128 / 64×64.
+    heavy_tiles = tiles_of((x, y, u, v) -> begin
+        z = x * y
+        s = u ./ (1.0f0 .+ exp.(-u))
+        (z .* s, z .* v .* (s .+ (1.0f0 .- s) .* s))
+    end, a, b, c1, c2)
+    @test !((128, 128) in heavy_tiles)
+    @test (128, 64) in heavy_tiles || (64, 128) in heavy_tiles
+
+    # Epilogue gather adds address/index/mask register pressure and picks 64×64.
+    gather_tiles = tiles_of((x, y, table, ix) -> x * y .+ table[:, ix], a, b, c1, idx)
+    @test unique(gather_tiles) == [(64, 64)]
+
+    # Extreme epilogue where every tile exceeds PRODUCT_BYTES still falls back
+    # to the smallest tensor-core tile rather than dropping product claims.
+    c3, c4, c5 = Float32.(data(256, 256; scale = 0.1)), Float32.(data(256, 256; scale = 0.1)), Float32.(data(256, 256; scale = 0.1))
+    extreme_tiles = tiles_of((x, y, u1, u2, u3, u4, u5) -> begin
+        z = x * y
+        (z .+ u1 .+ u2 .+ u3 .+ u4 .+ u5, z .- u1 .+ u2 .- u3 .+ u4 .- u5, z .* u1 .+ u5)
+    end, a, b, c1, c2, c3, c4, c5)
+    @test unique(extreme_tiles) == [(64, 64)]
+
+    # End-to-end correctness of the bounded epilogue kernels on GPU, and no dead
+    # planar `##m#` bindings emitted in the product epilogue.
+    heavy_f(x, y, u, v) = begin
+        z = x * y
+        s = u ./ (1.0f0 .+ exp.(-u))
+        (z .* s, z .* v .* s)
+    end
+    ex = prepare(trace(heavy_f, a, b, c1, c2), CuArray(a), CuArray(b), CuArray(c1), CuArray(c2); target, measure = :none)
+    ref = heavy_f(a, b, c1, c2)
+    got = map(Array, C.outputs(C.execute!(ex)))
+    @test isapprox(got[1], ref[1]; rtol = 1f-2)
+    @test isapprox(got[2], ref[2]; rtol = 1f-2)
+    # Check generated epilogue source has no `##m#` bindings.
+    k = only(findall(g -> g.kind isa C.ReductionKind, ex.plan.groups))
+    gv = C.group_view(ex.plan, ex.plan.groups[k])
+    c = ex.decisions[k].choice.claim
+    ks = Ext.schedule_kernels(Ext.Context(gv, c.schedule), Dict{Any, Ext.Workspace}())
+    @test all(k -> !occursin("##m#", string(k.body)), ks)
+end

@@ -77,6 +77,50 @@ function product_split(tiling, tm, tn, tk, splittable)
     splittable && blocks < SPLIT_KEPT_BLOCKS[1] ? split_count(k, tk, blocks) : 1
 end
 
+# Live register-file budget for a product CTA: a single 128×128 Float32
+# accumulator is 64 KB, and past ~128 KB of live tiles (accumulators plus sweep
+# operands, or epilogue stats, loads, gathers and multiple outputs) tileiras
+# spills heavily (W0001 RegisterPressure), bloating both compile time (7–10 s
+# and 2–3 MB CUBINs) and GPU runtime (+30–44%).
+const PRODUCT_BYTES = 2 * HELD_BYTES
+
+function product_sweep_bytes(c::Context)
+    acc = sum(c.g.reductions; init = 0.0) do r
+        prod(spanned_shape(c, Stat(r)); init = 1) * sizeof(accumulator(c, r))
+    end
+    loads_bytes = 0.0
+    for s in subterms([c.g.terms[r] for r in c.g.reductions])
+        s isa Load && mentions_within(s, length(c.g.domain)) || continue
+        loads_bytes += prod(spanned_shape(c, s); init = 1) * sizeof(c.g.values[s.value].eltype)
+    end
+    acc + loads_bytes
+end
+
+function product_epilogue_bytes(c::Context)
+    outs = [m for m in c.g.outputs if !(m in c.g.reductions)]
+    isempty(outs) && return 0.0
+    bytes = 0.0
+    for s in subterms([c.g.terms[m] for m in outs])
+        if s isa Stat
+            bytes += prod(spanned_shape(c, s); init = 1) * sizeof(c.g.values[s.value].eltype)
+        elseif s isa Load && mentions_within(s, length(c.g.domain))
+            # A gathered load also materializes a 64-bit address, 32-bit index
+            # and mask per lane in registers (~+12 bytes/lane).
+            per_lane = sizeof(c.g.values[s.value].eltype) + (gathers(s) ? 12 : 0)
+            bytes += prod(spanned_shape(c, s); init = 1) * per_lane
+        end
+    end
+    if length(outs) > 1
+        bytes += sum(outs[2:end]; init = 0.0) do m
+            prod(spanned_shape(c, c.g.terms[m]); init = 1) * sizeof(c.g.values[m].eltype)
+        end
+    end
+    bytes
+end
+
+product_fits(c::Context) = product_sweep_bytes(c) <= PRODUCT_BYTES && product_epilogue_bytes(c) <= PRODUCT_BYTES
+product_footprint(c::Context) = max(product_sweep_bytes(c), product_epilogue_bytes(c))
+
 # The claim under tile `(tm, tn, tk)`, its sum split `split` ways, over
 # `tiling`; nothing when the generator cannot express the group over it.
 function product_claim(g::GroupView, tiling, tm, tn, tk, split, precision; options = PLAIN, occupancy = nothing)
@@ -147,7 +191,13 @@ function oriented_claims(target, g::GroupView, facts, M, N, K, B)
                 options = something(named_options(), PLAIN))
             c === nothing || push!(found, c)
         end
-        isempty(found) || return found
+        if !isempty(found)
+            if named_tile() === nothing
+                fitting = filter(x -> product_fits(Context(g, x.schedule)), found)
+                return isempty(fitting) ? [argmin(x -> product_footprint(Context(g, x.schedule)), found)] : fitting
+            end
+            return found
+        end
     end
     Claim[]
 end
@@ -170,7 +220,7 @@ function product_variants(target, g::GroupView, c::Claim)
         # A split sum transposes nothing.
         options = split > 1 ? ProductOptions(s.options.workers, false, s.options.inner) : s.options
         x = product_claim(g, s.tiling, M.tile, N.tile, tk, split, s.precision; options, s.occupancy)
-        x === nothing || push!(found, x)
+        x !== nothing && product_fits(Context(g, x.schedule)) && push!(found, x)
     end
     # A product that recomputes a fold also takes its other options
     # (`product_options`), and the products inside what it recomputes twice as
