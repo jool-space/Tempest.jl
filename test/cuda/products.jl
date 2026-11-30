@@ -222,3 +222,84 @@ end
     ks = Ext.schedule_kernels(Ext.Context(gv, c.schedule), Dict{Any, Ext.Workspace}())
     @test all(k -> !occursin("##m#", string(k.body)), ks)
 end
+
+@testset "built-kernel spill query, workers scaling, and monotonic spill domination" begin
+    Ext = Base.get_extension(Tempest, :cuTileExt)
+    @test Ext.cta_register_bytes(nothing) == 4 * 32 * 255 * 4
+    @test Ext.cta_register_bytes(4) == Ext.cta_register_bytes(nothing)
+    @test Ext.cta_register_bytes(8) == 2 * Ext.cta_register_bytes(nothing)
+
+    target = T.CUDATarget(T.cuTileGenerator(); precision = :tf32)
+    a = Float32.(data(256, 256; scale = 0.1))
+    b = Float32.(data(256, 256; scale = 0.2))
+    p = C.plan(C.lower(trace((x, y) -> x * y, a, b)))
+    g = only(g for g in p.groups if g.kind isa C.ReductionKind)
+    gv = C.group_view(p, g)
+    d = C.Decider(target, p.graph; measure = :none)
+    bufs = C.buffers!(d, p, g)
+    M, N, K, _ = Ext.product_axes(gv)
+    tiling = [Ext.TileAxis(M, 256, 1, false), Ext.TileAxis(K, 256, 1, true), Ext.TileAxis(N, 256, 1, false)]
+
+    # Static pre-build budget scales with worker warps: 128×128×64 TF32 GEMM
+    # (64 KB accumulator + 64 KB sweep loads = 128 KB) exceeds 4-warp budget
+    # (127.5 KB) and fits 8-warp budget (255 KB).
+    cl_w4 = Ext.product_claim(gv, tiling, 128, 128, 64, 1, :tf32; options = Ext.ProductOptions(nothing, false, 0))
+    cl_w8 = Ext.product_claim(gv, tiling, 128, 128, 64, 1, :tf32; options = Ext.ProductOptions(8, false, 0))
+    cl_bigger_w4 = Ext.product_claim(gv, tiling, 128, 128, 128, 1, :tf32; options = Ext.ProductOptions(nothing, false, 0))
+    @test Ext.stat_lanes(Ext.Context(gv, cl_w4.schedule), only(gv.reductions)) == 128 * 128
+    @test !Ext.product_fits(Ext.Context(gv, cl_w4.schedule))
+    @test Ext.product_fits(Ext.Context(gv, cl_w8.schedule))
+
+    # Built-kernel spill query refuses 128×128×64 at 4 warps with SpillFallback
+    # (bytes > 0, carrying built fallback), while 8 warps builds with 0 spills.
+    C.forget_session!()
+    err = try
+        Ext.build_claim(T.cuTileGenerator(), cl_w4, target, gv, bufs, nothing)
+        nothing
+    catch e
+        e
+    end
+    @test err isa C.Implement.SpillFallback && err.bytes > 0 && err.built !== nothing
+
+    # Strictly larger tile (128×128×128 at 4 warps) is ruled out immediately
+    # without compiling a kernel, while 8 warps is not ruled out and succeeds.
+    counts_before = C.cache_counts()
+    err_big = try
+        Ext.build_claim(T.cuTileGenerator(), cl_bigger_w4, target, gv, bufs, nothing)
+        nothing
+    catch e
+        e
+    end
+    @test err_big isa C.Implement.SpillFallback && err_big.bytes == 0 && err_big.built === nothing
+    @test C.cache_counts() == counts_before
+
+    run8, _ = Ext.build_claim(T.cuTileGenerator(), cl_w8, target, gv, bufs, nothing)
+    @test all(l -> Ext.local_bytes(l.fun) == 0, run8.launches)
+
+    # Explicit TEMPEST_PRODUCT_TILE override bypasses spill refusal.
+    run_override, _ = withenv("TEMPEST_PRODUCT_TILE" => "128,128,64") do
+        Ext.build_claim(T.cuTileGenerator(), cl_w4, target, gv, bufs, nothing)
+    end
+    @test run_override isa Ext.TileRun
+
+    # End-to-end prepare on TF32 GEMM avoids spilling tiles and runs with 0 local bytes.
+    ex = prepare(trace((x, y) -> x * y, a, b), CuArray(a), CuArray(b); target, measure = :none)
+    @test isapprox(Array(only(C.leaves(outputs(execute!(ex))))), a * b; rtol = 1f-2)
+    @test all(l -> Ext.local_bytes(l.fun) == 0, only(ex.launches).launches)
+end
+
+@testset "non-product occupancy hint steps down to eliminate register spills" begin
+    Ext = Base.get_extension(Tempest, :cuTileExt)
+    # 128×1024 RMSNorm-style resident column reduction gets occupancy = 8 by
+    # default, which caps registers to 32/thread and spills unless stepped down.
+    x = Float32.(data(128, 1024; scale = 0.1))
+    w = Float32.(data(128; scale = 0.2))
+    rmsnorm(x, w) = x ./ sqrt.(sum(abs2, x; dims = 1) ./ Float32(size(x, 1)) .+ 1.0f-5) .* w
+    p = trace(rmsnorm, x, w)
+    ex = prepare(p, CuArray(x), CuArray(w); target = T.CUDATarget(T.cuTileGenerator()), measure = :none)
+    @test isapprox(Array(only(C.leaves(outputs(execute!(ex))))), rmsnorm(x, w); rtol = 1f-4)
+    for run in ex.launches
+        run isa Ext.TileRun || continue
+        @test all(l -> Ext.local_bytes(l.fun) == 0, run.launches)
+    end
+end

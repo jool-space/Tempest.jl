@@ -463,7 +463,7 @@ function standing(d::Decider, p::Plan, g::Group, os, view = claim_view(p, g))
             for c in from.variants
                 told = said(d.target, i, c, view)
                 v = choice(d, p, g, view, i, c, 1, told)
-                v.key in seen && continue
+                (v.key in seen || haskey(d.failed, v.key)) && continue
                 push!(seen, v.key)
                 margin = i isa Library && haskey(d.record, v.key) && haskey(d.record, best.key) ? 1 + d.rates.noise : estimate_error(d, i, work, told.work)
                 v.estimate * margin < best.estimate && ((best, work) = (v, told.work))
@@ -806,7 +806,7 @@ function choose(d::Decider, os)
     ranks = [k for (k, o) in enumerate(os) if haskey(d.record, o.key)]
     # The best estimate unmeasured among the first claims and the variants
     # that stand beside them (see `standing`).
-    1 in ranks || return (findfirst(o -> o.order <= 1, os), :estimated, nothing)
+    1 in ranks || return (something(findfirst(o -> o.order <= 1, os), 1), :estimated, nothing)
     times = [d.record[os[k].key] for k in ranks]
     k = argmin(times)
     k = times[k] < (1 - d.rates.noise) * times[1] ? k : 1
@@ -1106,18 +1106,28 @@ function build_group(d::Decider, p::Plan, g::Group, x, buffers, r::Resources)
         isempty(g.reductions) || error("a recurrence with sums riding its steps runs only a step at a time")
     end
     (x === nothing || x.choice.implementation === nothing) && return (floor_run(g.kind, d.target, p, g, buffers)..., x)
+    fallback = nothing
     for o in [x.choice; filter(!=(x.choice), x.options)]
         o.implementation === nothing && break
         built = try
             build_choice(d.target, p, g, o, buffers, r)
         catch err
             err isa InterruptException && rethrow()
+            if err isa Implement.SpillFallback && err.built !== nothing &&
+                    (fallback === nothing || (close_call(o.estimate, fallback[2].estimate) && err.bytes < fallback[1]))
+                fallback = (err.bytes, o, err.built)
+            end
             fail!(d, p, g, o, err)
             @warn "a claim failed to build; the next option runs the kernel, and the program is planned again without it" implementation = label(o.implementation) claim = o.claim exception = err maxlog = 1 _id = Symbol(o.key)
             nothing
         end
         built === nothing && continue
         return (built..., o === x.choice ? x : Decision(o, x.options, :instead, nothing, failures(d, p, g)))
+    end
+    if fallback !== nothing
+        _, o, built = fallback
+        delete!(d.failed, o.key)
+        return (built..., o === x.choice ? x : Decision(o, x.options, :estimated, nothing, failures(d, p, g)))
     end
     floor = choice(d, p, g, group_view(p, g), nothing, nothing)
     (floor_run(g.kind, d.target, p, g, buffers)..., Decision(floor, x.options, :instead, nothing, failures(d, p, g)))

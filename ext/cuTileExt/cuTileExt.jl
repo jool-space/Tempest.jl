@@ -665,14 +665,10 @@ function gathered_run_bytes(c, t::Load)
     Float64(lanes * sizeof(c.g.values[t.value].eltype))
 end
 
-# What a block holds of a step, the toolchain's: tileiras holds a step's
-# tiles in registers, and past this they spill. A matrix-vector product
-# stepping tiles of 128 KB of a BFloat16 matrix took 1.7 to 8 times as long
-# as its best, on GB10 and on the RTX 6000 Ada alike (where its blocks fill
-# the device), of a Float32 one 1.2 to 1.4 times, and 2 to 4 at 256 KB,
-# where tiles of 64 KB or less ran within 1.1 of it; no best tile on either
-# device held more. A constant of the generator, as the threads of its blocks are,
-# until the built kernel can be asked what it spills.
+# Pre-build filter for what a block holds of a streamed sweep's step loads:
+# half of a default 4-warp CTA's register file (~128 KB), leaving room for the
+# sweep's accumulators. Past this, tileiras spills; built kernels are also
+# checked directly via `local_bytes` in `launch_kernels`.
 const HELD_BYTES = 65536
 
 key_atoms(g::GroupView) = [a for r in g.reductions if g.values[r].keyed for e in g.placement[r] for a in indirect_atoms(e)]
