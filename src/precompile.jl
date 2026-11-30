@@ -68,6 +68,7 @@ function programs_prepared()
         (x -> sum(abs2, exp.(cumsum(x; dims = 1)) .- accumulate(max, x; dims = 2)), (x,)),
         (x -> (y = copy(x); y[2:3, :] .= 0; sum(abs2, vcat(y, x))), (x,)),
         ((u, w, xs) -> sum(abs2, recurrent(u, w, xs)), (sample(4, 4), sample(4, 6), sample(6, 2, 5))),
+        ((e, w, idx) -> sum(abs2, w * e[:, idx]), (sample(8, 16), sample(4, 8), Int32[1, 3, 2, 1, 4, 2])),
     ]
     for (f, args) in losses
         p = Compiler.trace(f, args...)

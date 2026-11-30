@@ -65,3 +65,19 @@ end
     @test all(d -> d === nothing || isempty(d.failed), ex.decisions)
     @test isapprox(Array(only(C.leaves(outputs(execute!(ex)))))[], interpret(p, x); rtol = 1.0e-4)
 end
+
+@testset "core Tile IR scalar primitives skip trial compilation" begin
+    X = Base.get_extension(Tempest, :cuTileExt)
+    x = single(data(256, 64)) ./ 4
+    C.forget_session!()
+    # Core primitives (`+`, `*`, `exp`, `sqrt`, `<=`, `ifelse`, `/`) bypass `LOWERED` trials.
+    p_core = trace(x -> sum(ifelse.(x .<= 0.0f0, exp.(x) .+ 1.0f0, sqrt.(abs2.(x) .+ 1.0f0) ./ 2.0f0)), x)
+    ex_core = prepare(p_core, CuArray(x))
+    @test length(X.LOWERED) == 0
+    @test isapprox(Array(only(C.leaves(outputs(execute!(ex_core)))))[], interpret(p_core, x); rtol = 1.0e-4)
+    # Transcendentals like `tanh` and unsupported functions like `exp10` still go through `LOWERED`.
+    p_tanh = trace(x -> sum(tanh.(x)), x)
+    ex_tanh = prepare(p_tanh, CuArray(x))
+    @test length(X.LOWERED) >= 1
+    @test isapprox(Array(only(C.leaves(outputs(execute!(ex_tanh)))))[], interpret(p_tanh, x); rtol = 1.0e-4)
+end

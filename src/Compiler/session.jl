@@ -193,18 +193,31 @@ end
 
 struct Absent end
 
-Base.get(t::SessionTable, key, default) = @lock t.lock get(answers(t), key, default)
-function Base.get!(t::SessionTable, key, x, asked::UInt)
+Base.@nospecializeinfer Base.get(t::SessionTable, @nospecialize(key), @nospecialize(default)) = @lock t.lock get(answers(t), key, default)
+Base.@nospecializeinfer function Base.get!(t::SessionTable, @nospecialize(key), @nospecialize(x), asked::UInt)
     @lock t.lock begin
         table = answers(t)
         t.session[] == asked ? get!(table, key, x) : x
     end
 end
 
-function Base.get!(f, t::SessionTable, key)
+Base.@nospecializeinfer function Base.get!(@nospecialize(f), t::SessionTable, @nospecialize(key))
     asked = session()
     found = get(t, key, Absent())
     found isa Absent ? get!(t, key, f(), asked) : found
+end
+
+"""
+    once!(f, t::SessionTable{K, Task}, key)
+
+Run `f()` once per `key` in the current session, spawning a task under `t`'s
+lock so concurrent callers wait on the same task instead of duplicating work.
+"""
+Base.@nospecializeinfer function once!(@nospecialize(f), t::SessionTable{K, Task}, @nospecialize(key)) where {K}
+    task = @lock t.lock get!(answers(t), key) do
+        Threads.@spawn f()
+    end
+    fetch_result(task)
 end
 
 Base.empty!(t::SessionTable) = (@lock t.lock empty!(answers(t)); t)

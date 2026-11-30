@@ -20,26 +20,26 @@ function Tempest.Compiler.on_device(f, ::CUDATarget, device::Int)
     state !== nothing && CUDACore.deviceid(state.device) == device && return f()
     CUDACore.device!(f, device)
 end
-Tempest.Compiler.allocate(::CUDATarget, T, n) = CuArray{T}(undef, n)
+Base.@nospecializeinfer Tempest.Compiler.allocate(::CUDATarget, @nospecialize(T), n) = CuArray{T}(undef, n)
 # A copy of `x` on the device, filled rather than constructed from `x`:
 # CuArray's constructor from an array dispatches among every package's
 # constructor methods, so code that reached it, the cover entire, was compiled
 # again in each session where cuBLAS added its own (a Diagonal's).
-Tempest.Compiler.upload(::CUDATarget, x) = copyto!(CuArray{eltype(x)}(undef, size(x)), x)
-Tempest.Compiler.bindable(::CUDATarget, x) = x isa CuArray
+Base.@nospecializeinfer Tempest.Compiler.upload(::CUDATarget, @nospecialize(x)) = copyto!(CuArray{eltype(x)}(undef, size(x)), x)
+Base.@nospecializeinfer Tempest.Compiler.bindable(::CUDATarget, @nospecialize(x)) = x isa CuArray
 # An array on the host other than an `Array`, a stepped view of one say,
 # which the device's copy cannot read or write in one piece, goes to or
 # from a buffer through an `Array`.
-Tempest.Compiler.upload!(::CUDATarget, buffer, x) =
+Base.@nospecializeinfer Tempest.Compiler.upload!(::CUDATarget, @nospecialize(buffer), @nospecialize(x)) =
     x isa Union{Array, CUDACore.AnyCuArray} ? copyto!(buffer, x) : copyto!(buffer, Array(x))
-Tempest.Compiler.download!(::CUDATarget, x, buffer) =
+Base.@nospecializeinfer Tempest.Compiler.download!(::CUDATarget, @nospecialize(x), @nospecialize(buffer)) =
     x isa Union{Array, CUDACore.AnyCuArray} ? copyto!(x, buffer) : copyto!(x, Array(buffer))
 
 # cuTile compiles a kernel for the alignment of each address it was built on,
 # up to 128 bytes, which every allocation has.
 const ALIGNMENT = 128
 
-Tempest.Compiler.pointable(::CUDATarget, x, at) = x isa CuArray{<:Any, <:Any, CUDACore.DeviceMemory} && at % ALIGNMENT == 0
+Base.@nospecializeinfer Tempest.Compiler.pointable(::CUDATarget, @nospecialize(x), at) = x isa CuArray{<:Any, <:Any, CUDACore.DeviceMemory} && at % ALIGNMENT == 0
 
 function Tempest.Compiler.task_state(::CUDATarget)
     CUDACore.task_local_state() === nothing && return () -> nothing
@@ -611,7 +611,7 @@ end
 # The alignment of an address, in powers of two up to 4096 bytes.
 alignment(address) = min(trailing_zeros(address), 12)
 
-function Tempest.Compiler.retarget!(target::CUDATarget, g::Graph, steps, moves, repoint)
+Base.@nospecializeinfer function Tempest.Compiler.retarget!(target::CUDATarget, g::Graph, steps, moves, @nospecialize(repoint))
     key = first(steps)
     copies(g.nodes[key]) && (repoint(); foreach(step -> foreach(n -> move_copy!(g, n, moves), g.nodes[step]), steps); return true)
     key in g.recorded && (repoint(); return record_alone!(target, g, steps))
@@ -667,7 +667,7 @@ end
 # differ between the graph and a recording alone, stays as the graph has it.
 # A launch with other words changed is recorded alone at each move from then
 # on. Its kernels and other nodes must be as they were.
-function learn!(target, g::Graph, steps, moves, repoint)
+Base.@nospecializeinfer function learn!(target, g::Graph, steps, moves, @nospecialize(repoint))
     key = first(steps)
     old, (before,) = steps_recorded(target, g.steps[key:key])
     repoint()
@@ -1108,6 +1108,37 @@ end
 using PrecompileTools: PrecompileTools
 if !isdefined(PrecompileTools, :workload_enabled) || PrecompileTools.workload_enabled(Tempest)
     Tempest.Compiler.precompile_calls(CUDATarget)
+    precompile(Tuple{typeof(Tempest.Compiler.allocate), CUDATarget, Any, Int})
+    precompile(Tuple{typeof(Tempest.Compiler.upload), CUDATarget, Any})
+    precompile(Tuple{typeof(Tempest.Compiler.upload!), CUDATarget, Any, Any})
+    precompile(Tuple{typeof(Tempest.Compiler.download!), CUDATarget, Any, Any})
+    precompile(Tuple{typeof(Tempest.Compiler.bindable), CUDATarget, Any})
+    precompile(Tuple{typeof(Tempest.Compiler.pointable), CUDATarget, Any, UInt})
+    MovesVec = Vector{@NamedTuple{value::Int, from::UInt, to::UInt, bytes::UInt}}
+    precompile(Tuple{typeof(Tempest.Compiler.retarget!), CUDATarget, Graph, Vector{Int}, MovesVec, Any})
+    precompile(Tuple{typeof(learn!), CUDATarget, Graph, Vector{Int}, MovesVec, Any})
+    precompile(Tuple{typeof(patch!), Graph, Int, Int, MovesVec})
+    precompile(Tuple{typeof(record_alone!), CUDATarget, Graph, Vector{Int}})
+    U8Slot = SubArray{UInt8, 1, CuArray{UInt8, 1, CUDACore.DeviceMemory}, Tuple{UnitRange{Int}}, true}
+    for T in (Float32, Float16, Int32, Int64, UInt8, Ptr{Cvoid})
+        V = CuArray{T, 1, CUDACore.DeviceMemory}
+        precompile(Tuple{Type{CuArray{T}}, UndefInitializer, Int})
+        precompile(Tuple{Type{V}, UndefInitializer, Int})
+        precompile(Tuple{typeof(copyto!), V, V})
+        precompile(Tuple{typeof(copyto!), V, Vector{T}})
+        precompile(Tuple{typeof(copyto!), Vector{T}, V})
+        precompile(Tuple{typeof(reinterpret), Type{T}, U8Slot})
+        for N in (1, 2, 3, 4)
+            A = CuArray{T, N, CUDACore.DeviceMemory}
+            precompile(Tuple{typeof(vec), A})
+            precompile(Tuple{typeof(CUDACore.device), A})
+            precompile(Tuple{typeof(Tempest.Compiler.device_of), A})
+        end
+    end
+    precompile(Tuple{typeof(reshape), CuArray{Float32, 1, CUDACore.DeviceMemory}, Tuple{}})
+    for N in (1, 2, 3, 4)
+        precompile(Tuple{typeof(reshape), CuArray{Float32, 1, CUDACore.DeviceMemory}, NTuple{N, Int}})
+    end
 end
 
 end

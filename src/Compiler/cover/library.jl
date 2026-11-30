@@ -41,7 +41,7 @@ rewrite_policy(target) = permits_rewrites(target) ? (rounded_backward(target) ? 
 # its `rewrite_policy`), and planned with every fold recomputed where it can
 # be: its one group's view, and the values that are its inputs and its
 # outputs, in order; nothing when it is not one group that stores its outputs.
-function template_group(t::Template, rewrites::Symbol, types, extents)
+Base.@nospecializeinfer function template_group(t::Template, rewrites::Symbol, @nospecialize(types), @nospecialize(extents))
     args = map((axes, T) -> Shape{T, length(axes)}(map(a -> extents[a], axes)), Tuple(values(t.inputs)), types)
     graph = lower(trace(t.f, args...))
     rewrites === :none || (graph = rewrite(graph; rounded = rewrites === :rounded))
@@ -74,7 +74,17 @@ is_plain_variable(e::Affine) = length(e.terms) == 1 && e.terms[1].second == 1 &&
 # A template's group, traced: by the template, with its code's definitions
 # where no package's (see `definitions`).
 const TEMPLATE_GROUPS = SessionTable{Key, Any}()
+const TEMPLATE_IN_FLIGHT = SessionTable{Key, Task}()
 const PROBE_GROUPS = SessionTable{Tuple{UInt, Vector{String}, Symbol}, Any}()
+
+struct TemplateJob
+    t::Template
+    rewrites::Symbol
+    types::Any
+    extents::Any
+end
+
+(j::TemplateJob)() = template_group(j.t, j.rewrites, j.types, j.extents)
 
 # The matches of the preparation running, a table each preparation makes as
 # it is set up and holds, as it does its interned terms: matches are keyed by
@@ -93,12 +103,13 @@ function probe_group(t::Template, rewrites)
     get!(PROBE_GROUPS, key, cached_template_group(t, rewrites, ntuple(_ -> Float32, length(t.inputs)), probe_extents(t)), asked)
 end
 
-function cached_template_group(t::Template, rewrites, types, extents)
+Base.@nospecializeinfer function cached_template_group(t::Template, rewrites::Symbol, @nospecialize(types), @nospecialize(extents))
     key = Key((objectid(t), definitions((t,)), rewrites, types, extents))
-    asked = session()
     found = get(TEMPLATE_GROUPS, key, missing)
     found === missing || return found
-    get!(TEMPLATE_GROUPS, key, template_group(t, rewrites, types, extents), asked)
+    asked = session()
+    res = once!(TemplateJob(t, rewrites, types, extents), TEMPLATE_IN_FLIGHT, key)
+    get!(TEMPLATE_GROUPS, key, res, asked)
 end
 
 # What the terms of a template's group (`a`) and a group (`b`) unify to: the
@@ -490,7 +501,7 @@ same_binding(a::Binding, b::Binding) =
 # several folds each of which computes a template alone, alike but for where
 # their arrays start, their bindings, when the library supports them as one.
 function Implement.claims(l::Library, target, g)
-    found = Any[b for b in bindings(l, target, g) if supports(l, target, b)]
+    found = Any[b for b in bindings(l, target, g) if Base.invokelatest(supports, l, target, b)::Bool]
     isempty(found) || return found
     bs = instances(l, target, g)
     bs === nothing ? found : Any[bs]
@@ -507,7 +518,7 @@ function instances(l::Library, target, g)
         isempty(b) && return nothing
         push!(bs, first(b))
     end
-    allequal(map(layout_key, bs)) && supports(l, target, bs) ? bs : nothing
+    allequal(map(layout_key, bs)) && Base.invokelatest(supports, l, target, bs)::Bool ? bs : nothing
 end
 
 # Fold `m` of a group as a group of its own over its own positions (see
@@ -524,13 +535,15 @@ function bindings(l::Library, target, g)
     found = Binding[]
     # A template's group is over one domain, each of its folds over all of it.
     all(r -> own_domain(g, r) == g.domain, g.reductions) || return found
-    for (k, t) in enumerate(templates(l, target))
+    for (k, raw) in enumerate(Base.invokelatest(templates, l, target))
+        t = raw::Template
         shape = probe_group(t, rewrite_policy(target))
         shape === nothing || shape.group.kind === g.kind && length(shape.group.reductions) == length(g.reductions) &&
             length(shape.group.outputs) == length(g.outputs) || continue
         valued = sort!(Tuple{Int, DataType, Tuple{Vararg{Int}}, Bool}[(v, x.eltype, x.dims, x.stored) for (v, x) in g.values]; by = first)
-        key = Key((objectid(t), k, rewrite_policy(target), g.kind, g.domain, Tuple(members(g)),
-            Tuple(get(g.terms, m, nothing) for m in members(g)), Tuple(g.placement[m] for m in members(g)), Tuple(valued)))
+        ms = members(g)
+        key = Key(Any[objectid(t), k, rewrite_policy(target), g.kind, g.domain, ms,
+            Any[get(g.terms, m, nothing) for m in ms], Any[g.placement[m] for m in ms], valued])
         matches = MATCHES[]
         bs = matches === nothing ? missing : @lock MATCHES_LOCK get(matches, key, missing)
         if bs === missing
@@ -545,7 +558,7 @@ end
 # A library recomputes folds where it reads them when a template's group does,
 # as attention's recomputes its scores: the cover then proposes recomputing
 # the folds of a plan, for the library to claim the groups that form.
-Implement.recomputes_folds(l::Library, target) = any(templates(l, target)) do t
+Base.@nospecializeinfer Implement.recomputes_folds(@nospecialize(l::Library), target) = any(Base.invokelatest(templates, l, target)) do t
     tg = probe_group(t, rewrite_policy(target))
     tg !== nothing && !isempty(recomputed_in(tg.group))
 end
@@ -572,7 +585,8 @@ binding_name(l, b::Binding) = string(nameof(typeof(l)), " ", b.template, " ",
     join((string(n, " ", s.eltype, " +", s.offset, " ", s.strides) for (n, s) in pairs(b.arrays)), ", "))
 binding_name(l, bs::Vector{Binding}) = string(binding_name(l, first(bs)), " ×", length(bs))
 
-Implement.build_claim(l::Library, claim, target, g, buffers, resources) = build(l, target, with_buffers(claim, buffers), resources)
+Base.@nospecializeinfer Implement.build_claim(@nospecialize(l::Library), claim, target, g, buffers, resources) =
+    Base.invokelatest(build, l, target, with_buffers(claim, buffers), resources)
 with_buffers(b::Binding, buffers) =
     Binding(b.template, b.extents, map(s -> Strided(s.eltype, s.offset, s.size, s.strides, buffers[s.value], s.value), b.arrays))
 with_buffers(bs::Vector{Binding}, buffers) = [with_buffers(b, buffers) for b in bs]
@@ -594,7 +608,8 @@ remap_binding(bs::Vector{Binding}, order) = [remap_binding(b, order) for b in bs
 # it supports them as one.
 function Implement.candidates(l::Library, target, p::Plan, groups)
     folds = Any[]
-    for t in templates(l, target)
+    for raw in Base.invokelatest(templates, l, target)
+        t = raw::Template
         tg = probe_group(t, rewrite_policy(target))
         (tg === nothing || members(tg.group) != tg.group.reductions || length(tg.group.reductions) != 1) && continue
         r = only(tg.group.reductions)
@@ -647,7 +662,7 @@ function Implement.candidates(l::Library, target, p::Plan, groups)
         end
         isempty(classes) && continue
         class = argmax(length, values(classes))
-        length(class) > 1 && supports(l, target, last.(class)) && propose!([sort(first.(class))], Int[])
+        length(class) > 1 && Base.invokelatest(supports, l, target, last.(class))::Bool && propose!([sort(first.(class))], Int[])
     end
     found
 end

@@ -63,10 +63,10 @@ function repoint!(c::Copy, value, buffer)
     c
 end
 
-mutable struct Executable{T <: Target}
+mutable struct Executable
     program::Program
     plan::Plan
-    target::T
+    target::Target
     storage::Storage
     slots::Vector{Any}
     # Per value, its storage, but for a value over an argument's: that is
@@ -727,7 +727,7 @@ julia> outputs(execute!(ex))
  8.0
 ```
 """
-function bind!(ex::Executable, @nospecialize(inputs...))
+Base.@nospecializeinfer function bind!(ex::Executable, @nospecialize(inputs...))
     taken!(ex)
     refuse_devices(ex.target, inputs, input_paths)
     bind_leaves!(ex, leaves(ex.program.input_structure), leaves(inputs), () -> input_paths(inputs))
@@ -776,7 +776,7 @@ writes back a call's arguments and returns its results each on its own
 device, entering each device once, in the order their items first come,
 and each one's items in order. A call on one device enters it once.
 """
-function on_each_device(f, device, target::Target, items)
+Base.@nospecializeinfer function on_each_device(@nospecialize(f), @nospecialize(device), target::Target, items)
     isempty(items) && return nothing
     home = device(first(items))
     if all(x -> device(x) == home, items)
@@ -826,7 +826,7 @@ again is the caller's array only once the caller brings the same array twice
 in a row. The executable holds the arrays it reads and writes until it is
 bound again.
 """
-point!(ex::Executable, @nospecialize(inputs...)) = point_each!(ex, bound(ex, inputs))
+Base.@nospecializeinfer point!(ex::Executable, @nospecialize(inputs...)) = point_each!(ex, bound(ex, inputs))
 
 """
 A call's arrays, one per argument of a program, each with where it lives:
@@ -1084,7 +1084,7 @@ end
 # at. The results over the storage are over `x`. One body whatever the
 # array's type, as `point_leaf!`, which calls it, so that the first binding
 # compiles what the first move runs.
-function point_at!(ex::Executable, k, @nospecialize(x), moves::Moves)
+Base.@nospecializeinfer function point_at!(ex::Executable, k::Int, @nospecialize(x), moves::Moves)
     uses = ex.pointable[k]
     uses === nothing && return
     to = address_of(x)
@@ -1111,7 +1111,12 @@ outputs_over(program, results) = rebuild(k -> k isa Int ? results[k] : constant_
 # in several segments, an execution over several devices repeated, is
 # recorded again in each. An argument whose segment was recorded again
 # waits from then on to be brought twice in a row.
-function retarget!(ex::Executable, moves::Moves)
+retarget!(ex::Executable, moves::Moves) = retarget_on!(ex.target, ex, moves)
+
+# Specialized on `target` so the first binding (even with `isempty(moves)`)
+# statically infers the target's `retarget!` and its helpers (e.g. CUDAExt's
+# `learn!`, `patch!`, `record_alone!`) on every Julia version.
+function retarget_on!(target::Target, ex::Executable, moves::Moves)
     isempty(moves) && return ex
     sort!(moves; by = first)
     r = ex.captured
@@ -1129,13 +1134,13 @@ function retarget!(ex::Executable, moves::Moves)
         # their buffers' addresses.
         pointed = Ref(false)
         point_step() = foreach(m -> repoint!(ex.steps[i].run, m[3].value, m[4]), mine)
-        repoint() = pointed[] || (on_device(point_step, ex.target, ex.steps[i].device); pointed[] = true)
+        repoint() = pointed[] || (on_device(point_step, target, ex.steps[i].device); pointed[] = true)
         if r !== nothing
             at = recorded_steps(ex, i)
             held = unique(first(r.at[j]) for j in at)
             segment = r.segments[first(held)]
-            changed = length(held) == 1 && on_stream(ex.target, segment.stream) do
-                retarget!(ex.target, segment.graph, [last(r.at[j]) for j in at], [m[3] for m in mine], repoint)
+            changed = length(held) == 1 && on_stream(target, segment.stream) do
+                retarget!(target, segment.graph, [last(r.at[j]) for j in at], [m[3] for m in mine], repoint)
             end
             if !changed
                 foreach(m -> ex.settles[m[2]] = true, mine)
@@ -1145,7 +1150,7 @@ function retarget!(ex::Executable, moves::Moves)
         repoint()
         start = stop + 1
     end
-    foreach(k -> recapture_segment!(ex.target, r, r.segments[k], ex.steps), sort!(collect(stale)))
+    foreach(k -> recapture_segment!(target, r, r.segments[k], ex.steps), sort!(collect(stale)))
     ex
 end
 

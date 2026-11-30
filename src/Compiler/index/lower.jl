@@ -593,7 +593,7 @@ none(T, dims) = ConstantArray(Array{T}(undef, dims))
 # constant (truncating ones where the dividend is never negative), and
 # conversions between integer types, as long as the result stays within its
 # type.
-function index_arithmetic(f, inputs, input_dims, n, d)
+Base.@nospecializeinfer function index_arithmetic(@nospecialize(f), @nospecialize(inputs), @nospecialize(input_dims), n::Node, d::Domain)
     n.eltype <: Integer && any(a -> a isa IndexAccess, inputs) || return nothing
     all(a -> a isa IndexAccess || a isa LiteralAccess && a.value isa Integer, inputs) || return nothing
     es = map((a, dims) -> a isa LiteralAccess ? constant(Int(a.value)) : substitute(a.expr, broadcast_index(dims), d), inputs, input_dims)
@@ -960,7 +960,7 @@ function lower(p::Program)
     # constant, whatever would compute it, and a fold over no elements is what
     # it starts from: so nothing computed ranges over an axis of extent zero,
     # and no kernel is asked for one.
-    function value!(definition, dims, T; scalar = false)
+    Base.@nospecializeinfer function value!(@nospecialize(definition), @nospecialize(dims), @nospecialize(T); scalar::Bool = false)
         0 in dims && !(definition isa Union{Input, ConstantArray}) && (definition = none(T, dims))
         begun = started(values, definition, dims, T)
         begun === nothing || return begun
