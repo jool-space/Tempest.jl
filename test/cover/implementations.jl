@@ -369,3 +369,48 @@ end
         @test c.how === :measured && !C.cheaper(c)
     end
 end
+
+# A variant expands further only when it improves on the option that introduced
+# it beyond the noise, avoiding multi-stage walks across tied options.
+struct ChainVariant <: C.Implementation end
+C.claims(::ChainVariant, ::T.CPUTarget, g) = g.kind === :pointwise ? [:base] : []
+C.variants(::ChainVariant, ::T.CPUTarget, g, claim) =
+    claim === :base ? [:tied, :faster] :
+    claim === :tied ? [:from_tied] :
+    claim === :faster ? [:from_faster] : []
+C.estimate(::ChainVariant, claim, target, g) = [C.Work(0.0)]
+C.build_claim(::ChainVariant, claim, target, g, buffers, _) = g.reference(target, buffers)
+
+@testset "variant growth stops when a hop does not beat its parent" begin
+    x = data(8, 8)
+    p = trace(x -> exp.(x) .+ 1, x)
+    target = T.CPUTarget(ChainVariant())
+    # `:tied` (99 μs) is within noise of `:base` (100 μs) and does not expand
+    # `:from_tied`; `:faster` (80 μs) beats `:base` beyond noise and expands
+    # `:from_faster`. Under `:all`, both expand.
+    function run_search(measure, times)
+        dir = mktempdir()
+        withenv("TEMPEST_CACHE" => dir) do
+            graph = C.rewrite(C.lower(p))
+            d = C.decider(target, true, graph, measure, C.rates(target), C.known_rates(target, :none), nothing,
+                C.Noted(Dict{String, Float64}()), nothing, Union{Nothing, Int}[C.home_device(target)];
+                timer = (_, _) -> 1.0)
+            plan = C.generator_plan(d)
+            g = only(plan.groups)
+            for (claim, sec) in times
+                d.record[C.choice_key(d, plan, g, ChainVariant(), claim)] = sec
+            end
+            C.search!(d, plan)
+            Set(o.claim for o in C.options!(d, plan, g) if o.implementation !== nothing)
+        end
+    end
+    # Case 1: neither variant improves beyond noise (100 -> 99, 101) — stops after stage 2.
+    plateau = run_search(:close, (:base => 100e-6, :tied => 99e-6, :faster => 101e-6))
+    @test plateau == Set([:base, :tied, :faster])
+    # Case 2: `:faster` beats `:base` beyond noise (100 -> 80) — expands `:from_faster` alone.
+    improved = run_search(:close, (:base => 100e-6, :tied => 99e-6, :faster => 80e-6, :from_faster => 75e-6))
+    @test :from_faster in improved && !(:from_tied in improved)
+    # Case 3: under `:all`, both variants expand regardless of plateau.
+    all_opts = run_search(:all, (:base => 100e-6, :tied => 99e-6, :faster => 101e-6, :from_tied => 99e-6, :from_faster => 101e-6))
+    @test :from_tied in all_opts && :from_faster in all_opts
+end

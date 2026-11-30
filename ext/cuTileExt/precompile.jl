@@ -110,7 +110,7 @@ if !isdefined(PrecompileTools, :workload_enabled) || PrecompileTools.workload_en
                         # In the world the kernel was defined in, as its
                         # dependencies name it.
                         Base.invokelatest(f, Tuple{map(Core.Typeof, arrays)...}) do f, tt
-                            job = tile_job(f, tt, k.occupancy, alias_groups(arrays), WORKLOAD_ARCH)
+                            job = tile_job(f, tt, k.occupancy, k.workers, alias_groups(arrays), WORKLOAD_ARCH)
                             ct.invoke_frozen(ct.emit_tile, job)
                             # Dependencies that do not hold as stored just
                             # after the kernel compiled would have a session
