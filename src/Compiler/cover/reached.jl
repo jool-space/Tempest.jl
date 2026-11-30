@@ -35,6 +35,21 @@
 
 const REACHED_SCHEMA = 3
 const REACHED_MAGIC = "Tempest decisions\n"
+# The decisions store shares the kernel store's capacity bound
+# (`JULIA_OBJCACHE_CAPACITY`, 512 MiB on 64-bit, 32 MiB on 32-bit), evicting
+# least recently read entries when writes push the directory over it.
+const DEFAULT_DECISIONS_CAPACITY = Sys.WORD_SIZE == 64 ? (512 << 20) : (32 << 20)
+
+function decisions_capacity()
+    setting = get(ENV, "JULIA_OBJCACHE_CAPACITY", "")
+    isempty(setting) && return DEFAULT_DECISIONS_CAPACITY
+    value = tryparse(UInt64, setting)
+    if value === nothing || value == 0 || value > typemax(Int) ÷ 2
+        @warn "decisions: invalid value for JULIA_OBJCACHE_CAPACITY: $setting"
+        return DEFAULT_DECISIONS_CAPACITY
+    end
+    Int(value)
+end
 
 """
 What a preparation's cover reached, as data a preparation of the same
@@ -165,10 +180,29 @@ reached_path(key) = joinpath(tuning_directory(), "decisions", key)
 
 The decisions kept under `key`, or nothing: none kept, or a file that is not
 a whole one of this schema under this key, as one cut short or another's.
+Reading a valid entry updates its modification time so least-recently-read
+eviction (`prune_decisions!`) keeps active entries.
 """
 function load_reached(key)
     path = reached_path(key)
     isfile(path) ? read_reached(path, key) : nothing
+end
+
+# Record when a decisions file was last read via its mtime, without `O_CREAT`
+# so an entry evicted concurrently is never recreated empty, and ignoring
+# errors (e.g. concurrent removal or a read-only cache).
+function touch_reached(path)
+    try
+        f = Base.Filesystem.open(path, Base.Filesystem.JL_O_WRONLY)
+        try
+            Base.Filesystem.touch(f)
+        finally
+            close(f)
+        end
+    catch err
+        err isa InterruptException && rethrow()
+    end
+    nothing
 end
 
 function read_reached(path, key)
@@ -180,21 +214,70 @@ function read_reached(path, key)
         err isa InterruptException && rethrow()
         nothing
     end
-    r isa Reached && r.key == key ? r : nothing
+    if r isa Reached && r.key == key
+        touch_reached(path)
+        return r
+    end
+    nothing
 end
 
 """
-    store_reached(r)
+    prune_decisions!(dir; capacity = decisions_capacity(), keep = nothing) -> Int
+
+Remove the least recently read decisions files in `dir` until their total size
+is at most `capacity` bytes, skipping in-flight `.part` files and `keep` (the
+basename just written). Returns the number of files removed.
+"""
+function prune_decisions!(dir::AbstractString; capacity::Integer = decisions_capacity(), keep::Union{Nothing, AbstractString} = nothing)
+    isdir(dir) || return 0
+    entries = Tuple{Float64, String, String, Int64}[]
+    total = Int64(0)
+    for name in readdir(dir)
+        endswith(name, ".part") && continue
+        path = joinpath(dir, name)
+        st = try
+            lstat(path)
+        catch err
+            err isa InterruptException && rethrow()
+            continue
+        end
+        isfile(st) || continue
+        sz = Int64(st.size)
+        total += sz
+        push!(entries, (Float64(st.mtime), name, path, sz))
+    end
+    total <= capacity && return 0
+    sort!(entries; by = e -> (e[1], e[2]))
+    removed = 0
+    for (_, name, path, sz) in entries
+        total <= capacity && break
+        keep !== nothing && name == keep && continue
+        try
+            rm(path; force = true)
+            total -= sz
+            removed += 1
+        catch err
+            err isa InterruptException && rethrow()
+        end
+    end
+    removed
+end
+
+"""
+    store_reached(r; capacity = decisions_capacity())
 
 Keep decisions under their key: written apart and renamed into place, so
 that a preparation reading them, in this process or another, finds a whole
 file or none, and of two writing at once the last stands. A claim that
-cannot be written out keeps nothing.
+cannot be written out keeps nothing. After writing, the decisions directory is
+trimmed to `capacity` bytes by removing the least recently read entries.
 """
-function store_reached(r::Reached)
+function store_reached(r::Reached; capacity::Integer = decisions_capacity())
     path = reached_path(r.key)
-    mkpath(dirname(path))
+    dir = dirname(path)
+    mkpath(dir)
     part = string(path, ".", getpid(), ".", objectid(r), ".part")
+    written = false
     try
         open(part, "w") do io
             write(io, REACHED_MAGIC)
@@ -202,10 +285,19 @@ function store_reached(r::Reached)
             serialize(io, r)
         end
         Base.Filesystem.rename(part, path)
+        written = true
     catch err
         err isa InterruptException && rethrow()
         rm(part; force = true)
         @debug "decisions not kept" exception = err
+    end
+    if written
+        try
+            prune_decisions!(dir; capacity, keep = basename(path))
+        catch err
+            err isa InterruptException && rethrow()
+            @debug "decisions not pruned" exception = err
+        end
     end
     nothing
 end

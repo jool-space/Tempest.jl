@@ -60,8 +60,10 @@ keeps the last one's; with the environment's `TEMPEST_SETTLE=false` it keeps
 the first's, which the next preparation reaches again.
 
 With `TEMPEST_REPLAY=false` a preparation neither replays decisions nor
-keeps its own: the cover reaches them every time. A fresh `TEMPEST_CACHE`
-holds no decisions, no record and no kernels.
+keeps its own: the cover reaches them every time. The `decisions` directory is
+bounded by `JULIA_OBJCACHE_CAPACITY` (512 MiB by default), evicting the least
+recently read entries when writes push it over the bound. A fresh
+`TEMPEST_CACHE` holds no decisions, no record and no kernels.
 
 ## A claim that fails to build
 
