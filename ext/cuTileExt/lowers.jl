@@ -183,7 +183,7 @@ Base.@nospecializeinfer function trial(@nospecialize(f), @nospecialize(kinds), @
     tt = Tuple{map(Core.Typeof, arrays)...}
     try
         # Trial arrays are 1 TiB apart and never alias (`()`).
-        compiled_binary(Tempest.Compiler.generated(source), tt, nothing, nothing, (), arch)
+        compiled_binary(Tempest.Compiler.GeneratedSource(source), tt, nothing, nothing, (), arch)
         true
     catch err
         err isa InterruptException && rethrow()

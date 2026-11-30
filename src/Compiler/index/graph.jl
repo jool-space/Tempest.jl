@@ -33,8 +33,8 @@ struct Input <: Definition
 end
 
 "A constant array the program needs at run time, such as the indices of a gather."
-struct ConstantArray{A} <: Definition
-    data::A
+struct ConstantArray <: Definition
+    data::Any
 end
 
 # A definition's function or fold is a field without a type parameter, as

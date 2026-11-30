@@ -422,7 +422,7 @@ end
 # weigh nothing. Then each sum adds its terms. In its plane, the fold's
 # weights and what lies in it are matrices (see `plane`), and the weights
 # are also a tile over the tiling for what reads them there.
-Base.@nospecializeinfer function sum_step!(k, st, c::Context, f, body, @nospecialize(sums), acc, scope, valid, indices, p)
+Base.@nospecializeinfer function sum_step!(k, st, c::Context, @nospecialize(f), @nospecialize(body), @nospecialize(sums), acc, scope, @nospecialize(valid), @nospecialize(indices), p)
     # Tiles that cover the swept axis exactly have no lanes past it.
     c.s.tiling[p].extent % c.s.tiling[p].tile == 0 && (valid = nothing)
     P = step_plane(c, f, body, p)
@@ -844,7 +844,7 @@ end
 # storage holds, with no launch before its elements. A fold a transposed
 # sweep adds into is in a workspace when it is not stored, and what reads it
 # is computed after the sweep, in the schedule's own orientation.
-function schedule_kernels(c::Context, workspaces; held = ())
+function schedule_kernels(c::Context, workspaces; held::Vector{Int} = Int[])
     plain, c = c, transposing(c)
     added = added_folds(c)
     foreach(r -> fold_spec!(c, r, workspaces), added)
@@ -965,7 +965,7 @@ function build_claim(::cuTileGenerator, claim::Claim, target, g::GroupView, buff
     if e === nothing
         workspaces = Dict{Any, Workspace}()
         kernels = schedule_kernels(c, workspaces; held)
-        e = get!(EMITTED, key, Emitted(kernels, workspaces, Any[Tempest.Compiler.generated(source(k)) for k in kernels], numbers), asked)
+        e = get!(EMITTED, key, Emitted(kernels, workspaces, Any[Tempest.Compiler.GeneratedSource(source(k)) for k in kernels], numbers), asked)
     end
     try
         launch_kernels(e, order, buffers, claim.schedule, target; check_spill)
@@ -990,14 +990,14 @@ function launch_kernels(e::Emitted, order, buffers, schedule, target; check_spil
         # Of whatever type each one's spec makes it (see `field_at`).
         arrays = Any[tile_array(spec.buffer isa Int ? buffers[value(spec.buffer)] : scratch[spec.buffer], spec) for spec in k.args]
         occupancy, workers = kernel_hints(k, schedule)
-        launch = tile_launch(f, arrays, k.grid; occupancy, workers)
+        launch = tile_launch(f, arrays, k.grid, occupancy, workers)
         spilled = check_spill ? local_bytes(launch.fun) : 0
         # A non-product schedule's heuristic occupancy hint (e.g. resident
         # occupancy 8 capping threads to 32 registers) can force spills;
         # step it down before refusing the schedule.
         while spilled > 0 && k.uses_occupancy && schedule.sketch !== :product && occupancy !== nothing
             occupancy = occupancy > 1 ? occupancy ÷ 2 : nothing
-            launch = tile_launch(f, arrays, k.grid; occupancy, workers)
+            launch = tile_launch(f, arrays, k.grid, occupancy, workers)
             spilled = local_bytes(launch.fun)
         end
         # Where each value's array starts among the parameters: after the

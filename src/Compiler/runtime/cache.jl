@@ -51,7 +51,7 @@ using SHA
 using Serialization
 using CompilerCaching: ObjCache
 
-public content_key, cached_kernel, store_kernel, store_failure, uncached_kernel, generated, dependencies, holds_as_stored, definitions
+public content_key, cached_kernel, store_kernel, store_failure, uncached_kernel, generated, GeneratedSource, dependencies, holds_as_stored, definitions
 
 "Kernels loaded from the cache and kernels compiled (or failed to), in this process since Tempest loaded."
 const CACHE_COUNTS = (loaded = Threads.Atomic{Int}(0), compiled = Threads.Atomic{Int}(0))
@@ -65,7 +65,7 @@ cache_counts() = (loaded = CACHE_COUNTS.loaded[], compiled = CACHE_COUNTS.compil
 # failed to compile.
 const KERNELS = "Tempest/kernel"
 const DEPENDENCIES = "Tempest/dependency"
-const KERNEL_SCHEMA = 5
+const KERNEL_SCHEMA = 6
 
 store_key(key) = ObjCache.keyhash(KERNEL_SCHEMA, key)
 
@@ -196,6 +196,18 @@ function generated(source::Expr, into::Module = Generated)
     f
 end
 
+"""
+    GeneratedSource(source::Expr)
+
+A generated kernel function's source expression, before `generated` defines it.
+In a `content_key` it writes identically to `generated(source)`, so a cache hit
+loads the compiled binary without calling `Core.eval` or advancing the world
+counter, and `generated` runs only on a cache miss.
+"""
+struct GeneratedSource
+    source::Expr
+end
+
 generated_source(T) = @lock GENERATED_LOCK get(GENERATED_SOURCES, T, nothing)
 
 """
@@ -207,16 +219,16 @@ identity, for a kernel stored with what its compilation used of that code
 (`dependencies`).
 """
 Base.@nospecializeinfer content_key(@nospecialize(parts...); checked::Bool = false) = _content_key(parts, checked)
-Base.@nospecializeinfer _content_key(@nospecialize(parts), checked::Bool) = bytes2hex(sha256(_canonical_text(parts, checked)))
+Base.@nospecializeinfer _content_key(@nospecialize(parts::Tuple), checked::Bool) = bytes2hex(sha256(_canonical_text(parts, checked)))
 
 "The content of `parts` written out, with the identities of the packages they name."
 Base.@nospecializeinfer canonical_text(@nospecialize(parts...); checked::Bool = false) = _canonical_text(parts, checked)
 
-Base.@nospecializeinfer function _canonical_text(@nospecialize(parts), checked::Bool)
+Base.@nospecializeinfer function _canonical_text(@nospecialize(parts::Tuple), checked::Bool)
     c = Canonical()
     print(c.io, "julia ", VERSION, " ", Base.GIT_VERSION_INFO.commit, " options ", compiler_options(), "\n")
-    for p in parts
-        canonical(c, p)
+    for i in 1:nfields(parts)
+        canonical(c, getfield(parts, i))
         print(c.io, "\n")
     end
     for m in sort!(collect(c.roots); by = string)
@@ -258,6 +270,7 @@ function canonical(c::Canonical, s::Symbol)
     print(c.io, ":#", get!(() -> length(c.gensyms) + 1, c.gensyms, s))
 end
 
+canonical(c::Canonical, g::GeneratedSource) = (print(c.io, "generated "); canonical(c, g.source))
 canonical(c::Canonical, ::LineNumberNode) = nothing
 canonical(c::Canonical, q::QuoteNode) = (print(c.io, "(quote "); canonical(c, q.value); print(c.io, ")"))
 canonical(c::Canonical, @nospecialize(x::Union{Number, Char, AbstractString, Nothing, Missing})) = print(c.io, typeof(x), "(", repr(x), ")")
@@ -401,7 +414,10 @@ Base.@nospecializeinfer function canonical_definition(c::Canonical, @nospecializ
         method = match.method
         print(c.io, " method ")
         canonical_type(c, method.sig)
-        foreach(s -> (print(c.io, "; "); canonical(c, s)), lowered_code(method))
+        for s in lowered_code(method)
+            print(c.io, "; ")
+            canonical(c, s)
+        end
     end
     print(c.io, "]")
 end
@@ -628,7 +644,10 @@ function specialized_types!(keep!, @nospecialize(T))
     if T isa Union
         foreach(S -> specialized_types!(keep!, S), Base.uniontypes(T))
     elseif T isa DataType
-        isstructtype(T) && !by_package(T.name, T.name.module) && keep!(:type, T.name.wrapper, type_text(T.name.wrapper))
+        # Singleton generated kernel functions have their source in the content key.
+        isstructtype(T) && !by_package(T.name, T.name.module) &&
+            !(generated_source(T) !== nothing && Base.issingletontype(T)) &&
+            keep!(:type, T.name.wrapper, type_text(T.name.wrapper))
         foreach(p -> p isa Type && specialized_types!(keep!, p), T.parameters)
     end
 end
@@ -950,7 +969,10 @@ end
 function method_text(m::Method)
     c = Canonical()
     canonical_type(c, m.sig)
-    foreach(s -> (print(c.io, "; "); canonical(c, s)), lowered_code(m))
+    for s in lowered_code(m)
+        print(c.io, "; ")
+        canonical(c, s)
+    end
     bytes2hex(sha256(take!(c.io)))
 end
 

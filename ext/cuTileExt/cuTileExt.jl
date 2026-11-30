@@ -1208,7 +1208,7 @@ function estimated(::cuTileGenerator, claim::Claim, target, g::GroupView)
     c = transposing(plain)
     g = c.g
     workspaces = Dict{Any, Workspace}()
-    kernels = schedule_kernels(plain, workspaces; held = [r for r in keyed_folds(c) if g.values[r].into isa Load])
+    kernels = schedule_kernels(plain, workspaces; held = Int[r for r in keyed_folds(c) if g.values[r].into isa Load])
     roots = [g.terms[m] for m in members(g) if haskey(g.terms, m)]
     # A fold whose mask skips steps of its sweep (`live_steps`) does its sums,
     # and the folds it recomputes, and loads what it reads along the sweep, in

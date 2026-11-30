@@ -15,10 +15,10 @@ Tempest.Compiler.device_of(@nospecialize(x::CUDACore.AnyCuArray)) = Tempest.Comp
 # ends. A task on the device already runs `f` as it is: switching costs a
 # call of the driver, 0.2 μs on GB10, and a compiled call enters at its
 # binding, its run and its results.
-function Tempest.Compiler.on_device(f, ::CUDATarget, device::Int)
+Base.@nospecializeinfer function Tempest.Compiler.on_device(@nospecialize(f), ::CUDATarget, device::Int)
     state = CUDACore.task_local_state()
     state !== nothing && CUDACore.deviceid(state.device) == device && return f()
-    CUDACore.device!(f, device)
+    CUDACore.device!(Tempest.Compiler.Thunk(f), device)
 end
 Base.@nospecializeinfer Tempest.Compiler.allocate(::CUDATarget, @nospecialize(T), n) = CuArray{T}(undef, n)
 # A copy of `x` on the device, filled rather than constructed from `x`:
@@ -315,7 +315,7 @@ function Tempest.Compiler.lane(target::CUDATarget, from::Int, to::Int, out::CUDA
     Lane(from, to, out, upload)
 end
 
-Tempest.Compiler.on_stream(f, target::CUDATarget, s::Own) = Tempest.Compiler.on_device(f, target, s.device)
+Base.@nospecializeinfer Tempest.Compiler.on_stream(@nospecialize(f), target::CUDATarget, s::Own) = Tempest.Compiler.on_device(f, target, s.device)
 
 """
 A task's stream as a use of an executable finds it (see
@@ -344,11 +344,9 @@ end
 
 # The task on the reader's device, and on each device the lane's stream the
 # task's, as a crossing's run takes them (see `Crossing`).
-function Tempest.Compiler.on_stream(f, target::CUDATarget, l::Lane)
+Base.@nospecializeinfer function Tempest.Compiler.on_stream(@nospecialize(f), target::CUDATarget, l::Lane)
     Tempest.Compiler.on_device(target, l.from) do
-        CUDACore.stream!(l.out) do
-            Tempest.Compiler.on_device(() -> CUDACore.stream!(f, l.upload), target, l.to)
-        end
+        CUDACore.stream!(Tempest.Compiler.Thunk(() -> Tempest.Compiler.on_device(() -> CUDACore.stream!(Tempest.Compiler.Thunk(f), l.upload), target, l.to)), l.out)
     end
 end
 
@@ -1108,6 +1106,16 @@ end
 using PrecompileTools: PrecompileTools
 if !isdefined(PrecompileTools, :workload_enabled) || PrecompileTools.workload_enabled(Tempest)
     Tempest.Compiler.precompile_calls(CUDATarget)
+    precompile(Tuple{typeof(Tempest.Compiler.on_device), Any, CUDATarget})
+    precompile(Tuple{typeof(Tempest.Compiler.on_device), Any, CUDATarget, Int})
+    precompile(Tuple{typeof(Tempest.Compiler.on_stream), Any, CUDATarget, Own})
+    precompile(Tuple{typeof(Tempest.Compiler.on_stream), Any, CUDATarget, Lane})
+    precompile(Tuple{typeof(CUDACore.device!), Tempest.Compiler.Thunk, Int})
+    precompile(Tuple{typeof(CUDACore.stream!), Tempest.Compiler.Thunk, CUDACore.CuStream})
+    precompile(Tuple{typeof(Tempest.Compiler.task_state), CUDATarget})
+    precompile(Tuple{typeof(Tempest.Compiler.task_stream), CUDATarget})
+    precompile(Tuple{typeof(Tempest.Compiler.taken), CUDATarget, Any})
+    precompile(Tuple{typeof(Tempest.Compiler.stream), CUDATarget, Int})
     precompile(Tuple{typeof(Tempest.Compiler.allocate), CUDATarget, Any, Int})
     precompile(Tuple{typeof(Tempest.Compiler.upload), CUDATarget, Any})
     precompile(Tuple{typeof(Tempest.Compiler.upload!), CUDATarget, Any, Any})
@@ -1120,6 +1128,7 @@ if !isdefined(PrecompileTools, :workload_enabled) || PrecompileTools.workload_en
     precompile(Tuple{typeof(patch!), Graph, Int, Int, MovesVec})
     precompile(Tuple{typeof(record_alone!), CUDATarget, Graph, Vector{Int}})
     U8Slot = SubArray{UInt8, 1, CuArray{UInt8, 1, CUDACore.DeviceMemory}, Tuple{UnitRange{Int}}, true}
+    precompile(Tuple{typeof(reinterpret), Type, U8Slot})
     for T in (Float32, Float16, Int32, Int64, UInt8, Ptr{Cvoid})
         V = CuArray{T, 1, CUDACore.DeviceMemory}
         precompile(Tuple{Type{CuArray{T}}, UndefInitializer, Int})

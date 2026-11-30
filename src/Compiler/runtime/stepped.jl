@@ -359,8 +359,8 @@ function plan_step(d::Decider, p::Plan, g::Group)
     bp, ds, reached = decided.plan, decided.decisions, decided.reached
     writes_in_place(x) = x !== nothing && all(o -> o.implementation === nothing || Base.invokelatest(in_place, o.implementation, o.claim), x.options)
     first_sum = length(s.leaves) - length(s.sums)
-    replaces = [bp.graph.results[length(s.stored) + j].value => first_sum + j for j in eachindex(s.sums)]
-    bp, order, st = storage(bp, replaces; in_place = k -> writes_in_place(ds[k]), seconds = k -> estimated(ds[k]))
+    replaces = Pair{Int, Int}[bp.graph.results[length(s.stored) + j].value => first_sum + j for j in eachindex(s.sums)]
+    bp, order, st = storage(bp, replaces, k -> writes_in_place(ds[k]), k -> estimated(ds[k]))
     ds = ds[order]
     VERIFYING[] && verify(bp, st; in_place = k -> writes_in_place(ds[k]))
     SteppedPlan(s, bd, bp, ds, st, values[c].dims[cd.axis], reached)

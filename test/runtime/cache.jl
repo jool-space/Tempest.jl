@@ -17,9 +17,15 @@ closure(s) = x -> s * x
     @test C.content_key(:(for $a in 1:2; f($a); end)) == C.content_key(:(for $b in 1:2; f($b); end))
     @test C.content_key(:(x + 1)) != C.content_key(:(x + 2))
     @test C.content_key(1.0f0) != C.content_key(1.0)
-    # A generated function is its source.
+    # A generated function is its source, and `GeneratedSource` keys identically
+    # without evaluating it or advancing the world counter.
     f, g, h = map(n -> C.generated(:(function (x) x + $n end)), (1, 1, 2))
     @test C.content_key(f) == C.content_key(g) != C.content_key(h)
+    w0 = Base.get_world_counter()
+    s1 = C.GeneratedSource(:(function (x) x + 1 end))
+    @test C.content_key(s1) == C.content_key(f)
+    @test C.content_key(s1; checked = true) == C.content_key(f; checked = true)
+    @test Base.get_world_counter() == w0
     @test_throws ErrorException C.content_key(Core.eval(C.Generated, :(function (x) x end)))
     # Package code is identified by its package; other code by its code, and
     # a closure by what it captures too.

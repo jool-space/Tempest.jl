@@ -9,12 +9,12 @@
 const ENTRY = "tempest_tile"
 
 """
-    tile_function(f, args; occupancy) -> CuFunction
+    tile_function(f, args, occupancy = nothing, workers = nothing) -> CuFunction
 
 The compiled kernel of `f` for the converted arguments `args`, from the cache
 or compiled through cuTile and kept.
 """
-function tile_function(@nospecialize(f), @nospecialize(args); occupancy = nothing, workers = nothing)
+Base.@nospecializeinfer function tile_function(@nospecialize(f), @nospecialize(args), @nospecialize(occupancy = nothing), @nospecialize(workers = nothing))
     tt = Tuple{map(Core.Typeof, args)...}
     groups = alias_groups(args)
     # Every kernel's function is a type of its own: the key is untyped, and
@@ -27,7 +27,7 @@ function tile_function(@nospecialize(f), @nospecialize(args); occupancy = nothin
     get!(FUNCTIONS, key, compiled_function(f, tt, occupancy, workers, groups), asked)
 end
 
-function compiled_function(@nospecialize(f), @nospecialize(tt), @nospecialize(occupancy), @nospecialize(workers), @nospecialize(groups))
+Base.@nospecializeinfer function compiled_function(@nospecialize(f), @nospecialize(tt), @nospecialize(occupancy), @nospecialize(workers), @nospecialize(groups))
     entry, cubin = compiled_binary(f, tt, occupancy, workers, groups, ct.device_sm_arch())
     CuFunction(CuModule(cubin), entry)
 end
@@ -37,7 +37,7 @@ end
 # compilation used (`Tempest.Compiler.dependencies`), so that it loads only
 # while that holds, and an edit to Tempest compiles again only the kernels
 # whose code it changed.
-function compiled_binary(@nospecialize(f), @nospecialize(tt), @nospecialize(occupancy), @nospecialize(workers), @nospecialize(groups), arch)
+Base.@nospecializeinfer function compiled_binary(@nospecialize(f), @nospecialize(tt), @nospecialize(occupancy), @nospecialize(workers), @nospecialize(groups), arch)
     parts = Any["cuTile kernel", f, tt, occupancy, workers, groups, arch, ct.tileiras_version(), ct.bytecode_version(), ENTRY]
     key = Tempest.Compiler.content_key(parts...; checked = true)
     Tempest.Compiler.cached_kernel(Compilation(parts, key), key)
@@ -53,8 +53,9 @@ end
 
 function (c::Compilation)()
     _, f, tt, occupancy, workers, groups, arch = c.parts
-    Base.invokelatest(f, tt) do f, tt
-        job = tile_job(f, tt, occupancy, workers, groups, arch)
+    fn = f isa Tempest.Compiler.GeneratedSource ? Tempest.Compiler.generated(f.source) : f
+    Base.invokelatest(fn, tt) do fn, tt
+        job = tile_job(fn, tt, occupancy, workers, groups, arch)
         cubin = try
             ct.invoke_frozen(ct.compile_or_lookup, job).cubin
         catch err
@@ -159,6 +160,7 @@ function flatten!(out, @nospecialize(x))
         for d in 1:nfields(strides)
             push!(out, getfield(strides, d))
         end
+    elseif x isa Tempest.Compiler.GeneratedSource
     elseif ct.is_ghost_type(T)
     elseif isprimitivetype(T)
         push!(out, x)
@@ -211,8 +213,8 @@ function (l::TileLaunch)()
 end
 
 "Compile (or load) `f` for `args` and return its launch on `grid`."
-tile_launch(@nospecialize(f), @nospecialize(args), @nospecialize(grid); occupancy = nothing, workers = nothing) =
-    TileLaunch(tile_function(f, args; occupancy, workers), f, args, grid)
+Base.@nospecializeinfer tile_launch(@nospecialize(f), @nospecialize(args), @nospecialize(grid), @nospecialize(occupancy = nothing), @nospecialize(workers = nothing)) =
+    TileLaunch(tile_function(f, args, occupancy, workers), f, args, grid)
 
 # Local memory per thread (bytes) and register count queried from the loaded
 # driver function: local_bytes > 0 indicates register spilling to local memory.

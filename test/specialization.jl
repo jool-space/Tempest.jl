@@ -17,7 +17,7 @@ end
 @testset "definitions carry no type parameter" begin
     # So the planner's methods that take one compile once, whatever function
     # or fold a program applies.
-    @test all(isconcretetype, (C.Pointwise, C.Reduction, C.Scan, C.Keyed))
+    @test all(isconcretetype, (C.ConstantArray, C.Pointwise, C.Reduction, C.Scan, C.Keyed))
 end
 
 @testset "records built by one body convert their integers as the default constructors did" begin
