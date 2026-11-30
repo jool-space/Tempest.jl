@@ -146,21 +146,27 @@ through a context of type `context` (see `Forming`), near the formations of
 pass, nothing where the context does not record, the first where there was
 no second.
 """
-function passes(grounds::Grounds, s, i::Inputs, context, before = nothing)
+function passes(grounds::Grounds, s, i::Inputs, context, before = nothing; reject = nothing)
     stored = copy(s.stored)
-    grouped = formation(grounds, context(Kernels(copy(stored), grounds.up)), i.fixed, s.riders, replay(before, grounds, 1, stored, i.fixed, s.riders))
-    p = kernels(grounds, grouped.kernels)
+    grouped = formation(grounds, context(Kernels(copy(stored), grounds.up)), i.fixed, s.riders, replay(before, grounds, 1, stored, i.fixed, s.riders); reject)
+    p = trim_outputs!(grounds, grouped.kernels)
     n = length(grounds.graph.values)
     fixed_in = falses(n)
     for set in i.fixed, v in set
         fixed_in[v] = true
     end
-    recomputed_by_reader = filter(id -> p.stored[id] && !fixed_in[id] && recomputable(p, grounds.users, id, grounds.live, grounds.results, s.materialized), 1:n)
+    recomputed_by_reader = Int[]
+    for id in 1:n
+        p.stored[id] && !fixed_in[id] && recomputable(p, grounds.users, id, grounds.live, grounds.results, s.materialized) && push!(recomputed_by_reader, id)
+    end
     regrouped = grouped
-    if !isempty(recomputed_by_reader)
+    if isempty(recomputed_by_reader)
+        p = order_plan(grounds, grouped.kernels)
+    else
         stored[recomputed_by_reader] .= false
-        regrouped = formation(grounds, context(Kernels(stored, grounds.up)), i.fixed, s.riders, replay(before, grounds, 2, stored, i.fixed, s.riders))
-        p = kernels(grounds, regrouped.kernels)
+        regrouped = formation(grounds, context(Kernels(stored, grounds.up)), i.fixed, s.riders, replay(before, grounds, 2, stored, i.fixed, s.riders); reject)
+        trim_outputs!(grounds, regrouped.kernels)
+        p = order_plan(grounds, regrouped.kernels)
     end
     # Within a preparation that verifies, every plan the cover tries.
     VERIFYING[] && verify(p)
@@ -212,7 +218,7 @@ before (see `Replay`), a kernel it formed from the same seed is taken as it
 was where nothing its forming read differs; the rest form here. With them,
 how they formed, where `cx` records.
 """
-function formation(grounds::Grounds, cx::Forming, fixed, riders, near = nothing)
+function formation(grounds::Grounds, cx::Forming, fixed, riders, near = nothing; reject = nothing)
     tally!(:groupings)
     record = Formation(cx, fixed, riders)
     for seed in Seed[[FixedSeed(k) for k in eachindex(fixed)]; grounds.seeds]
@@ -223,10 +229,17 @@ function formation(grounds::Grounds, cx::Forming, fixed, riders, near = nothing)
         f = taken(near, seed, cx)
         if f === nothing
             tally!(:formed)
-            g, f = noted(() -> grown(grounds, cx, seed, fixed, riders), cx, grounds.graph, seed)
-            formed!(cx, g, f === nothing ? nothing : f.reads)
-            f === nothing || grew!(near, f)
-            kept!(record, f, false)
+            if cx isa Plain
+                g = grown(grounds, cx, seed, fixed, riders)
+                reads = near === nothing ? nothing : grew!(near, seed, g, grounds.graph)
+                formed!(cx, g, reads)
+                reject !== nothing && reject(g, cx) && throw(NotAGroup(Int[]))
+            else
+                g, f = noted(() -> grown(grounds, cx, seed, fixed, riders), cx, grounds.graph, seed)
+                formed!(cx, g, f === nothing ? nothing : f.reads)
+                f === nothing || grew!(near, f)
+                kept!(record, f, false)
+            end
         else
             tally!(:reused)
             formed!(cx, Group(f.group.kind, f.group.domain, f.group.reductions, copy(f.group.outputs), f.group.terms, f.group.phase), f.reads)
@@ -265,6 +278,17 @@ function grown(grounds::Grounds, cx::Forming, seed::RecurrenceSeed, fixed, rider
     g
 end
 
+function depends_on_group(up::Vector{BitVector}, g::Group, w::Int)
+    uw = up[w]
+    @inbounds for m in g.reductions
+        uw[m] && return true
+    end
+    @inbounds for m in g.outputs
+        uw[m] && return true
+    end
+    false
+end
+
 # The kernel grown from fold or scan `id`.
 function grown_fold(grounds::Grounds, cx::Forming, id)
     graph, followers = grounds.graph, grounds.followers
@@ -280,9 +304,10 @@ function grown_fold(grounds::Grounds, cx::Forming, id)
     # every such path runs through what the group computes, and then it
     # is reached from a member. The weights every step of a long program
     # reads would otherwise bring every later step to every group.
-    apart(w) = any(m -> grounds.up[w][m], members(g))
+    up = grounds.up
     frontier = reach!(Int[], followers, cx, members(g), after)
-    reach!(frontier, followers, cx, [r for m in members(g) for r in term_loads(cx, g.terms[m])], after; skip = apart)
+    reach!(frontier, followers, cx, [r for m in members(g) for r in term_loads(cx, g.terms[m])], after;
+        skip = let up = up, grp = g; w -> depends_on_group(up, grp, w); end)
     # A pass visits the frontier in order; what a new member reaches above
     # the cursor is visited in this pass, the rest in the next.
     changed = true
@@ -292,13 +317,14 @@ function grown_fold(grounds::Grounds, cx::Forming, id)
         while k <= length(frontier)
             other = frontier[k]
             k += 1
-            grounds.live[other] && !owned(cx, other) && !(other in members(g)) || continue
+            grounds.live[other] && !owned(cx, other) && !(other in g.reductions) && !(other in g.outputs) || continue
             taken = joined(grounds, cx, g, other, id)
             taken === nothing && continue
             g = taken
             changed = true
             reach!(frontier, followers, cx, [other], after)
-            reach!(frontier, followers, cx, term_loads(cx, g.terms[other]), after; skip = apart)
+            reach!(frontier, followers, cx, term_loads(cx, g.terms[other]), after;
+                skip = let up = up, grp = g; w -> depends_on_group(up, grp, w); end)
             k = searchsortedfirst(frontier, other) + 1
         end
     end
@@ -365,16 +391,25 @@ function try_add!(graph, cx::Forming, g::Group, v; fold, recomputing = true)
     # An output covers the domain, or the positions of the primary folds.
     index = fold ? identity_index(g.domain) : placement(graph, g, v)
     index === nothing && return false
-    any(m -> v in term_loads(cx, g.terms[m]) || v in keyed_reads(graph, m), members(g)) && return false
-    any(in(members(g)), keyed_reads(graph, v)) && return false
+    for m in g.reductions
+        (v in term_loads(cx, g.terms[m]) || (keyed(graph, m) && v in keyed_reads(graph, m))) && return false
+    end
+    for m in g.outputs
+        v in term_loads(cx, g.terms[m]) && return false
+    end
+    if keyed(graph, v)
+        for kr in keyed_reads(graph, v)
+            (kr in g.reductions || kr in g.outputs) && return false
+        end
+    end
     candidate = fold ? g : Group(g.kind, g.domain, g.reductions, push!(copy(g.outputs), v), g.terms, g.phase)
     # What the term would load, from the graph before the term is built: most
     # candidates fail here, and a term inlines every value recomputed in it.
     loads = Set{Int}()
     fold ? operand_reads!(loads, Set{Int}(), graph, cx, candidate, val.definition.operand) :
         value_reads!(loads, Set{Int}(), graph, cx, candidate, v)
-    reads = append!(collect(loads), keyed_reads(graph, v))
-    group = Set(members(g))
+    reads = keyed(graph, v) ? append!(collect(loads), keyed_reads(graph, v)) : collect(loads)
+    group = members(g)
     depends(graph, cx, reads, group) && return false
     t = try
         fold ? operand_term(graph, cx, candidate, val.definition.operand, index, Domain(g.domain)) :
@@ -383,11 +418,18 @@ function try_add!(graph, cx::Forming, g::Group, v; fold, recomputing = true)
         e isa OutsideGroup || rethrow()
         return false
     end
-    shared = Set(r for m in members(g) for r in term_loads(cx, g.terms[m]))
+    shared = Set{Int}()
+    for m in g.reductions
+        union!(shared, term_loads(cx, g.terms[m]))
+    end
+    for m in g.outputs
+        union!(shared, term_loads(cx, g.terms[m]))
+    end
     connected = !isempty(stats(t)) || any(in(shared), reads)
     isempty(g.reductions) || connected || return false
     fold && !mixes(graph, g, v, t; recomputing) && return false
-    depends(graph, cx, filter(!in(group), shared), Set((v,))) && return false
+    group_set = Set(group)
+    depends(graph, cx, filter(!in(group_set), shared), (v,)) && return false
     push!(fold ? g.reductions : g.outputs, v)
     g.terms[v] = t
     g.phase[v] = maximum(s -> g.phase[s], stats(t); init = 0) + (fold ? 1 : 0)
@@ -574,12 +616,12 @@ function fixed_group(graph, awaits, cx::Forming, set)
 end
 
 """
-    kernels(grounds, k::Kernels) -> Plan
+    trim_outputs!(grounds, k::Kernels) -> Plan
 
-The plan of the kernels a pass formed, in an order where each runs after
-what it reads, each value only its own kernel reads left unwritten.
+Leave each value only its own kernel reads unwritten, returning an unordered
+plan over `k`'s kernels (enough for `recomputable`).
 """
-function kernels(grounds::Grounds, k::Kernels)
+function trim_outputs!(grounds::Grounds, k::Kernels)
     graph, stored, groups, owner = grounds.graph, k.stored, k.groups, k.owner
     n = length(graph.values)
     # A value only its own kernel reads need not be written.
@@ -592,24 +634,52 @@ function kernels(grounds::Grounds, k::Kernels)
     end
     # The folds a fold over other than the primary axes reads stay stored: a
     # realization that completes it in a launch of its own loads them.
-    for g in groups, r in g.reductions, s in stats(g.terms[r])
-        primary(graph, g, r) || (external[s] = true)
+    for g in groups
+        reds = g.reductions
+        isempty(reds) && continue
+        length(reds) == 1 && !keyed(graph, reds[1]) && continue
+        for r in reds
+            primary(graph, g, r) && continue
+            for s in stats(g.terms[r])
+                external[s] = true
+            end
+        end
     end
     for (j, g) in enumerate(groups)
         stepwise(g.kind) && continue
+        for m in g.reductions
+            external[m] || (stored[m] = false)
+        end
+        outs = g.outputs
         trimmed = false
-        for m in members(g)
+        for i in length(outs):-1:1
+            m = outs[i]
             external[m] && continue
             stored[m] = false
-            n_out = length(g.outputs)
-            filter!(!=(m), g.outputs)
-            trimmed |= length(g.outputs) != n_out
+            deleteat!(outs, i)
+            trimmed = true
         end
         trimmed && delete!(k.reads, j)
     end
-    order = order_groups(graph, groups, owner, k.reads)
+    Plan(graph, stored, groups, owner)
+end
+
+"Order the trimmed kernels `k` topologically into a `Plan`."
+function order_plan(grounds::Grounds, k::Kernels)
+    order = order_groups(grounds.graph, k.groups, k.owner, k.reads)
     position = invperm(order)
-    Plan(graph, stored, groups[order], map(o -> o == 0 ? 0 : position[o], owner))
+    Plan(grounds.graph, k.stored, k.groups[order], map(o -> o == 0 ? 0 : position[o], k.owner))
+end
+
+"""
+    kernels(grounds, k::Kernels) -> Plan
+
+The plan of the kernels a pass formed, in an order where each runs after
+what it reads, each value only its own kernel reads left unwritten.
+"""
+function kernels(grounds::Grounds, k::Kernels)
+    trim_outputs!(grounds, k)
+    order_plan(grounds, k)
 end
 
 # Kernels in an order where every stored value is written before it is read:
@@ -624,30 +694,70 @@ end
 # (see `run_order`).
 function order_groups(graph, groups, owner, reads = nothing)
     n = length(groups)
-    needs = map(eachindex(groups)) do k
-        rs = reads === nothing ? direct_reads(graph, groups[k]) : get(() -> direct_reads(graph, groups[k]), reads, k)
-        deps = Set(owner[r] for r in rs if owner[r] > 0)
-        delete!(deps, k)
-        deps
-    end
     tally!(:ordered, n)
-    waiting = map(length, needs)
-    after = [Int[] for _ in groups]
-    foreach(k -> foreach(d -> push!(after[d], k), needs[k]), eachindex(groups))
-    ready = filter(k -> waiting[k] == 0, collect(eachindex(groups)))
+    n <= 1 && return collect(1:n)
+    deps_off = Vector{Int}(undef, n + 1)
+    deps_data = Int[]
+    sizehint!(deps_data, 2 * n)
+    seen = zeros(Int, n)
+    after_deg = zeros(Int, n)
+    waiting = Vector{Int}(undef, n)
+    for k in 1:n
+        deps_off[k] = length(deps_data) + 1
+        rs = reads === nothing ? direct_reads(graph, groups[k]) : get(() -> direct_reads(graph, groups[k]), reads, k)
+        deg = 0
+        for r in rs
+            d = owner[r]
+            if d > 0 && d != k && seen[d] != k
+                seen[d] = k
+                push!(deps_data, d)
+                after_deg[d] += 1
+                deg += 1
+            end
+        end
+        waiting[k] = deg
+    end
+    deps_off[n + 1] = length(deps_data) + 1
+    after_off = Vector{Int}(undef, n + 1)
+    total_edges = length(deps_data)
+    pos = 1
+    @inbounds for d in 1:n
+        after_off[d] = pos
+        pos += after_deg[d]
+    end
+    after_off[n + 1] = pos
+    after_data = Vector{Int}(undef, total_edges)
+    cursor = copy(after_off)
+    @inbounds for k in 1:n
+        for p in deps_off[k]:(deps_off[k + 1] - 1)
+            d = deps_data[p]
+            after_data[cursor[d]] = k
+            cursor[d] += 1
+        end
+    end
+    ready = Int[]
+    sizehint!(ready, n)
+    @inbounds for k in 1:n
+        waiting[k] == 0 && push!(ready, k)
+    end
     pass = ones(Int, n)
     done = 0
-    while !isempty(ready)
+    @inbounds while !isempty(ready)
         k = pop!(ready)
         done += 1
-        for d in needs[k]
-            pass[k] = max(pass[k], d < k ? pass[d] : pass[d] + 1)
+        pk = 1
+        for p in deps_off[k]:(deps_off[k + 1] - 1)
+            d = deps_data[p]
+            v = d < k ? pass[d] : pass[d] + 1
+            v > pk && (pk = v)
         end
-        for j in after[k]
+        pass[k] = pk
+        for p in after_off[k]:(after_off[k + 1] - 1)
+            j = after_data[p]
             waiting[j] -= 1
             waiting[j] == 0 && push!(ready, j)
         end
     end
     done == n || error("kernels depend on each other in a cycle")
-    sort!(collect(eachindex(groups)); by = k -> (pass[k], k))
+    sort!(collect(1:n); by = k -> (pass[k], k))
 end

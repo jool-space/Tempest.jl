@@ -77,6 +77,35 @@ function replanned(p::Planned, change::Inputs)
 end
 
 """
+    replanned_plan(p::Planned, change::Inputs) -> Plan
+
+The `Plan` of `replanned(p, change)` without recording its `Formation`s: used
+for cover trials that are only priced and discarded. When `crosschecking()`,
+delegates to `replanned` so every trial is checked against planning whole.
+"""
+function replanned_plan(p::Planned, change::Inputs; reject = nothing)
+    crosschecking() && return replanned(p, change).plan
+    i = merge(p.inputs, change)
+    tally!(:plans)
+    if i.forms == p.inputs.forms
+        s = i.recompute == p.inputs.recompute && i.store == p.inputs.store && i.ride == p.inputs.ride ?
+            p.storing : storing(p.grounds.resolution; i.recompute, i.store, i.ride)
+        grounds = p.grounds
+    else
+        resolved_graph = with_stored_results(resolved(p.grounds.source, i.forms))
+        length(resolved_graph.values) == length(p.grounds.graph.values) ||
+            return plan(p.grounds.source; fixed = i.fixed, i.recompute, i.store, i.ride, i.forms)
+        again = defined_below(resolved_graph, BitVector(a !== b for (a, b) in zip(p.grounds.graph.values, resolved_graph.values)))
+        masks_inherited!(resolved_graph, p.grounds.graph, again)
+        up = ancestors_below(resolved_graph, p.grounds.up, again)
+        s = storing(Resolution(p.grounds.source, i.forms, resolved_graph, up); i.recompute, i.store, i.ride)
+        grounds = Grounds(p.grounds.source, s, up)
+    end
+    reject_fn = reject === nothing ? nothing : (g, cx) -> reject(grounds, s, g, cx)
+    first(passes(grounds, s, i, Plain, p; reject = reject_fn))
+end
+
+"""
 A grouping pass formed near the same pass of a plan before, as `formation`
 takes it (see `taken`, `grew!` and `passed!`): the graph, that pass's
 formation (`before`), the sets fixed and the sums riding here, and what differs from
@@ -87,30 +116,35 @@ and not there (`gained`); all of them (`changed`, and in order `changes`);
 and the members and reads of each kernel formed here unlike there
 (`reformed`).
 """
-struct Replay
-    graph::IndexGraph
-    before::Formation
-    fixed::Vector{Vector{Int}}
-    riders::Dict{Int, Vector{Pair{Int, Meeting}}}
-    up::Vector{BitVector}
-    restored::BitVector
-    redefined::BitVector
-    redefined_any::Bool
-    lost::BitVector
-    gained::BitVector
-    changed::BitVector
-    changes::Vector{Int}
-    reformed::Vector{Tuple{Vector{Int}, Set{Int}}}
+mutable struct Replay
+    const graph::IndexGraph
+    const before::Formation
+    const fixed::Vector{Vector{Int}}
+    const riders::Dict{Int, Vector{Pair{Int, Meeting}}}
+    const up::Vector{BitVector}
+    const restored::BitVector
+    const restored_any::Bool
+    const redefined::BitVector
+    const redefined_any::Bool
+    const lost::BitVector
+    const gained::BitVector
+    owner_diff_count::Int
+    const changed::BitVector
+    const changes::Vector{Int}
+    const reformed::Vector{Tuple{Vector{Int}, Set{Int}}}
 end
 
 function replay(p::Planned, grounds::Grounds, pass, stored, fixed, riders)
     before = pass == 1 ? p.first : p.second
     n = length(stored)
     restored = BitVector(stored .!= before.stored)
+    restored_any = any(restored)
     redefined_here = redefined(p.grounds, grounds)
-    changed = restored .| redefined_here
-    r = Replay(grounds.graph, before, fixed, riders, grounds.up, restored, redefined_here, any(redefined_here), falses(n), falses(n), changed,
-        findall(changed), Tuple{Vector{Int}, Set{Int}}[])
+    redefined_any = any(redefined_here)
+    changed = restored_any || redefined_any ? (restored .| redefined_here) : falses(n)
+    changes = restored_any || redefined_any ? findall(changed) : Int[]
+    r = Replay(grounds.graph, before, fixed, riders, grounds.up, restored, restored_any, redefined_here, redefined_any,
+        falses(n), falses(n), 0, changed, changes, Tuple{Vector{Int}, Set{Int}}[])
     # A set fixed there and not here takes its kernel away.
     for k in (length(fixed) + 1):length(before.fixed)
         j = get(before.at, FixedSeed(k), 0)
@@ -119,13 +153,46 @@ function replay(p::Planned, grounds::Grounds, pass, stored, fixed, riders)
     r
 end
 
-change!(r::Replay, v) = (r.changed[v] || (r.changed[v] = true; push!(r.changes, v)); nothing)
-lose!(r::Replay, g::Group) = foreach(m -> (r.lost[m] = true; change!(r, m)), members(g))
+@inline change!(r::Replay, v) = (r.changed[v] || (r.changed[v] = true; push!(r.changes, v)); nothing)
 
-function gain!(r::Replay, f::Formed)
-    foreach(m -> (r.gained[m] = true; change!(r, m)), members(f.group))
-    push!(r.reformed, (members(f.group), f.reads))
+@inline function lose_member!(r::Replay, m::Int)
+    if !r.lost[m]
+        r.lost[m] = true
+        r.owner_diff_count += r.gained[m] ? -1 : 1
+    end
+    change!(r, m)
 end
+
+@inline function gain_member!(r::Replay, m::Int)
+    if !r.gained[m]
+        r.gained[m] = true
+        r.owner_diff_count += r.lost[m] ? -1 : 1
+    end
+    change!(r, m)
+end
+
+function lose!(r::Replay, g::Group)
+    for m in g.reductions
+        lose_member!(r, m)
+    end
+    for m in g.outputs
+        lose_member!(r, m)
+    end
+    nothing
+end
+
+function gain!(r::Replay, g::Group, reads::Set{Int})
+    for m in g.reductions
+        gain_member!(r, m)
+    end
+    for m in g.outputs
+        gain_member!(r, m)
+    end
+    push!(r.reformed, (members(g), reads))
+    nothing
+end
+
+gain!(r::Replay, f::Formed) = gain!(r, f.group, f.reads)
 
 # The kernel formed there from `seed`, where its seed is the same here: the
 # same set fixed, the same sums riding the same recurrence.
@@ -164,6 +231,18 @@ function grew!(r::Replay, f::Formed)
     nothing
 end
 
+"Kernel `g` formed here without recording: update `r` if unlike `before`, returning its `direct_reads`."
+function grew!(r::Replay, seed::Seed, g::Group, graph::IndexGraph)
+    j = get(r.before.at, seed, 0)
+    if j != 0 && same_group(r.before.formed[j].group, g)
+        return r.before.formed[j].reads
+    end
+    reads = direct_reads(graph, g)
+    gain!(r, g, reads)
+    j == 0 || lose!(r, r.before.formed[j].group)
+    reads
+end
+
 "No kernel formed here from `seed`: the one formed there, if any, is lost."
 function passed!(r::Replay, seed::Seed)
     j = get(r.before.at, seed, 0)
@@ -186,34 +265,84 @@ finds it again where nothing it covered differs. A walk these leave in
 doubt is asked again, of the kernels formed here.
 """
 function unchanged(r::Replay, f::Formed, cx)
-    any(v -> r.lost[v] != r.gained[v], f.owners) && return false
-    any(v -> r.restored[v], f.stores) && return false
+    isempty(r.changes) && return true
+    if r.owner_diff_count > 0
+        lost, gained = r.lost, r.gained
+        @inbounds for v in f.owners
+            lost[v] != gained[v] && return false
+        end
+    end
+    if r.restored_any
+        restored = r.restored
+        @inbounds for v in f.stores
+            restored[v] && return false
+        end
+    end
     # What forming read of a value defined, running or read otherwise here:
     # its members' definitions and readers, what it looked at, what it loads.
-    redefined(v) = r.redefined[v]
-    (any(redefined, members(f.group)) || any(redefined, f.stores) || any(redefined, f.owners) || any(redefined, f.reads)) && return false
+    if r.redefined_any
+        redef = r.redefined
+        (any(v -> redef[v], f.group.reductions) || any(v -> redef[v], f.group.outputs) ||
+         any(v -> redef[v], f.stores) || any(v -> redef[v], f.owners) || any(v -> redef[v], f.reads)) && return false
+    end
     start = 1
+    roots_all = f.roots
     for w in f.walks
-        roots = view(f.roots, start:w.stop)
-        start = w.stop + 1
-        (!r.redefined_any && w.found === direct) || alike(r, w, roots) || depends(r.graph, cx, w.reads, Set(w.group)) == (w.found !== apart_from) || return false
+        stop = w.stop
+        if !((!r.redefined_any && w.found === direct) || alike(r, w, roots_all, start, stop) ||
+                depends(r.graph, cx, w.reads, w.group) == (w.found !== apart_from))
+            return false
+        end
+        start = stop + 1
     end
     true
 end
 
-# Whether walk `w`, which looked at the ancestors of `roots`, finds here what
-# it found there, as far as what differs tells without walking.
-function alike(r::Replay, w::Walk, roots)
-    covers(v) = any(x -> x == v || r.up[x][v], roots)
-    !r.redefined_any && w.found === apart_from && return !any(((ms, rs),) -> any(covers, ms) && !all(covers, rs), r.reformed)
-    fewer_changes_than_words = 64 * length(r.changes) < length(r.changed)
-    for x in roots
-        r.changed[x] && return false
-        a = r.up[x]
+@inline function covers_value(up::Vector{BitVector}, roots_all::Vector{Int}, start::Int, stop::Int, v::Int)
+    @inbounds for i in start:stop
+        x = roots_all[i]
+        (x == v || up[x][v]) && return true
+    end
+    false
+end
+
+# Whether walk `w`, which looked at the ancestors of `roots_all[start:stop]`, finds
+# here what it found there, as far as what differs tells without walking.
+function alike(r::Replay, w::Walk, roots_all::Vector{Int}, start::Int, stop::Int)
+    up = r.up
+    if !r.redefined_any && w.found === apart_from
+        for (ms, rs) in r.reformed
+            hit = false
+            for m in ms
+                if covers_value(up, roots_all, start, stop, m)
+                    hit = true
+                    break
+                end
+            end
+            hit || continue
+            for v in rs
+                covers_value(up, roots_all, start, stop, v) || return false
+            end
+        end
+        return true
+    end
+    changed = r.changed
+    changes = r.changes
+    fewer_changes_than_words = 64 * length(changes) < length(changed)
+    @inbounds for i in start:stop
+        x = roots_all[i]
+        changed[x] && return false
+        a = up[x]
         if fewer_changes_than_words
-            any(v -> a[v], r.changes) && return false
+            for v in changes
+                a[v] && return false
+            end
         else
-            any(k -> a.chunks[k] & r.changed.chunks[k] != 0, eachindex(a.chunks)) && return false
+            ac = a.chunks
+            cc = changed.chunks
+            for k in eachindex(ac)
+                (ac[k] & cc[k]) != 0 && return false
+            end
         end
     end
     true

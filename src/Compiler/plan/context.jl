@@ -324,18 +324,25 @@ function depends(graph, cx::Union{Plain, Recording}, reads, group)
         end
         # What `r` brings that is not covered yet, `r` among it.
         up, f, c = k.up[r].chunks, fresh.chunks, covered.chunks
-        for w in eachindex(c)
+        @inbounds for w in eachindex(c)
             f[w] = up[w] & ~c[w]
             c[w] |= f[w]
         end
         fresh[r] = true
         covered[r] = true
-        for u in findall(fresh)
-            o = k.owner[u]
-            (o == 0 || o in kernels) && continue
-            push!(kernels, o)
-            for x in get!(() -> direct_reads(graph, k.groups[o]), k.reads, o)
-                covered[x] || (pending[x] = true; top = max(top, x))
+        @inbounds for ci in eachindex(f)
+            bits = f[ci]
+            bits == 0 && continue
+            base = (ci - 1) << 6
+            while bits != 0
+                u = base + trailing_zeros(bits) + 1
+                bits &= bits - 1
+                o = k.owner[u]
+                (o == 0 || o in kernels) && continue
+                push!(kernels, o)
+                for x in get!(() -> direct_reads(graph, k.groups[o]), k.reads, o)
+                    covered[x] || (pending[x] = true; top = max(top, x))
+                end
             end
         end
     end

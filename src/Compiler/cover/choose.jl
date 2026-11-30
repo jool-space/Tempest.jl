@@ -54,6 +54,8 @@ they were found, and grows each group's options from the record again (see
 `search!`).
 """
 struct Offered
+    view::GroupView
+    canonical::String
     said::Vector{Tuple{Implementation, Any, Int, Said}}
     claims::Vector{Choice}
     keys::Dict{Tuple{String, Int}, String}
@@ -344,14 +346,14 @@ end
 # a step at a time where it can, and the run is named by its step's kernels
 # too, the choices their decisions made (see `stepped_plan`): its time is
 # theirs, and a step decided otherwise is another run.
-function choice_key(d::Decider, p::Plan, g::Group, implementation, claim)
+function choice_key(d::Decider, p::Plan, g::Group, implementation, claim, canon::String = canonical(p, g))
     function floor()
         sp = g.kind isa RecurrenceKind ? stepped_plan(d, p, g) : nothing
         sp === nothing && return "floor"
         string("stepped ", content_key([x === nothing ? "" : x.choice.key for x in sp.decisions]))
     end
     name = implementation === nothing ? floor() : Base.invokelatest(record_name, implementation, claim)
-    replace(string(numerics(d.target), " ", name, " | ", canonical(p, g)), r"[\t\n]" => " ")
+    replace(string(numerics(d.target), " ", name, " | ", canon), r"[\t\n]" => " ")
 end
 
 # The floor is split as the target splits it, except by a dry decider, which
@@ -360,9 +362,10 @@ floor_splits(d::Decider) = d.measure === :dry ? (items, positions, adjacent) -> 
     (items, positions, adjacent) -> floor_split(d.target, items, positions, adjacent)
 
 function choice(d::Decider, p::Plan, g::Group, view, implementation, claim, order = 0,
-        told = implementation === nothing ? Said(floor_estimate(p, g, floor_splits(d), floor_lanes(d.target)), Any[]) : said(d.target, implementation, claim, view))
+        told = implementation === nothing ? Said(floor_estimate(p, g, floor_splits(d), floor_lanes(d.target)), Any[]) : said(d.target, implementation, claim, view),
+        canon::String = canonical(p, g))
     work = told.work
-    key = choice_key(d, p, g, implementation, claim)
+    key = choice_key(d, p, g, implementation, claim, canon)
     memory = memory!(d, implementation === nothing ? :floor : package_name(implementation))
     lines = [w.flops + w.recomputed == 0 ? nothing : line!(d, package_name(implementation), w.factor) for w in work]
     price(w) = (regime, @nospecialize(f)) -> price!(d, regime, product_class(d.target, w.factor), f)
@@ -436,8 +439,13 @@ function options(d::Decider, p::Plan, g::Group)
     # A recurrence with sums riding its steps runs them only a step at a time.
     riders = g.kind isa RecurrenceKind && !isempty(g.reductions)
     os = riders ? Choice[] : filter(o -> !haskey(d.failed, o.key), priced!(d, p, g))
-    times_claims(d) || append!(os, filter(o -> !haskey(d.failed, o.key), standing(d, p, g, os)))
-    (isempty(os) || d.steps > 1 && g.kind isa PointwiseKind) && push!(os, choice(d, p, g, group_view(p, g), nothing, nothing))
+    times_claims(d) || isempty(os) || append!(os, filter(o -> !haskey(d.failed, o.key), standing(d, p, g, os)))
+    if isempty(os) || d.steps > 1 && g.kind isa PointwiseKind
+        off = riders ? nothing : get(d.offered, option_key(d, p, g), nothing)
+        canon = off === nothing ? canonical(p, g) : off.canonical
+        push!(os, choice(d, p, g, group_view(p, g), nothing, nothing, 0,
+            Said(floor_estimate(p, g, floor_splits(d), floor_lanes(d.target)), Any[]), canon))
+    end
     sort!(os; by = o -> o.estimate) # stable: ties keep the implementations' order
 end
 
@@ -452,7 +460,7 @@ estimate is lower by more than the estimate's error (see `estimate_error`).
 The variant found stands at the first claim's order, beside the claims
 among the options.
 """
-function standing(d::Decider, p::Plan, g::Group, os, view = claim_view(p, g))
+function standing(d::Decider, p::Plan, g::Group, os, view = offered!(d, p, g).view, canon::String = offered!(d, p, g).canonical)
     found = Choice[]
     for i in unique(o.implementation for o in os if o.implementation !== nothing)
         best = argmin(o -> o.estimate, (o for o in os if o.implementation === i))
@@ -462,7 +470,7 @@ function standing(d::Decider, p::Plan, g::Group, os, view = claim_view(p, g))
         while true
             for c in from.variants
                 told = said(d.target, i, c, view)
-                v = choice(d, p, g, view, i, c, 1, told)
+                v = choice(d, p, g, view, i, c, 1, told, canon)
                 (v.key in seen || haskey(d.failed, v.key)) && continue
                 push!(seen, v.key)
                 margin = i isa Library && haskey(d.record, v.key) && haskey(d.record, best.key) ? 1 + d.rates.noise : estimate_error(d, i, work, told.work)
@@ -498,6 +506,17 @@ function option_key(d::Decider, p::Plan, g::Group)
     end
 end
 
+function option_key_and_view(d::Decider, p::Plan, g::Group)
+    id = group_identity(p, g)
+    g.kind isa RecurrenceKind && return (id, nothing)
+    existing = get(d.keys, id, nothing)
+    existing === nothing || return (existing, nothing)
+    gv = group_view(p, g)
+    s = structure(gv)
+    d.keys[id] = s
+    (s, gv)
+end
+
 # The view an implementation claims and estimates on: numbered by first
 # appearance (`canonical_view`) so groups of one `Structure` share claims and
 # options, or the group's own view for a recurrence.
@@ -509,7 +528,10 @@ remap_claim(implementation, claim, order) = claim
 remap_claim(::Library, claim, order) = remap_binding(claim, order)
 
 "What the implementations offer for a group (see `Offered`), found once by its canonical structure."
-offered!(d::Decider, p::Plan, g::Group) = get!(() -> offered(d, p, g), d.offered, option_key(d, p, g))
+function offered!(d::Decider, p::Plan, g::Group)
+    key, gv = option_key_and_view(d, p, g)
+    get!(() -> offered(d, p, g, gv), d.offered, key)
+end
 
 """
 What the implementations offer for each of `groups`, `(plan, group)` each,
@@ -518,10 +540,10 @@ are, as a group's claims and estimates are of the group, the target and the
 implementations alone (see `side_by_side`), and kept here, by the caller.
 """
 function offer!(d::Decider, groups)
-    fresh = Dict{Any, Tuple{Plan, Group}}()
+    fresh = Dict{Any, Tuple{Plan, Group, Union{Nothing, GroupView}}}()
     for (p, g) in groups
-        key = option_key(d, p, g)
-        haskey(d.offered, key) || haskey(fresh, key) || (fresh[key] = (p, g))
+        key, gv = option_key_and_view(d, p, g)
+        haskey(d.offered, key) || haskey(fresh, key) || (fresh[key] = (p, g, gv))
     end
     isempty(fresh) && return nothing
     keys_list = collect(keys(fresh))
@@ -531,9 +553,10 @@ function offer!(d::Decider, groups)
     nothing
 end
 
-function offered(d::Decider, p::Plan, g::Group)
+function offered(d::Decider, p::Plan, g::Group, gv::Union{Nothing, GroupView} = nothing)
     tally!(:options)
-    view = claim_view(p, g)
+    view = gv === nothing ? claim_view(p, g) : claim_view(p, g, gv)
+    canon = canonical(p, g)
     # The protocol is called in the latest world here and wherever the
     # compiler calls it, as a callback is: kernel packages add methods to it
     # as they load, and were a call to bind the one method a package saw
@@ -543,15 +566,15 @@ function offered(d::Decider, p::Plan, g::Group)
     implementing = crosses(g.kind) ? () : implementations(d.target)
     told = Tuple{Implementation, Any, Int, Said}[(i, c, k, said(d.target, i, c, view))
         for i in implementing for (k, c) in enumerate(Base.invokelatest(claims, i, d.target, view))]
-    Offered(told, Choice[], Dict{Tuple{String, Int}, String}(), Dict{Tuple{String, Int}, Choice}(), Dict{String, String}())
+    Offered(view, canon, told, Choice[], Dict{Tuple{String, Int}, String}(), Dict{Tuple{String, Int}, Choice}(), Dict{String, String}())
 end
 
 # A group's claims priced as choices, once.
 function priced!(d::Decider, p::Plan, g::Group)
     found = offered!(d, p, g)
     if length(found.claims) < length(found.said)
-        view = claim_view(p, g)
-        append!(found.claims, [choice(d, p, g, view, i, c, k, told) for (i, c, k, told) in found.said])
+        view, canon = found.view, found.canonical
+        append!(found.claims, [choice(d, p, g, view, i, c, k, told, canon) for (i, c, k, told) in found.said])
     end
     found.claims
 end
@@ -564,9 +587,12 @@ close calls disagree beyond the noise. Groups alike share one decision, their
 canonical claims translated to each group's values when built.
 """
 function decide(d::Decider, p::Plan, g::Group)
-    get!(d.instances, option_key(d, p, g)) do
+    key = option_key(d, p, g)
+    get!(d.instances, key) do
         os = searched_options!(d, p, g)
-        k, how, measured = get!(() -> choose(d, os), d.decided, canonical(p, g))
+        off = get(d.offered, key, nothing)
+        canon = off === nothing ? canonical(p, g) : off.canonical
+        k, how, measured = get!(() -> choose(d, os), d.decided, canon)
         Decision(os[k], os, how, measured, failures(d, p, g))
     end
 end
@@ -722,7 +748,7 @@ function growth(d::Decider, p::Plan, g::Group, os::Vector{Choice})
     from = [o for (o, t) in timed if expands(o, t)]
     keys = Set(o.key for o in os)
     for o in from, (j, c) in enumerate(o.variants)
-        key = get!(() -> choice_key(d, p, g, o.implementation, c), found.keys, (o.key, j))
+        key = get!(() -> choice_key(d, p, g, o.implementation, c, found.canonical), found.keys, (o.key, j))
         (key in keys || haskey(d.failed, key)) && continue
         push!(keys, key)
         get!(found.parents, key, o.key)
@@ -738,14 +764,15 @@ end
 # rates it applies are fitted on first need.
 function price_variants!(d::Decider, groups, grown)
     seen = Set{Tuple{Any, Tuple{String, Int}}}()
-    unpriced = Tuple{Plan, Group, Choice, Int, Any}[]
+    unpriced = Tuple{Plan, Group, Choice, Int, Any, Offered}[]
     for ((p, g, _), new) in zip(groups, grown), (o, j, c) in new
         at = (option_key(d, p, g), (o.key, j))
-        haskey(offered!(d, p, g).variants, last(at)) || at in seen || (push!(seen, at); push!(unpriced, (p, g, o, j, c)))
+        found = offered!(d, p, g)
+        haskey(found.variants, last(at)) || at in seen || (push!(seen, at); push!(unpriced, (p, g, o, j, c, found)))
     end
-    told = side_by_side(((p, g, o, _, c),) -> said(d.target, o.implementation, c, claim_view(p, g)), unpriced, d.target)
-    for ((p, g, o, j, c), t) in zip(unpriced, told)
-        offered!(d, p, g).variants[(o.key, j)] = choice(d, p, g, claim_view(p, g), o.implementation, c, o.order + 1, t)
+    told = side_by_side(((p, g, o, _, c, found),) -> said(d.target, o.implementation, c, found.view), unpriced, d.target)
+    for ((p, g, o, j, c, found), t) in zip(unpriced, told)
+        found.variants[(o.key, j)] = choice(d, p, g, found.view, o.implementation, c, o.order + 1, t, found.canonical)
     end
 end
 
