@@ -46,7 +46,7 @@ struct Storage
 end
 
 """
-    storage(plan, replaces = []; in_place = k -> true, seconds = k -> 0.0) -> (plan, order, storage)
+    storage(plan, replaces = [], in_place = k -> true, seconds = k -> 0.0) -> (plan, order, storage)
 
 The plan's storage, and the plan with its kernels in the order they run (the
 plan's kernel `order[k]` runs `k`th), kernel `k` estimated to take
@@ -61,7 +61,7 @@ each value takes the smallest slot free for its kernel that fits it, or else
 grows the largest free slot, or else a new one; a slot is free for a kernel
 once every kernel using what it holds runs before it (see `plan_order`).
 """
-Base.@nospecializeinfer function storage(p::Plan, replaces = Pair{Int, Int}[]; @nospecialize(in_place = k -> true), @nospecialize(seconds = k -> 0.0))
+Base.@nospecializeinfer function storage(p::Plan, replaces = Pair{Int, Int}[], @nospecialize(in_place = k -> true), @nospecialize(seconds = k -> 0.0))
     reads = [group_reads(p.graph, g) for g in p.groups]
     writes = overwriting(p, reads, replaces, in_place)
     order = run_order(writes.needs, writes.streams, Float64[seconds(k) for k in eachindex(p.groups)])

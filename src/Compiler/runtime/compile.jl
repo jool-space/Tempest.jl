@@ -604,9 +604,11 @@ target's methods defined, rather than in every session that calls a program.
 function precompile_calls(::Type{T}) where {T <: Target}
     E = Executable
     precompile(Tuple{typeof(bind!), E, Any, Vararg{Any}})
+    precompile(Tuple{typeof(bind_leaves!), E, Vector{Any}, Vector{Any}, Any})
     precompile(Tuple{typeof(point!), E, Any, Vararg{Any}})
     precompile(Tuple{typeof(point_at!), E, Int, Any, Moves})
     precompile(Tuple{typeof(retarget_on!), T, E, Moves})
+    precompile(Tuple{typeof(retarget!), T, Any, Any, Any, Any})
     precompile(Tuple{typeof(taken!), E})
     precompile(Tuple{typeof(take_shared!), E})
     precompile(Tuple{typeof(called), E, Passed, Any})
@@ -617,5 +619,13 @@ function precompile_calls(::Type{T}) where {T <: Target}
     precompile(Tuple{typeof(held), Vector{UInt128}})
     precompile(Tuple{typeof(held), UInt128})
     precompile(Tuple{typeof(planned), Setup{Decider}, Decided, Any, Any, Bool})
+    precompile(Tuple{typeof(storage), Plan, Vector{Pair{Int, Int}}, Any, Any})
+    precompile(Tuple{typeof(overwriting), Plan, Vector{Set{Int}}, Vector{Pair{Int, Int}}, Any})
+    precompile(Tuple{typeof(on_each_device), Any, Any, T, Vector{Int}})
+    precompile(Tuple{typeof(concurrently), Any, Any, T})
+    precompile(Tuple{typeof(side_by_side), Any, Any, T})
+    precompile(Tuple{typeof(in_tables), Any, Tables})
+    precompile(Tuple{typeof(running), Any, Setup{Decider}, Bool})
+    precompile(Tuple{Type{Schedule}, T, Vector{Step}, Vector{Touches}})
     nothing
 end

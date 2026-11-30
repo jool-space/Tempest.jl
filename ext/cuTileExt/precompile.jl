@@ -149,13 +149,16 @@ if !isdefined(PrecompileTools, :workload_enabled) || PrecompileTools.workload_en
     precompile(Tuple{typeof(trial), Any, Any, Any, VersionNumber})
     precompile(Tuple{typeof(compiled_binary), Any, Any, Any, Any, Any, VersionNumber})
     precompile(Tuple{typeof(compiled_function), Any, Any, Any, Any, Any})
-    precompile(Tuple{typeof(tile_function), Any, Vector{Any}})
-    precompile(Tuple{typeof(tile_launch), Any, Vector{Any}, Tuple})
+    precompile(Tuple{typeof(tile_function), Any, Vector{Any}, Any, Any})
+    precompile(Tuple{typeof(tile_launch), Any, Vector{Any}, Tuple, Any, Any})
     precompile(Tuple{typeof(TileLaunch), CuFunction, Any, Vector{Any}, Tuple})
     precompile(Tuple{typeof(build_claim), cuTileGenerator, Claim, CUDATarget, GroupView, Vector{Any}, Nothing})
     precompile(Tuple{typeof(launch_kernels), Emitted, Vector{Int}, Vector{Any}, TileSchedule, CUDATarget})
     for T in (Float32, Float16, BFloat16, Int32, Int64, UInt8)
         precompile(Tuple{typeof(tile_array), CuArray{T, 1, CUDACore.DeviceMemory}, ArgSpec})
+        for N in (1, 2, 3, 4)
+            precompile(Tuple{Type{ct.TileArray}, Ptr{T}, NTuple{N, Int32}, NTuple{N, Int32}})
+        end
     end
     precompile(Tuple{TileRun})
     precompile(Tuple{typeof(repoint!), TileRun, Int, CuArray{Float32, 1, CUDACore.DeviceMemory}})

@@ -183,9 +183,9 @@ a handle per task, two programs' products at once gave 780 of 4,000 results
 wrong on GB10, silently.
 """
 struct Scratch
-    workspace::CuArray{UInt8, 1}
-    one::CuArray{Float32, 1}
-    zero::CuArray{Float32, 1}
+    workspace::CuArray{UInt8, 1, CUDACore.DeviceMemory}
+    one::CuArray{Float32, 1, CUDACore.DeviceMemory}
+    zero::CuArray{Float32, 1, CUDACore.DeviceMemory}
 end
 
 const WORKSPACE_BYTES = 32 << 20
@@ -275,11 +275,23 @@ Base.@nospecializeinfer address(@nospecialize(buffer), s::Strided) = reinterpret
 function build(::cuBLASProducts, target::CUDATarget, bs::Vector{Binding}, scratch::Scratch)
     cs = map(gemm, bs)
     c = first(cs)
-    operands = [[b.arrays[o.name] for b in bs] for o in (c.a, c.b, c.c)]
-    strides = [c.a.batch_stride * sizeof(c.factor), c.b.batch_stride * sizeof(c.factor), c.c.batch_stride * sizeof(c.result)]
-    hosts = [[Ptr{Cvoid}(address(s.buffer, s) + i * stride) for s in ss for i in 0:(c.batch - 1)] for (ss, stride) in zip(operands, strides)]
+    operands = Vector{Strided}[Strided[b.arrays[o.name] for b in bs] for o in (c.a, c.b, c.c)]
+    strides = Int[c.a.batch_stride * sizeof(c.factor), c.b.batch_stride * sizeof(c.factor), c.c.batch_stride * sizeof(c.result)]
+    hosts = Vector{Ptr{Cvoid}}[]
+    for (ss, stride) in zip(operands, strides)
+        h = Vector{Ptr{Cvoid}}(undef, length(ss) * c.batch)
+        k = 0
+        for s in ss
+            base = address(s.buffer, s)
+            for i in 0:(c.batch - 1)
+                k += 1
+                h[k] = Ptr{Cvoid}(base + i * stride)
+            end
+        end
+        push!(hosts, h)
+    end
     compute = compute_type(target, c.factor)
-    devices = CuArray{Ptr{Cvoid}, 1}[upload(target, h) for h in hosts]
+    devices = CuArray{Ptr{Cvoid}, 1, CUDACore.DeviceMemory}[upload(target, h) for h in hosts]
     (Products(scratch, c, compute, length(bs) * c.batch, operands, strides, hosts, devices), BuiltProducts(cs, compute))
 end
 
@@ -295,7 +307,7 @@ struct Products
     operands::Vector{Vector{Strided}}
     strides::Vector{Int}
     hosts::Vector{Vector{Ptr{Cvoid}}}
-    devices::Vector{CuArray{Ptr{Cvoid}, 1}}
+    devices::Vector{CuArray{Ptr{Cvoid}, 1, CUDACore.DeviceMemory}}
 end
 
 function (l::Products)()
@@ -360,6 +372,8 @@ if !isdefined(PrecompileTools, :workload_enabled) || PrecompileTools.workload_en
     precompile(Tuple{typeof(resources), cuBLASProducts, CUDATarget})
     precompile(Tuple{typeof(build), cuBLASProducts, CUDATarget, Binding, Scratch})
     precompile(Tuple{typeof(build), cuBLASProducts, CUDATarget, Vector{Binding}, Scratch})
+    precompile(Tuple{typeof(Tempest.Compiler.Implement.build_claim), cuBLASProducts, Binding, CUDATarget, Tempest.Compiler.Implement.GroupView, Vector{Any}, Scratch})
+    precompile(Tuple{typeof(Tempest.Compiler.Implement.build_claim), cuBLASProducts, Vector{Binding}, CUDATarget, Tempest.Compiler.Implement.GroupView, Vector{Any}, Scratch})
     precompile(Tuple{Product})
     precompile(Tuple{Products})
     precompile(Tuple{typeof(repoint!), Product, Int, CuArray{Float32, 1, CUDACore.DeviceMemory}})

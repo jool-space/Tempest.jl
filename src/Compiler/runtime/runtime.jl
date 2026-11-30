@@ -212,8 +212,17 @@ end
 
 Tables() = Tables(IR.Interned(), Dict{Key, Vector{Binding}}())
 
+# Single non-parametric callable for `Base.ScopedValues.with` and target
+# callbacks (`CUDACore.device!`, `CUDACore.stream!`) so each compiles once
+# rather than per caller closure.
+struct Thunk <: Function
+    f::Any
+end
+(t::Thunk)() = t.f()
+
 # `f()` with `t` as the tables of the preparation running.
-in_tables(f, t::Tables) = Base.ScopedValues.with(f, IR.INTERNED => t.interned, MATCHES => t.matches)
+Base.@nospecializeinfer in_tables(@nospecialize(f), t::Tables) =
+    Base.ScopedValues.with(Thunk(f), IR.INTERNED => t.interned, MATCHES => t.matches)
 
 """
 A preparation set up, before it decides: the program, its decider as
@@ -236,8 +245,8 @@ end
 # `f()` as preparation `s` runs it: within its tables, building as it does
 # and verifying as asked, on its target's device where it builds. One that
 # builds nothing touches no device, as while a package precompiles without one.
-function running(f, s::Setup, verify)
-    scoped() = Base.ScopedValues.with(f, Implement.COMPILING => s.build, VERIFYING => verify)
+Base.@nospecializeinfer function running(@nospecialize(f), s::Setup, verify::Bool)
+    scoped() = Base.ScopedValues.with(Thunk(f), Implement.COMPILING => s.build, VERIFYING => verify)
     in_tables(s.tables) do
         s.build ? on_device(scoped, s.decider.target) : scoped()
     end
@@ -345,7 +354,7 @@ fail to build, it decides again, knowing they failed, and builds again. The
 decisions it builds on are kept for a preparation of the same program to
 replay, unless they were replayed.
 """
-function prepared(s::Setup, decided, @nospecialize(inputs...); by_reference = (), point::Bool = false, verify::Bool = verifying())
+Base.@nospecializeinfer function prepared(s::Setup, decided, @nospecialize(inputs...); @nospecialize(by_reference = ()), point::Bool = false, verify::Bool = verifying())
     d = s.decider
     # Decided and built again while the last plan's builds failed, a few
     # times at most; then what fails runs on the next option, the floor last
@@ -375,7 +384,7 @@ const PLANS = 4
 # The program of preparation `prep` planned on `decided` and, where it
 # builds, built on the storage the binding of `inputs` it makes first gives
 # them (see `prepare`'s `point`), before they are bound.
-function planned(prep::Setup, decided, @nospecialize(inputs), by_reference, point::Bool)
+Base.@nospecializeinfer function planned(prep::Setup, decided, @nospecialize(inputs), @nospecialize(by_reference), point::Bool)
     program, d, pairs, input, build = prep.program, prep.decider, prep.pairs, prep.input, prep.build
     target = d.target
     p, considered, ds, reached = decided.plan, decided.considered, decided.decisions, decided.reached
@@ -400,7 +409,7 @@ function planned(prep::Setup, decided, @nospecialize(inputs), by_reference, poin
         saved[k] = input[a]
     end
     writes_in_place(x) = x !== nothing && all(o -> o.implementation === nothing || Base.invokelatest(in_place, o.implementation, o.claim), x.options)
-    p, order, s = storage(p, [result_value(k) => input[a] for (k, a) in pairs]; in_place = k -> writes_in_place(ds[k]), seconds = k -> estimated(ds[k]))
+    p, order, s = storage(p, Pair{Int, Int}[result_value(k) => input[a] for (k, a) in pairs], k -> writes_in_place(ds[k]), k -> estimated(ds[k]))
     clock = lap!(:storage, clock)
     ds = ds[order]
     VERIFYING[] && verify(p, s; in_place = k -> writes_in_place(ds[k]))
@@ -668,9 +677,13 @@ calling thread, so at exit they are finalized after what the caller made from
 them later (a module unloaded before a captured graph that launches it
 crashes the driver). It returns once every task has ended (see `ended_all`).
 """
-function concurrently(f, xs, target)
+Base.@nospecializeinfer function concurrently(@nospecialize(f), @nospecialize(xs), target::Target)
     enter = task_state(target)
-    ended_all([@async((enter(); f(x))) for x in xs])
+    tasks = Task[]
+    for x in xs
+        push!(tasks, @async (enter(); f(x)))
+    end
+    ended_all(tasks)
 end
 
 """
@@ -685,9 +698,13 @@ module and an attention library's graph are, and a captured graph that
 launches one is destroyed at exit before any finalizer runs. It returns once
 every task has ended (see `ended_all`).
 """
-function side_by_side(f, xs, target)
+Base.@nospecializeinfer function side_by_side(@nospecialize(f), @nospecialize(xs), target::Target)
     enter = task_state(target)
-    ended_all([Threads.@spawn((enter(); f(x))) for x in xs])
+    tasks = Task[]
+    for x in xs
+        push!(tasks, Threads.@spawn (enter(); f(x)))
+    end
+    ended_all(tasks)
 end
 
 # The results of `tasks`, in order, once every one has ended: what the first
@@ -749,7 +766,7 @@ end
 # Copy each of `xs` into the buffer of the argument at the same place among
 # `positions`, each on its argument's device; `paths()` names them, where
 # one is on another device than the program was prepared with it on.
-function bind_leaves!(ex, positions, xs, paths)
+Base.@nospecializeinfer function bind_leaves!(ex::Executable, positions, xs, @nospecialize(paths))
     length(positions) == length(xs) || throw(ArgumentError("expected $(length(positions)) inputs, got $(length(xs))"))
     given = [j for j in eachindex(positions) if positions[j] !== nothing]
     misplaced = [positions[j] for j in given if !read_on(ex.argument_devices[positions[j]], xs[j])]

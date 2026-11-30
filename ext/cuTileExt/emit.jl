@@ -423,7 +423,8 @@ Base.@nospecializeinfer over_tiles(@nospecialize(f), args) = :($f.($(map(as_type
 as_typed(x::Number) = :($(Ref)($x))
 as_typed(x) = x
 
-apply_tiles(t::Apply, args) = t.f isa Cast ? converted_tile(t.eltype, only(args)) : over_tiles(t.f, args)
+Base.@nospecializeinfer apply_tiles(t::Apply, @nospecialize(args)) =
+    t.f isa Cast ? converted_tile(t.eltype, only(args)) : over_tiles(t.f, args)
 
 # Statements for `roots`, each subterm once, at the tile of block indices
 # `indices` (one per tile axis). `names` maps terms already in scope (loads
@@ -625,7 +626,8 @@ lane_shape(rank, axis, lanes) = ntuple(q -> q == axis ? lanes : 1, rank)
 
 # Whether each of `lanes` along `shape`'s axis, in the block `block` of tiles of
 # that many, lies inside `extent`.
-lanes_inside(lanes, extent, shape, block) = :(reshape($(ct.arange)($lanes), $shape) .<= Int32($extent) - ($block - Int32(1)) * Int32($lanes))
+Base.@nospecializeinfer lanes_inside(lanes, extent, @nospecialize(shape), @nospecialize(block)) =
+    :(reshape($(ct.arange)($lanes), $shape) .<= Int32($extent) - ($block - Int32(1)) * Int32($lanes))
 
 conjoined(masks) = foldl((a, b) -> :($a .& $b), masks)
 

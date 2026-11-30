@@ -202,8 +202,8 @@ program, runs on its own, whatever device the caller is on. An executable's
 steps are put on theirs by `walk` alone. A target of no devices, as the CPU,
 runs `f()` as it is.
 """
-on_device(f, target::Target) = on_device(f, target, home_device(target))
-on_device(f, ::Target, device) = f()
+Base.@nospecializeinfer on_device(@nospecialize(f), target::Target) = on_device(f, target, home_device(target))
+Base.@nospecializeinfer on_device(@nospecialize(f), ::Target, device) = f()
 
 function default_target(inputs)
     for leaf in leaves(inputs)
@@ -489,7 +489,7 @@ own, or the reader's of a lane, where a crossing's run is built and expects
 to run (see `crossing`). A target whose lanes are streams of their own
 enters them here.
 """
-on_stream(f, target::Target, stream) = on_device(f, target, last(stream))
+Base.@nospecializeinfer on_stream(@nospecialize(f), target::Target, stream) = on_device(f, target, last(stream))
 
 """
     task_stream(target) -> stream
@@ -581,7 +581,7 @@ False when the graph cannot be changed so, and must be recorded again
 (`recapture`). The steps themselves, a target's graph without graphs, read
 where their launches read: true.
 """
-retarget!(::Target, graph, steps, moves, repoint) = true
+Base.@nospecializeinfer retarget!(::Target, @nospecialize(graph), @nospecialize(steps), @nospecialize(moves), @nospecialize(repoint)) = true
 
 "Launch `graph`, what `capture` recorded on `target`."
 replay(target::Target, steps) = foreach(s -> run!(target, s), steps)
