@@ -334,12 +334,13 @@ has_product(c::Context, r) = (sums = fold_sums(c, r); sums !== nothing && any(s 
 # what the kernel stores storable (see `storable`).
 function expressible_over(c::Context)
     g = c.g
+    applies = Apply[]
     for m in members(g)
         val = g.values[m]
         val.eltype <: TILE_TYPES || return false
         m in g.reductions && !tile_fold(val.fold, term_eltype(g.terms[m], g)) && return false
         m in g.outputs && val.dims == g.domain && return false
-        terms_expressible(c, (g.terms[m],); stats = true) || return false
+        collect_expressible!(applies, c, (g.terms[m],), true, true) || return false
     end
-    storable(c)
+    storable(c) && all_lowered(applies, g)
 end

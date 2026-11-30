@@ -66,18 +66,45 @@ end
     @test isapprox(Array(only(C.leaves(outputs(execute!(ex)))))[], interpret(p, x); rtol = 1.0e-4)
 end
 
-@testset "core Tile IR scalar primitives skip trial compilation" begin
+@testset "scalar lowering trials run per architecture, deduplicate, and cache on disk" begin
     X = Base.get_extension(Tempest, :cuTileExt)
+    arch = X.ct.device_sm_arch()
     x = single(data(256, 64)) ./ 4
     C.forget_session!()
-    # Core primitives (`+`, `*`, `exp`, `sqrt`, `<=`, `ifelse`, `/`) bypass `LOWERED` trials.
-    p_core = trace(x -> sum(ifelse.(x .<= 0.0f0, exp.(x) .+ 1.0f0, sqrt.(abs2.(x) .+ 1.0f0) ./ 2.0f0)), x)
-    ex_core = prepare(p_core, CuArray(x))
-    @test length(X.LOWERED) == 0
-    @test isapprox(Array(only(C.leaves(outputs(execute!(ex_core)))))[], interpret(p_core, x); rtol = 1.0e-4)
-    # Transcendentals like `tanh` and unsupported functions like `exp10` still go through `LOWERED`.
-    p_tanh = trace(x -> sum(tanh.(x)), x)
-    ex_tanh = prepare(p_tanh, CuArray(x))
-    @test length(X.LOWERED) >= 1
-    @test isapprox(Array(only(C.leaves(outputs(execute!(ex_tanh)))))[], interpret(p_tanh, x); rtol = 1.0e-4)
+    # Core primitives (`+`, `*`, `exp`, `sqrt`, `<=`, `ifelse`, `/`, `abs2`) all go
+    # through per-architecture `LOWERED` trials rather than a hardcoded allowlist.
+    p = trace(x -> sum(ifelse.(x .<= 0.0f0, exp.(x) .+ 1.0f0, sqrt.(abs2.(x) .+ 1.0f0) ./ (abs2.(x) .+ 2.0f0))), x)
+    ex1 = prepare(p, CuArray(x))
+    @test isapprox(Array(only(C.leaves(outputs(execute!(ex1)))))[], interpret(p, x); rtol = 1.0e-4)
+    g1 = first(C.group_views(ex1))
+    applies = C.Apply[]
+    for m in C.members(g1), t in C.subterms((g1.terms[m],))
+        t isa C.Apply && push!(applies, t)
+    end
+    # Within the session, `LOWERED` answers are reused without compiling or loading trials again.
+    before_reuse = C.cache_counts()
+    @test X.all_lowered(applies, g1)
+    @test C.cache_counts() == before_reuse
+    keys1 = @lock X.LOWERED.lock collect(keys(C.answers(X.LOWERED)))
+    funcs1 = Set{Any}(k[1] for k in keys1)
+    @test issubset([<=, exp, +, sqrt, abs2, /, ifelse], funcs1)
+    @test all(k -> k[5] == arch, keys1)
+    # After forgetting session tables, concurrent batched trials reload each unique trial
+    # once from the disk cache without recompiling.
+    C.forget_session!()
+    before_reload = C.cache_counts()
+    t1 = Threads.@spawn X.all_lowered(applies, g1)
+    t2 = Threads.@spawn X.all_lowered(applies, g1)
+    @test fetch(t1) && fetch(t2)
+    after_reload = C.cache_counts()
+    @test after_reload.compiled == before_reload.compiled
+    @test after_reload.loaded - before_reload.loaded == length(X.LOWERED)
+    @test length(X.LOWERED) >= 7
+    # Literal arguments with distinct types (`Int64` vs `Float32`) do not collide in `LOWERED`.
+    p_lit = trace(x -> sum((x .+ 1) .+ (x .+ 1.0f0)), x)
+    ex_lit = prepare(p_lit, CuArray(x))
+    @test isapprox(Array(only(C.leaves(outputs(execute!(ex_lit)))))[], interpret(p_lit, x); rtol = 1.0e-4)
+    lit_keys = @lock X.LOWERED.lock collect(keys(C.answers(X.LOWERED)))
+    plus_lit_keys = filter(k -> k[1] === (+) && any(a -> a[1] === :literal, k[3]), lit_keys)
+    @test length(plus_lit_keys) >= 2
 end

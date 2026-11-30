@@ -1094,27 +1094,35 @@ end
 # 128×16 pairs, 131072, compiled in 47 s).
 const RECOMPUTED_ELEMENTS = 16384
 
-function fold_expressible(c::Context, t::Recomputed)
+function fold_expressible(c::Context, t::Recomputed, applies::Vector{Apply}, collect_applies::Bool)
     val = c.g.values[t.value]
     tile_fold(val.fold, term_eltype(t.body, c.g)) && length(t.extents) == 1 || return false
     e = fold_context(c, t)
     bilinear_over(e, val.fold, t.body, length(c.s.tiling) + 1) !== nothing ||
         prod(spanned_shape(e, t.body)) <= RECOMPUTED_ELEMENTS || return false
-    terms_expressible(e, (t.body,))
+    collect_expressible!(applies, e, (t.body,), false, collect_applies)
 end
 
-# Whether the generator can lower every subterm of `roots`.
-function terms_expressible(c::Context, roots; stats = false)
+# Structural expressibility check for `roots`, appending `Apply` terms to
+# `applies` when `collect_applies` is true so all lowering trials run together.
+function collect_expressible!(applies::Vector{Apply}, c::Context, roots, stats::Bool, collect_applies::Bool)
     for s in subterms(roots)
         s isa Stat && !stats && return false
-        s isa Recomputed && !fold_expressible(c, s) && return false
+        s isa Recomputed && !fold_expressible(c, s, applies, collect_applies) && return false
         s isa Ix && !positional(s) && return false
         s isa Apply && !tile_type(s.eltype) && return false
         s isa Lit && s.value isa Float64 && return false
         s isa Load && !loadable(c, s) && return false
-        s isa Apply && !lowered(s, c.g) && return false
+        collect_applies && s isa Apply && push!(applies, s)
     end
     true
+end
+
+# Whether the generator can lower every subterm of `roots`.
+function terms_expressible(c::Context, roots; stats::Bool = false, check_lowered::Bool = true)
+    applies = Apply[]
+    collect_expressible!(applies, c, roots, stats, check_lowered) || return false
+    check_lowered ? all_lowered(applies, c.g) : true
 end
 
 # Recomputed folds of `roots` that do not move along tile axes `along` (the

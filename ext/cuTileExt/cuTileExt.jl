@@ -434,6 +434,7 @@ end
 # are checked with a schedule.
 function expressible(g::GroupView)
     collapse_axes(g) === nothing && return false
+    applies = Apply[]
     for m in members(g)
         val = g.values[m]
         val.eltype <: TILE_TYPES || return false
@@ -444,10 +445,10 @@ function expressible(g::GroupView)
             t isa Apply && !tile_type(t.eltype) && return false
             t isa Lit && t.value isa Float64 && return false
             t isa Load && !(g.values[t.value].eltype <: TILE_TYPES) && return false
-            t isa Apply && !lowered(t, g) && return false
+            t isa Apply && push!(applies, t)
         end
     end
-    true
+    all_lowered(applies, g)
 end
 
 function resident_tile(rows, columns)
@@ -814,9 +815,9 @@ end
 # recomputes over the tiling they extend, and the indices the keys of its folds
 # by key read; each fold over other axes than the swept ones reduces whole
 # tile axes; and what the kernel stores it can store (`storable`).
-recomputing_fits(c) = all(m -> terms_expressible(c, (c.g.terms[m],); stats = true), members(c.g)) &&
-    all(a -> loadable(c, Load(a.value, a.index); index = true), key_atoms(c.g)) &&
-    all(r -> fold_tiles(c, r) !== nothing, partial_folds(c)) && storable(c)
+recomputing_fits(c) = all(a -> loadable(c, Load(a.value, a.index); index = true), key_atoms(c.g)) &&
+    all(r -> fold_tiles(c, r) !== nothing, partial_folds(c)) && storable(c) &&
+    terms_expressible(c, [c.g.terms[m] for m in members(c.g)]; stats = true)
 
 # Candidates: of a kernel that is not a product's, its product folds, the
 # most that split the axes alike, apart from its other folds, and apart from

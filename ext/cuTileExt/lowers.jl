@@ -37,54 +37,104 @@ end
 
 Implement.lowers(::cuTileGenerator, ::CUDATarget, t, g) = lowered(t, g)
 
-# Core Tile IR scalar primitives that cuTile always lowers over tile types
-# without branching control flow. Skipping trial compilation for these avoids
-# compiling/loading ~16 trial kernels per model while transcendentals (`tanh`,
-# `^`, `exp10`, `log10`, `expm1`, ...) and user functions still run `trial`.
-Base.@nospecializeinfer function builtin_lowered(@nospecialize(f), @nospecialize(kinds), @nospecialize(R))
-    if f === identity || f === (+) || f === (-) || f === (*) || f === abs2
-        R <: TILE_TYPES && R !== Bool || return false
-        for i in 1:nfields(kinds)
-            pair = getfield(kinds, i)
-            getfield(pair, 1) === :literal || getfield(pair, 2) !== Bool || return false
-        end
-        return true
+# Whether every element of `kinds` is a literal or a tile-typed argument,
+# read by fields so nothing compiles per tuple type.
+Base.@nospecializeinfer function all_tile_kinds(@nospecialize(kinds))
+    for i in 1:nfields(kinds)
+        pair = getfield(kinds, i)
+        getfield(pair, 1) === :literal || getfield(pair, 2) <: TILE_TYPES || return false
     end
-    (f === (==) || f === (!=) || f === (<) || f === (<=) || f === (>) || f === (>=)) && return R === Bool
-    f === ifelse && return nfields(kinds) == 3 && getfield(getfield(kinds, 1), 2) === Bool && R <: TILE_TYPES
-    if f === (/) || f === exp || f === sqrt
-        (R === Float32 || R === Float64) || return false
-        for i in 1:nfields(kinds)
-            pair = getfield(kinds, i)
-            getfield(pair, 1) === :literal && continue
-            x = getfield(pair, 2)
-            (x === Float32 || x === Float64) || return false
-        end
-        return true
+    true
+end
+
+# The `(f, kinds, R)` triple to trial for `t::Apply` in `g`, or `nothing` when
+# `t` needs no trial: lowered directly (`own`), applied to literals alone on
+# the host, or over non-tile types that `expressible` rejects. A literal names
+# its type beside its placeholder so `2::Int64` and `2.0f0::Float32` do not
+# collide in `LOWERED` while hashing apart in the kernel cache.
+function lowering_query(t::Apply, g)
+    (own(t.f) || all_elements(a -> a isa Lit, t.args)) && return nothing
+    kinds = map_elements(a -> a isa Lit ? (:literal, typeof(a.value), placeholder(a.value)) : (:tile, term_eltype(a, g)), t.args)
+    all_tile_kinds(kinds) && t.eltype <: TILE_TYPES || return nothing
+    (t.f, kinds, t.eltype)
+end
+
+spawn_trial(job::LoweringTrial, key::Vector{Any}) = Threads.@spawn Tempest.Compiler.once!(job, LOWERED_IN_FLIGHT, key)
+
+function fetch_trial(task::Task)
+    try
+        fetch(task)
+    catch err
+        err isa TaskFailedException ? throw(err.task.exception) : rethrow()
     end
-    false
 end
 
 """
 Whether the generator lowers `t`, an `Apply` in `g`. True for what it lowers
-itself, for core Tile IR primitives (`builtin_lowered`), for a function of
-literals, which it applies on the host, for arguments or results it has no
-tiles for, which `expressible` rejects, and while a preparation compiles
-nothing (`compiling`).
+itself, for a function of literals, which it applies on the host, for
+arguments or results it has no tiles for, which `expressible` rejects, and
+while a preparation compiles nothing (`compiling`).
 """
 function lowered(t::Apply, g)
-    (own(t.f) || all_elements(a -> a isa Lit, t.args)) && return true
-    kinds = map_elements(a -> a isa Lit ? (:literal, placeholder(a.value)) : (:tile, term_eltype(a, g)), t.args)
-    all(((kind, x),) -> kind === :literal || x <: TILE_TYPES, kinds) && t.eltype <: TILE_TYPES || return true
-    builtin_lowered(t.f, kinds, t.eltype) && return true
     Implement.compiling() || return true
+    q = lowering_query(t, g)
+    q === nothing && return true
+    f, kinds, R = q
     arch = ct.device_sm_arch()
-    key = Any[t.f, Tempest.Compiler.definitions((t.f,)), kinds, t.eltype, arch]
+    key = Any[f, Tempest.Compiler.definitions((f,)), kinds, R, arch]
     found = get(LOWERED, key, nothing)
     found === nothing || return found
     asked = Tempest.Compiler.session()
-    res = Tempest.Compiler.once!(LoweringTrial(t.f, kinds, t.eltype, arch), LOWERED_IN_FLIGHT, key)
+    res = Tempest.Compiler.once!(LoweringTrial(f, kinds, R, arch), LOWERED_IN_FLIGHT, key)
     get!(LOWERED, key, res, asked)
+end
+
+# Whether the generator lowers every `Apply` in `applies` for `g`, running any
+# uncached unique trials concurrently in one burst and deduplicating against
+# `LOWERED_IN_FLIGHT` across tasks.
+function all_lowered(applies::Vector{Apply}, g::GroupView)
+    isempty(applies) && return true
+    Implement.compiling() || return true
+    arch = nothing
+    pending_keys = Vector{Any}[]
+    pending_jobs = LoweringTrial[]
+    pending_asked = UInt[]
+    for t in applies
+        q = lowering_query(t, g)
+        q === nothing && continue
+        f, kinds, R = q
+        arch === nothing && (arch = ct.device_sm_arch())
+        key = Any[f, Tempest.Compiler.definitions((f,)), kinds, R, arch]
+        found = get(LOWERED, key, nothing)
+        if found !== nothing
+            found || return false
+            continue
+        end
+        key in pending_keys && continue
+        push!(pending_keys, key)
+        push!(pending_jobs, LoweringTrial(f, kinds, R, arch))
+        push!(pending_asked, Tempest.Compiler.session())
+    end
+    n = length(pending_keys)
+    n == 0 && return true
+    if n == 1
+        res = Tempest.Compiler.once!(pending_jobs[1], LOWERED_IN_FLIGHT, pending_keys[1])
+        return get!(LOWERED, pending_keys[1], res, pending_asked[1])
+    end
+    tasks = Vector{Task}(undef, n)
+    for i in 1:n
+        tasks[i] = spawn_trial(pending_jobs[i], pending_keys[i])
+    end
+    for i in 1:n
+        try wait(tasks[i]) catch end
+    end
+    ok = true
+    for i in 1:n
+        res = fetch_trial(tasks[i])
+        get!(LOWERED, pending_keys[i], res, pending_asked[i])
+        ok &= res
+    end
+    ok
 end
 
 # A literal argument enters the trial as a two of its type, so that a
@@ -99,9 +149,14 @@ trial_storage(T) = T === Bool ? Int32 : T
 Base.@nospecializeinfer function trial_spec(@nospecialize(f), @nospecialize(kinds), @nospecialize(R))
     types = DataType[trial_storage(R)]
     params, body, args = Symbol[], Expr[], Any[]
-    for (i, pair) in enumerate(kinds)
-        kind, x = pair
-        kind === :literal && (push!(args, x); continue)
+    for i in 1:nfields(kinds)
+        pair = getfield(kinds, i)
+        kind = getfield(pair, 1)
+        if kind === :literal
+            push!(args, getfield(pair, nfields(pair)))
+            continue
+        end
+        x = getfield(pair, 2)
         a, y = Symbol(:arg, i), Symbol(:t, i)
         push!(types, trial_storage(x))
         push!(params, a)
@@ -126,9 +181,9 @@ end
 Base.@nospecializeinfer function trial(@nospecialize(f), @nospecialize(kinds), @nospecialize(R), arch::VersionNumber)
     source, arrays = trial_spec(f, kinds, R)
     tt = Tuple{map(Core.Typeof, arrays)...}
-    groups = alias_groups(arrays)
     try
-        compiled_binary(Tempest.Compiler.generated(source), tt, nothing, nothing, groups, arch)
+        # Trial arrays are 1 TiB apart and never alias (`()`).
+        compiled_binary(Tempest.Compiler.generated(source), tt, nothing, nothing, (), arch)
         true
     catch err
         err isa InterruptException && rethrow()

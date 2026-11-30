@@ -108,7 +108,9 @@ function transposable(c::Context, r, σ, m, d)
     takes_additions(g, r) || return nothing
     t = renamed(g.terms[r], σ, d)
     (t === nothing || bilinear_over(c, SumFold(), t, m) === nothing) && return nothing
-    terms_expressible(c, (t,)) || return nothing
+    # `t` only renames variables of `g.terms[r]` in an already-claimed group,
+    # so its scalar functions were already verified by `expressible_over`.
+    terms_expressible(c, (t,); check_lowered = false) || return nothing
     view_of(g, r, map(e -> IR.substitute(e, σ, d), g.placement[r]), groups(c)...) === nothing ? nothing : t
 end
 

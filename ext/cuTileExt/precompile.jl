@@ -127,9 +127,10 @@ if !isdefined(PrecompileTools, :workload_enabled) || PrecompileTools.workload_en
             # object cache, so `trial_spec` and `content_key` compile once here.
             for (f, kinds, R) in ((+, ((:tile, Float32), (:tile, Float32)), Float32),
                     (exp, ((:tile, Float32),), Float32),
-                    (ifelse, ((:tile, Bool), (:tile, Float32), (:literal, 2.0f0)), Float32))
+                    (ifelse, ((:tile, Bool), (:tile, Float32), (:literal, Float32, 2.0f0)), Float32))
+                all_tile_kinds(kinds)
                 src, arrays = trial_spec(f, kinds, R)
-                Tempest.Compiler.content_key("cuTile kernel", src, Tuple{map(Core.Typeof, arrays)...}, alias_groups(arrays); checked = true)
+                Tempest.Compiler.content_key("cuTile kernel", src, Tuple{map(Core.Typeof, arrays)...}, (); checked = true)
             end
         end
     end
@@ -138,6 +139,9 @@ if !isdefined(PrecompileTools, :workload_enabled) || PrecompileTools.workload_en
     # would write the cache.
     precompile(Tuple{Compilation})
     precompile(Tuple{LoweringTrial})
+    precompile(Tuple{typeof(spawn_trial), LoweringTrial, Vector{Any}})
+    precompile(Tuple{typeof(fetch_trial), Task})
+    precompile(Tuple{typeof(all_lowered), Vector{Apply}, GroupView})
     precompile(Tuple{typeof(trial), Any, Any, Any, VersionNumber})
     precompile(Tuple{typeof(compiled_binary), Any, Any, Any, Any, Any, VersionNumber})
     precompile(Tuple{typeof(compiled_function), Any, Any, Any, Any, Any})
