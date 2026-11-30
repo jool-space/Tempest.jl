@@ -213,3 +213,8 @@ end
 "Compile (or load) `f` for `args` and return its launch on `grid`."
 tile_launch(@nospecialize(f), @nospecialize(args), @nospecialize(grid); occupancy = nothing, workers = nothing) =
     TileLaunch(tile_function(f, args; occupancy, workers), f, args, grid)
+
+# Local memory per thread (bytes) and register count queried from the loaded
+# driver function: local_bytes > 0 indicates register spilling to local memory.
+local_bytes(fun::CuFunction) = Int(CUDACore.attributes(fun)[CUDACore.FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES])
+register_count(fun::CuFunction) = Int(CUDACore.attributes(fun)[CUDACore.FUNC_ATTRIBUTE_NUM_REGS])

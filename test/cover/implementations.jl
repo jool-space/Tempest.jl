@@ -414,3 +414,42 @@ C.build_claim(::ChainVariant, claim, target, g, buffers, _) = g.reference(target
     all_opts = run_search(:all, (:base => 100e-6, :tied => 99e-6, :faster => 101e-6, :from_tied => 99e-6, :from_faster => 101e-6))
     @test :from_tied in all_opts && :from_faster in all_opts
 end
+
+# SpillFallback handling: a spilling claim is refused in favor of any
+# non-spilling claim (without spuriously splitting the group), and when every
+# claim spills, the least-spilling built fallback runs (or the floor if no
+# fallback was built).
+struct SpillChoice{Mode} <: C.Implementation end
+C.claims(::SpillChoice, ::T.CPUTarget, g) = g.kind === :pointwise ? [:big, :small] : []
+C.estimate(::SpillChoice, claim, target, g) = [C.Work(0.0)]
+function C.build_claim(::SpillChoice{Mode}, claim, target, g, buffers, _) where {Mode}
+    built = g.reference(target, buffers)
+    if Mode === :one_clean
+        claim === :big && throw(C.Implement.SpillFallback("big spilled", built, 256))
+        return built
+    elseif Mode === :all_spill
+        bytes = claim === :big ? 256 : 32
+        throw(C.Implement.SpillFallback("$claim spilled $bytes", built, bytes))
+    else
+        throw(C.Implement.SpillFallback("$claim ruled out", nothing, 0))
+    end
+end
+
+@testset "SpillFallback picks clean claim, least-spilling fallback, or floor" begin
+    x = data(8, 8)
+    p = trace(x -> exp.(x) .+ 1, x)
+    ref = interpret(p, x)
+    # 1. `:big` spills, `:small` builds cleanly -> picks `:small` without splitting.
+    ex1 = @test_logs (:warn, r"failed to build") match_mode = :any prepare(p, x; target = T.CPUTarget(SpillChoice{:one_clean}()))
+    @test length(ex1.plan.groups) == 1
+    @test only(ex1.decisions).choice.claim === :small
+    @test isapprox(only(C.leaves(outputs(execute!(ex1)))), ref; rtol = 1.0e-12)
+    # 2. Both claims spill with built fallbacks -> picks least-spilling (`:small`, 32 < 256).
+    ex2 = @test_logs (:warn, r"failed to build") match_mode = :any prepare(p, x; target = T.CPUTarget(SpillChoice{:all_spill}()))
+    @test only(ex2.decisions).choice.claim === :small
+    @test isapprox(only(C.leaves(outputs(execute!(ex2)))), ref; rtol = 1.0e-12)
+    # 3. Both claims throw SpillFallback with `built === nothing` -> falls back cleanly to floor.
+    ex3 = @test_logs (:warn, r"failed to build") match_mode = :any prepare(p, x; target = T.CPUTarget(SpillChoice{:all_empty}()))
+    @test only(ex3.decisions).choice.implementation === nothing
+    @test isapprox(only(C.leaves(outputs(execute!(ex3)))), ref; rtol = 1.0e-12)
+end

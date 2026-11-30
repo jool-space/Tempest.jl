@@ -416,7 +416,7 @@ function proposals(d::Decider, base::Plan, region::Region = whole_plan(base), se
         end
     end
     for g in view(base.groups, region.groups)
-        isempty(failures(d, base, g)) && !unlowered(d, base, g) && continue
+        !locked_out(d, base, g) && !unlowered(d, base, g) && continue
         for v in recomputed_maps(base, g)
             Store(v) in proposed && continue
             push!(found, (Store(v), nothing))
@@ -448,6 +448,17 @@ value riding reads, or where the graphs number their values apart; and the graph
 (`changed_forms`). `known` holds the plans' groups' identities (see
 `identities!`).
 """
+# Whether an implementation that failed to build a claim on `g` has no
+# remaining non-failed claims on `g`: storing a map of `g` apart may let it
+# claim the rest, whereas a group where that implementation still has a working
+# claim (e.g. a smaller tile after a larger one spilled) needs no splitting.
+function locked_out(d::Decider, p::Plan, g::Group)
+    fs = failures(d, p, g)
+    isempty(fs) && return false
+    claims = priced!(d, p, g)
+    any(f -> !any(o -> o.implementation !== nothing && label(o.implementation) == f.implementation && !haskey(d.failed, o.key), claims), fs)
+end
+
 function region(d::Decider, p::Plan, was::Plan, known, failed, changed_forms, a::Around = Around(p, Vector{Int}()))
     ids, after = identities!(known, p)
     ids_was, before = identities!(known, was)
@@ -462,7 +473,7 @@ function region(d::Decider, p::Plan, was::Plan, known, failed, changed_forms, a:
         foreach(v -> v <= length(p.owner) && p.owner[v] != 0 && push!(groups, p.owner[v]), direct_reads(was.graph, was.groups[j]))
     end
     if length(d.failed) > failed
-        foreach(k -> isempty(failures(d, p, p.groups[k])) || push!(groups, k), eachindex(p.groups))
+        foreach(k -> locked_out(d, p, p.groups[k]) && push!(groups, k), eachindex(p.groups))
     end
     owner(q, ids_q, v) = q.owner[v] == 0 ? nothing : ids_q[q.owner[v]]
     # Two graphs of other lengths, a result copied in one form and not in

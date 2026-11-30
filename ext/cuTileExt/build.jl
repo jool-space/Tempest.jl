@@ -906,9 +906,59 @@ function emitted_key(s::TileSchedule)
         nothing, s.swizzle, s.precision, opts]
 end
 
+# Schedules that spilled to local memory in this session, keyed by group
+# structure and non-tile schedule parameters (including occupancy): each entry
+# is `(tiles, workers)`, ruling out any schedule with the same parameters whose
+# tiles are strictly larger and with no more worker warps.
+struct SpillList
+    lock::ReentrantLock
+    entries::Vector{Tuple{Vector{Int}, Int}}
+end
+
+SpillList() = SpillList(ReentrantLock(), Tuple{Vector{Int}, Int}[])
+
+const SPILLED = Tempest.Compiler.SessionTable{Vector{Any}, SpillList}()
+
+function spill_key(g::GroupView, s::TileSchedule)
+    Any[derived(g), s.sketch, Any[(Tuple(ax.axes), ax.extent, ax.reduced, ax.chunk) for ax in s.tiling],
+        s.splits, s.occupancy, s.swizzle, s.precision, s.options.transposes, s.options.inner]
+end
+
+spill_entry(s::TileSchedule) = (Int[ax.tile for ax in s.tiling], something(s.options.workers, DEFAULT_WORKERS))
+
+function spilled_already(g::GroupView, s::TileSchedule)
+    list = get(SPILLED, spill_key(g, s), nothing)
+    list === nothing && return false
+    tiles, workers = spill_entry(s)
+    # Only dominate strictly larger tiles (so the exact same schedule can still
+    # supply its cached `built` as a least-spilling fallback if every claim
+    # spills). For a product, a depth below 32 (e.g. K=16) can lower to a
+    # different pipeline schedule than K>=32, so only dominate larger K when
+    # stiles[2] >= 32.
+    product = s.sketch === :product
+    @lock list.lock any(list.entries) do (stiles, sworkers)
+        length(tiles) == length(stiles) &&
+            workers <= sworkers &&
+            any(i -> tiles[i] > stiles[i], eachindex(tiles)) &&
+            all(eachindex(tiles)) do i
+                product && i == 2 && stiles[i] < 32 ? tiles[i] == stiles[i] : tiles[i] >= stiles[i]
+            end
+    end
+end
+
+function record_spill!(g::GroupView, s::TileSchedule)
+    list = get!(() -> SpillList(), SPILLED, spill_key(g, s))
+    entry = spill_entry(s)
+    @lock list.lock (entry in list.entries || push!(list.entries, entry))
+    nothing
+end
+
 # A fold by key in the storage of the contents it starts from (see
 # `Tempest.Compiler.storage`) starts from them there.
 function build_claim(::cuTileGenerator, claim::Claim, target, g::GroupView, buffers, _)
+    check_spill = !(claim.schedule.sketch === :product && named_tile() !== nothing)
+    check_spill && spilled_already(g, claim.schedule) &&
+        throw(Implement.SpillFallback("cuTile kernel ruled out: a smaller tile of this schedule spilled to local memory", nothing, 0))
     c = Context(g, claim.schedule)
     held = filter(r -> g.values[r].into isa Load && Tempest.Compiler.same_storage(buffers[g.values[r].into.value], buffers[r]), keyed_folds(c))
     order = numbering(g)
@@ -921,12 +971,17 @@ function build_claim(::cuTileGenerator, claim::Claim, target, g::GroupView, buff
         kernels = schedule_kernels(c, workspaces; held)
         e = get!(EMITTED, key, Emitted(kernels, workspaces, Any[Tempest.Compiler.generated(source(k)) for k in kernels], numbers), asked)
     end
-    launch_kernels(e, order, buffers, claim.schedule, target)
+    try
+        launch_kernels(e, order, buffers, claim.schedule, target; check_spill)
+    catch err
+        err isa Implement.SpillFallback && record_spill!(g, claim.schedule)
+        rethrow()
+    end
 end
 
 # The kernels of `e` launched on the values of a group whose `numbering` is
 # `order`.
-function launch_kernels(e::Emitted, order, buffers, schedule, target)
+function launch_kernels(e::Emitted, order, buffers, schedule, target; check_spill::Bool = true)
     value(v) = order[e.numbers[v]]
     # Of each workspace's element type: a table of `Any`, filled by a loop, so
     # that it is made by code compiled once whatever the types.
@@ -941,6 +996,15 @@ function launch_kernels(e::Emitted, order, buffers, schedule, target)
         occupancy = k.uses_occupancy ? schedule.occupancy : nothing
         workers = k.uses_workers ? schedule.options.workers : nothing
         launch = tile_launch(f, arrays, k.grid; occupancy, workers)
+        spilled = check_spill ? local_bytes(launch.fun) : 0
+        # A non-product schedule's heuristic occupancy hint (e.g. resident
+        # occupancy 8 capping threads to 32 registers) can force spills;
+        # step it down before refusing the schedule.
+        while spilled > 0 && k.uses_occupancy && schedule.sketch !== :product && occupancy !== nothing
+            occupancy = occupancy > 1 ? occupancy ÷ 2 : nothing
+            launch = tile_launch(f, arrays, k.grid; occupancy, workers)
+            spilled = local_bytes(launch.fun)
+        end
         # Where each value's array starts among the parameters: after the
         # kernel function's captured values and the arrays before it.
         at = length(flatten!(Any[], f))
@@ -953,9 +1017,16 @@ function launch_kernels(e::Emitted, order, buffers, schedule, target)
             end
             at += length(flatten!(Any[], a))
         end
-        (launch, places)
+        (launch, places, spilled)
     end
-    (TileRun(first.(built), last.(built), (scratch, buffers)), BuiltTiles(schedule, e.kernels))
+    result = (TileRun(first.(built), getindex.(built, 2), (scratch, buffers)), BuiltTiles(schedule, e.kernels))
+    max_spill = maximum(last, built; init = 0)
+    if max_spill > 0
+        worst = built[argmax(last.(built))]
+        regs = register_count(worst[1].fun)
+        throw(Implement.SpillFallback("cuTile kernel spilled $max_spill bytes/thread to local memory ($regs registers/thread)", result, max_spill))
+    end
+    result
 end
 
 """

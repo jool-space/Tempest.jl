@@ -18,7 +18,7 @@ full_precision(target, T) = T === Float32 && target.precision === :full
 # steps 128 deep, as Vallmo's kernel does; a product whose factor recomputes
 # a fold, attention's scores, does that work once per step and block, so it
 # keeps its rows in one tile.
-product_outputs(target, T; recomputing) = recomputing ? ((128, 128), (64, 128)) :
+product_outputs(target, T; recomputing) = recomputing ? (full_precision(target, T) ? ((64, 64), (64, 128), (32, 64), (32, 32)) : ((128, 128), (64, 128), (64, 64))) :
     full_precision(target, T) ? ((64, 64), (128, 64), (64, 128), (32, 64)) : ((128, 128), (128, 64), (64, 128), (64, 64))
 product_depths(target, T; recomputing) = full_precision(target, T) ? (16, 32) : recomputing ? (16, 32, 64) : (32, 64, 128)
 
@@ -77,16 +77,26 @@ function product_split(tiling, tm, tn, tk, splittable)
     splittable && blocks < SPLIT_KEPT_BLOCKS[1] ? split_count(k, tk, blocks) : 1
 end
 
-# Live register-file budget for a product CTA: a single 128×128 Float32
-# accumulator is 64 KB, and past ~128 KB of live tiles (accumulators plus sweep
-# operands, or epilogue stats, loads, gathers and multiple outputs) tileiras
-# spills heavily (W0001 RegisterPressure), bloating both compile time (7–10 s
-# and 2–3 MB CUBINs) and GPU runtime (+30–44%).
-const PRODUCT_BYTES = 2 * HELD_BYTES
+# Per-block register-file capacity of a cuTile CTA: each thread has at most
+# 255 32-bit registers in PTX (1020 bytes), and tileiras assigns `workers`
+# warps of 32 threads (defaulting to 4 worker warps = 128 threads ≈ 128 KB;
+# 8 worker warps = 256 threads ≈ 255 KB). Used as a pre-build filter to skip
+# tiles sure to spill before invoking tileiras; the built kernel's driver
+# local-memory attribute (`local_bytes`) is the exact check.
+const DEFAULT_WORKERS = 4
+const WARP_SIZE = 32
+const MAX_REGS_PER_THREAD = 255
+cta_register_bytes(workers) = something(workers, DEFAULT_WORKERS) * WARP_SIZE * MAX_REGS_PER_THREAD * 4
+
+# Lanes of reduction `r`'s accumulator tile: the kept tile axes its term spans.
+function stat_lanes(c::Context, r)
+    spans = tile_spans(c, c.g.terms[r])
+    prod(q -> spans[q] && !c.s.tiling[q].reduced ? tile(c)[q] : 1, eachindex(c.s.tiling); init = 1)
+end
 
 function product_sweep_bytes(c::Context)
     acc = sum(c.g.reductions; init = 0.0) do r
-        prod(spanned_shape(c, Stat(r)); init = 1) * sizeof(accumulator(c, r))
+        stat_lanes(c, r) * sizeof(accumulator(c, r))
     end
     loads_bytes = 0.0
     for s in subterms([c.g.terms[r] for r in c.g.reductions])
@@ -102,23 +112,19 @@ function product_epilogue_bytes(c::Context)
     bytes = 0.0
     for s in subterms([c.g.terms[m] for m in outs])
         if s isa Stat
-            bytes += prod(spanned_shape(c, s); init = 1) * sizeof(c.g.values[s.value].eltype)
+            bytes += stat_lanes(c, s.value) * sizeof(c.g.values[s.value].eltype)
         elseif s isa Load && mentions_within(s, length(c.g.domain))
-            # A gathered load also materializes a 64-bit address, 32-bit index
-            # and mask per lane in registers (~+12 bytes/lane).
-            per_lane = sizeof(c.g.values[s.value].eltype) + (gathers(s) ? 12 : 0)
+            # A gathered load also materializes an Int32 lane index tile and a
+            # 64-bit pointer per lane.
+            per_lane = sizeof(c.g.values[s.value].eltype) + (gathers(s) ? sizeof(Int32) + sizeof(Ptr{Cvoid}) : 0)
             bytes += prod(spanned_shape(c, s); init = 1) * per_lane
-        end
-    end
-    if length(outs) > 1
-        bytes += sum(outs[2:end]; init = 0.0) do m
-            prod(spanned_shape(c, c.g.terms[m]); init = 1) * sizeof(c.g.values[m].eltype)
         end
     end
     bytes
 end
 
-product_fits(c::Context) = product_sweep_bytes(c) <= PRODUCT_BYTES && product_epilogue_bytes(c) <= PRODUCT_BYTES
+product_fits(c::Context) = (limit = cta_register_bytes(c.s.options.workers);
+    product_sweep_bytes(c) <= limit && product_epilogue_bytes(c) <= limit)
 product_footprint(c::Context) = max(product_sweep_bytes(c), product_epilogue_bytes(c))
 
 # The claim under tile `(tm, tn, tk)`, its sum split `split` ways, over
@@ -235,7 +241,7 @@ function product_variants(target, g::GroupView, c::Claim)
     for options in [[ProductOptions(x.workers, x.transposes, o.inner) for x in product_options(target, g, s)]; deeper]
         options == o && continue
         x = product_claim(g, s.tiling, M.tile, N.tile, K.tile, s.splits, s.precision; options, s.occupancy)
-        x === nothing || push!(found, x)
+        x !== nothing && product_fits(Context(g, x.schedule)) && push!(found, x)
     end
     # Two blocks a multiprocessor, as cuTile's own attention kernel asks:
     # BFloat16 attention's forward took 50 μs so against 62 at tileiras's
@@ -272,7 +278,7 @@ function product_options(target, g::GroupView, s::TileSchedule)
     s.splits == 1 && !Tempest.Compiler.deterministic(target) || return options
     transposed = TileSchedule(s.sketch, s.tiling, s.splits, s.occupancy, s.swizzle, s.precision, ProductOptions(nothing, true))
     isempty(added_folds(transposing(Context(g, transposed)))) && return options
-    [options; [ProductOptions(w, true) for w in (nothing, 8)]]
+    [options; [ProductOptions(w, true) for w in (8, nothing)]]
 end
 
 # A matrix-vector product is no product (`product_axes`) but a streamed
