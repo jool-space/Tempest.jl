@@ -95,13 +95,32 @@ function stat_lanes(c::Context, r)
 end
 
 function product_sweep_bytes(c::Context)
-    acc = sum(c.g.reductions; init = 0.0) do r
+    c = transposing(c)
+    g, s = c.g, c.s
+    n = length(g.domain)
+    acc = sum(g.reductions; init = 0.0) do r
         stat_lanes(c, r) * sizeof(accumulator(c, r))
     end
     loads_bytes = 0.0
-    for s in subterms([c.g.terms[r] for r in c.g.reductions])
-        s isa Load && mentions_within(s, length(c.g.domain)) || continue
-        loads_bytes += prod(spanned_shape(c, s); init = 1) * sizeof(c.g.values[s.value].eltype)
+    seen_recomp_loads = Set{Any}()
+    for t in subterms([g.terms[r] for r in g.reductions])
+        if t isa Load && mentions_within(t, n)
+            loads_bytes += prod(spanned_shape(c, t); init = 1) * sizeof(g.values[t.value].eltype)
+        elseif t isa Recomputed
+            rt = g.values[t.value].eltype
+            lanes = prod((any(k -> mentions(t, k), ax.axes) ? ax.tile : 1 for ax in s.tiling); init = 1)
+            loads_bytes += lanes * sizeof(rt)
+            step = s.options.inner > 0 ? s.options.inner : product_step(s.precision, rt)
+            for u in subterms((t.body,))
+                u isa Load || continue
+                key = (u.value, u.index)
+                key in seen_recomp_loads && continue
+                push!(seen_recomp_loads, key)
+                outer = prod((any(k -> mentions(u, k), ax.axes) ? ax.tile : 1 for ax in s.tiling); init = 1)
+                inner = prod((min(step, ext) for (k, ext) in enumerate(t.extents) if mentions(u, n + k)); init = 1)
+                loads_bytes += outer * inner * sizeof(g.values[u.value].eltype)
+            end
+        end
     end
     acc + loads_bytes
 end
@@ -200,6 +219,14 @@ function oriented_claims(target, g::GroupView, facts, M, N, K, B)
         if !isempty(found)
             if named_tile() === nothing
                 fitting = filter(x -> product_fits(Context(g, x.schedule)), found)
+                if isempty(fitting) && named_options() === nothing
+                    # When no tile fits in default 4 worker warps, widen to 8
+                    # worker warps (doubling the CTA register budget) before
+                    # returning an oversized 4-warp tile that would spill.
+                    widened = [Claim(TileSchedule(s.sketch, s.tiling, s.splits, s.occupancy, s.swizzle, s.precision,
+                        ProductOptions(8, s.options.transposes, s.options.inner))) for s in (x.schedule for x in found)]
+                    fitting = filter(x -> product_fits(Context(g, x.schedule)), widened)
+                end
                 return isempty(fitting) ? [argmin(x -> product_footprint(Context(g, x.schedule)), found)] : fitting
             end
             return found
