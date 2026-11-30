@@ -605,6 +605,7 @@ function precompile_calls(::Type{T}) where {T <: Target}
     E = Executable
     precompile(Tuple{typeof(bind!), E, Any, Vararg{Any}})
     precompile(Tuple{typeof(point!), E, Any, Vararg{Any}})
+    precompile(Tuple{typeof(retarget_on!), T, E, Moves})
     precompile(Tuple{typeof(taken!), E})
     precompile(Tuple{typeof(take_shared!), E})
     precompile(Tuple{typeof(called), E, Passed, Any})

@@ -1111,7 +1111,12 @@ outputs_over(program, results) = rebuild(k -> k isa Int ? results[k] : constant_
 # in several segments, an execution over several devices repeated, is
 # recorded again in each. An argument whose segment was recorded again
 # waits from then on to be brought twice in a row.
-function retarget!(ex::Executable, moves::Moves)
+retarget!(ex::Executable, moves::Moves) = retarget_on!(ex.target, ex, moves)
+
+# Specialized on `target` so the first binding (even with `isempty(moves)`)
+# statically infers the target's `retarget!` and its helpers (e.g. CUDAExt's
+# `learn!`, `patch!`, `record_alone!`) on every Julia version.
+function retarget_on!(target::Target, ex::Executable, moves::Moves)
     isempty(moves) && return ex
     sort!(moves; by = first)
     r = ex.captured
@@ -1129,13 +1134,13 @@ function retarget!(ex::Executable, moves::Moves)
         # their buffers' addresses.
         pointed = Ref(false)
         point_step() = foreach(m -> repoint!(ex.steps[i].run, m[3].value, m[4]), mine)
-        repoint() = pointed[] || (on_device(point_step, ex.target, ex.steps[i].device); pointed[] = true)
+        repoint() = pointed[] || (on_device(point_step, target, ex.steps[i].device); pointed[] = true)
         if r !== nothing
             at = recorded_steps(ex, i)
             held = unique(first(r.at[j]) for j in at)
             segment = r.segments[first(held)]
-            changed = length(held) == 1 && on_stream(ex.target, segment.stream) do
-                retarget!(ex.target, segment.graph, [last(r.at[j]) for j in at], [m[3] for m in mine], repoint)
+            changed = length(held) == 1 && on_stream(target, segment.stream) do
+                retarget!(target, segment.graph, [last(r.at[j]) for j in at], [m[3] for m in mine], repoint)
             end
             if !changed
                 foreach(m -> ex.settles[m[2]] = true, mine)
@@ -1145,7 +1150,7 @@ function retarget!(ex::Executable, moves::Moves)
         repoint()
         start = stop + 1
     end
-    foreach(k -> recapture_segment!(ex.target, r, r.segments[k], ex.steps), sort!(collect(stale)))
+    foreach(k -> recapture_segment!(target, r, r.segments[k], ex.steps), sort!(collect(stale)))
     ex
 end
 
