@@ -1084,7 +1084,7 @@ end
 # at. The results over the storage are over `x`. One body whatever the
 # array's type, as `point_leaf!`, which calls it, so that the first binding
 # compiles what the first move runs.
-function point_at!(ex::Executable, k, @nospecialize(x), moves::Moves)
+Base.@nospecializeinfer function point_at!(ex::Executable, k::Int, @nospecialize(x), moves::Moves)
     uses = ex.pointable[k]
     uses === nothing && return
     to = address_of(x)

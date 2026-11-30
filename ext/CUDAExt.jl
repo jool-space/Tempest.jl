@@ -611,7 +611,7 @@ end
 # The alignment of an address, in powers of two up to 4096 bytes.
 alignment(address) = min(trailing_zeros(address), 12)
 
-function Tempest.Compiler.retarget!(target::CUDATarget, g::Graph, steps, moves, @nospecialize(repoint))
+Base.@nospecializeinfer function Tempest.Compiler.retarget!(target::CUDATarget, g::Graph, steps, moves, @nospecialize(repoint))
     key = first(steps)
     copies(g.nodes[key]) && (repoint(); foreach(step -> foreach(n -> move_copy!(g, n, moves), g.nodes[step]), steps); return true)
     key in g.recorded && (repoint(); return record_alone!(target, g, steps))
@@ -667,7 +667,7 @@ end
 # differ between the graph and a recording alone, stays as the graph has it.
 # A launch with other words changed is recorded alone at each move from then
 # on. Its kernels and other nodes must be as they were.
-function learn!(target, g::Graph, steps, moves, @nospecialize(repoint))
+Base.@nospecializeinfer function learn!(target, g::Graph, steps, moves, @nospecialize(repoint))
     key = first(steps)
     old, (before,) = steps_recorded(target, g.steps[key:key])
     repoint()
@@ -1115,8 +1115,11 @@ if !isdefined(PrecompileTools, :workload_enabled) || PrecompileTools.workload_en
     precompile(Tuple{typeof(Tempest.Compiler.download!), CUDATarget, Any, Any})
     precompile(Tuple{typeof(Tempest.Compiler.bindable), CUDATarget, Any})
     precompile(Tuple{typeof(Tempest.Compiler.pointable), CUDATarget, Any, UInt})
-    precompile(Tuple{typeof(Tempest.Compiler.retarget!), CUDATarget, Graph, Vector{Int},
-        Vector{@NamedTuple{value::Int, from::UInt, to::UInt, bytes::UInt}}, Any})
+    MovesVec = Vector{@NamedTuple{value::Int, from::UInt, to::UInt, bytes::UInt}}
+    precompile(Tuple{typeof(Tempest.Compiler.retarget!), CUDATarget, Graph, Vector{Int}, MovesVec, Any})
+    precompile(Tuple{typeof(learn!), CUDATarget, Graph, Vector{Int}, MovesVec, Any})
+    precompile(Tuple{typeof(patch!), Graph, Int, Int, MovesVec})
+    precompile(Tuple{typeof(record_alone!), CUDATarget, Graph, Vector{Int}})
     U8Slot = SubArray{UInt8, 1, CuArray{UInt8, 1, CUDACore.DeviceMemory}, Tuple{UnitRange{Int}}, true}
     for T in (Float32, Float16, Int32, Int64, UInt8, Ptr{Cvoid})
         V = CuArray{T, 1, CUDACore.DeviceMemory}
