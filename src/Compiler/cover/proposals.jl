@@ -359,12 +359,14 @@ end
 """
 A site computed in its form `form` rather than the program's own (see
 `OneOf`), the forms of law `law`: a proposal of the planner's own, for each
-form of each site but the program's own (see `sites`). It is about the
-values of the forms it leaves unchosen, which no plan with it taken
-computes, so that no proposal about one of them is taken with it, and the
-values of the form it chooses are any other proposal's to be about. The
-values only it computes (`chosen`) are its key's, as a stored map's
-definition is a storing's.
+form of each site but the program's own (see `sites`), and where a form holds
+maps a fold's sweep recomputes across extra axes, a companion proposal that
+stores the narrowest map of each cast chain apart (`store`) alongside choosing
+the form. It is about the values of the forms it leaves unchosen, which no
+plan with it taken computes, and any maps it stores, so that no proposal about
+one of them is taken with it, and the values of the form it chooses are any
+other proposal's to be about. The values only it computes (`chosen`) are its
+key's, as a stored map's definition is a storing's.
 """
 struct Choose <: Proposal
     site::Int
@@ -372,13 +374,82 @@ struct Choose <: Proposal
     law::String
     chosen::Vector{Int}
     unchosen::Vector{Int}
+    store::Vector{Int}
 end
 
-change(q::Choose) = Inputs(; forms = (q.site => q.form,))
-fixes(q::Choose) = q.unchosen
-key_text(io, ::Plan, q::Choose) = print(io, " || form ", q.form, " of ", q.law, " computing ", join(map(v -> "%$v", q.chosen), " "))
-explain(io, q::Choose, c, why) =
-    c.accepted && println(io, "site ", q.site, " is computed in form ", q.form, " of ", q.law, " rather than the program's own", why)
+Choose(site, form, law, chosen, unchosen) = Choose(site, form, law, chosen, unchosen, Int[])
+
+change(q::Choose) = Inputs(; forms = (q.site => q.form,), store = q.store)
+fixes(q::Choose) = isempty(q.store) ? q.unchosen : [q.unchosen; q.store]
+function key_text(io, ::Plan, q::Choose)
+    print(io, " || form ", q.form, " of ", q.law, " computing ", join(map(v -> "%$v", q.chosen), " "))
+    isempty(q.store) || print(io, " || storing ", join(map(v -> "%$v", q.store), " "))
+end
+function explain(io, q::Choose, c, why)
+    stored = isempty(q.store) ? "" : string(", storing ", join(map(v -> "%$v", q.store), " "), " apart")
+    c.accepted && println(io, "site ", q.site, " is computed in form ", q.form, " of ", q.law, " rather than the program's own", stored, why)
+end
+
+# The narrowest unstored non-cast map of each cast chain inside `chosen` that a
+# fold in `chosen` recomputes across extra axes (see `revisited_maps`): stored
+# alongside choosing the form so the cover can weigh a form whose folds read an
+# expensive activation (such as a bucketed MoE's gated activation) in one step,
+# rather than losing to a greedy `Store` in the program's own form before the
+# chosen form can store its own activation.
+function revisited_in_form(graph::IndexGraph, chosen::Vector{Int}, of_positions::BitVector)
+    values = graph.values
+    in_form = Set(chosen)
+    uses = Dict{Int, Int}()
+    gathered = Set{Int}()
+    for id in chosen
+        d = values[id].definition
+        for o in unique(operands(d))
+            o isa Read && o.value in in_form && (uses[o.value] = get(uses, o.value, 0) + 1)
+        end
+        for o in operands(d), r in gathered_values(o)
+            r in in_form && push!(gathered, r)
+        end
+        d isa Keyed && d.into !== nothing && foreach(r -> r in in_form && push!(gathered, r), read_values(d.into))
+        d isa Crossed && (d.operand.value in in_form && push!(gathered, d.operand.value); push!(gathered, id))
+    end
+    unstored_map(v) = v in in_form && values[v].definition isa Pointwise && !(v in gathered) &&
+        !fold_slice(values, values[v].definition) && (get(uses, v, 0) == 1 || widened(graph, values[v].definition))
+    found = Set{Int}()
+    for r in chosen
+        d = values[r].definition
+        d isa Reduction || continue
+        sweep = Domain(d.iteration)
+        pending = Tuple{Int, Tuple{Vararg{Affine}}}[(o.value, o.index) for o in reads(d) if unstored_map(o.value)]
+        seen = Set(pending)
+        while !isempty(pending)
+            v, at = pop!(pending)
+            if all(k -> d.iteration[k] == 1 || any(e -> mentions(e, k), at), eachindex(d.iteration))
+                for o in reads(values[v].definition)
+                    unstored_map(o.value) || continue
+                    next = (o.value, substituted(o.index, at, sweep))
+                    next in seen || (push!(seen, next); push!(pending, next))
+                end
+                continue
+            end
+            chain = Int[v]
+            cur = v
+            while values[cur].definition.f isa Cast && only(values[cur].definition.operands) isa Read
+                nxt = only(values[cur].definition.operands).value
+                unstored_map(nxt) || break
+                push!(chain, nxt)
+                cur = nxt
+            end
+            values[cur].definition.f isa Cast && continue
+            of_positions[cur] && continue
+            best = last(chain)
+            for u in chain
+                sizeof(values[u].eltype) < sizeof(values[best].eltype) && (best = u)
+            end
+            push!(found, best)
+        end
+    end
+    sort!(collect(found))
+end
 
 """
     sites(graph) -> Vector{Choose}
@@ -386,18 +457,32 @@ explain(io, q::Choose, c, why) =
 Each form of each site of `graph` but the program's own, in the order of
 the sites' numbers, as a proposal to compute it (see `Choose`): the values
 that run with that form and not with every form, and those that run with
-another and not with it, the others in the program's own.
+another and not with it, the others in the program's own; and, where a form
+holds maps a fold's sweep recomputes across extra axes, a companion proposal
+storing the narrowest map of each cast chain apart.
 """
 function sites(graph::IndexGraph)
     found = Choose[]
     forms = site_forms(graph)
     isempty(forms) && return found
+    values = graph.values
+    of_positions = falses(length(values))
+    for id in eachindex(values)
+        d = values[id].definition
+        d isa Pointwise || continue
+        all_elements(o -> o isa Literal || o isa IndexOperand || o isa Read && of_positions[o.value], d.operands) &&
+            (of_positions[id] = true)
+    end
     default_live = running_values_for(graph, 0, 1)
     for site in sort!(collect(keys(forms)))
         law, count = forms[site]
         live, some, every = form_values(graph, site, count, default_live)
         for k in 2:count
-            push!(found, Choose(site, k, law, findall(live[k] .& .!every), findall(some .& .!live[k])))
+            chosen = findall(live[k] .& .!every)
+            unchosen = findall(some .& .!live[k])
+            push!(found, Choose(site, k, law, chosen, unchosen))
+            stored = revisited_in_form(graph, chosen, of_positions)
+            isempty(stored) || push!(found, Choose(site, k, law, chosen, unchosen, stored))
         end
     end
     found
