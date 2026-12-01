@@ -308,12 +308,13 @@ function realizations(graph::IndexGraph, devices, landing)
     p
 end
 
-# Whether value `v` is elementwise and no larger than any value it reads, so
-# that it can be made again wherever what it reads is, or over a range.
+# Whether value `v` is elementwise and reads nothing through a gather, so that
+# it can be made again wherever what it reads is, or over a range: `link_load`
+# weighs copying what it reads against copying `v` itself.
 function elementwise(graph, v)
     val = graph.values[v]
     val.definition isa Pointwise || return false
-    all(r -> value_bytes(graph.values[r]) >= value_bytes(val), (r for o in operands(val.definition) for r in read_values(o)))
+    all(o -> isempty(gathered_values(o)), operands(val.definition))
 end
 
 """
@@ -401,7 +402,10 @@ end
 # made.
 function lightest(p::Realizing, c::Chain)
     candidates = Realization[Copied(), Remade()]
-    pieced = pieces(p.graph.values[c.frontier], union(c.terms, keys(c.readers)))
+    # Splitting across devices only pays when terms already lie on more than one
+    # device; a single-device chain broadcast to other devices is copied or
+    # remade rather than scattered and all-gathered.
+    pieced = length(c.terms) > 1 ? pieces(p.graph.values[c.frontier], union(c.terms, keys(c.readers))) : nothing
     pieced === nothing || push!(candidates, pieced)
     loads = [link_load(r, p, c) for r in candidates]
     k = argmin(k -> (heaviest(loads[k]), loads[k].deep, loads[k].crossings), eachindex(loads))
