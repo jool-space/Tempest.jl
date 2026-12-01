@@ -39,13 +39,17 @@ end
 # interned (see `intern`). A commutative function's arguments are kept in one
 # order (`term_order`), wherever the term is built: planned from the graph,
 # or with its indices renamed, as a transposed fold's is.
-struct Apply <: Term
-    f::Any
-    args::Tuple{Vararg{Term}}
-    eltype::DataType
-    hash::UInt
+# `mutable struct` with all `const` fields: an immutable `Apply` or `Recomputed`
+# is already heap-allocated (untyped `f`, tuple of `Term`), and `mutable` makes
+# `===` and `objectid` O(1) pointer identity instead of recursive structural
+# walks over shared subterms.
+mutable struct Apply <: Term
+    const f::Any
+    const args::Tuple{Vararg{Term}}
+    const eltype::DataType
+    const hash::UInt
     # The variables it mentions, from its parts' (see `variables`).
-    variables::UInt64
+    const variables::UInt64
     # Compiled once, whatever the function and the arguments' number and kinds.
     Base.@nospecializeinfer function Apply(@nospecialize(f), @nospecialize(args::Tuple{Vararg{Term}}), eltype)
         commutative(f) && length(args) > 1 && (args = Tuple(sort!(collect(Term, args)::Vector{Term};
@@ -72,21 +76,57 @@ A fold the kernel recomputes where it reads it, at `index`: the fold of value
 `value`, whose operand is `body` over the reader's domain extended by the
 fold's reduced axes, of `extents`, numbered after the domain's own variables.
 """
-struct Recomputed <: Term
-    value::Int
-    index::Tuple{Vararg{Affine}}
-    extents::Tuple{Vararg{Int}}
-    body::Term
+mutable struct Recomputed <: Term
+    const value::Int
+    const index::Tuple{Vararg{Affine}}
+    const extents::Tuple{Vararg{Int}}
+    const body::Term
     # Computed once, from its parts' hashes: a term hashed by its fields is
     # hashed whole at every lookup, and a fold recomputed at each read puts
     # its body in every reader's term, so that planning Qwen3.5-4B's step
     # with a projection recomputed took 23 s, most of it hashing.
-    hash::UInt
-    variables::UInt64
+    const hash::UInt
+    const variables::UInt64
     Recomputed(value, index, extents, body) = intern(new(value, index, extents, body, hash((value, index, extents, body), 0x2b8f4c1d7e6a3095), variables(body)))
 end
 
 Base.hash(t::Recomputed, h::UInt) = hash(t.hash, h)
+
+# Equal terms built in two preparations' interning tables (or outside one) share
+# no subterm pointers; `same_term` visits each pair of subterms once instead of
+# walking shared subterms along every path.
+function same_term(a::Term, b::Term, seen::Set{Tuple{UInt, UInt}})
+    a === b && return true
+    typeof(a) === typeof(b) || return false
+    if a isa Apply
+        a.hash == b.hash || return false
+        pair = (objectid(a), objectid(b))
+        pair in seen && return true
+        a.f === b.f && a.eltype === b.eltype && length(a.args) == length(b.args) || return false
+        for i in eachindex(a.args)
+            same_term(a.args[i], b.args[i], seen) || return false
+        end
+        push!(seen, pair)
+        return true
+    elseif a isa Recomputed
+        a.hash == b.hash || return false
+        pair = (objectid(a), objectid(b))
+        pair in seen && return true
+        a.value == b.value && a.extents == b.extents && a.index == b.index && same_term(a.body, b.body, seen) || return false
+        push!(seen, pair)
+        return true
+    else
+        return isequal(a, b)
+    end
+end
+
+Base.:(==)(a::Apply, b::Apply) = a === b || (a.hash == b.hash && a.f === b.f && a.eltype === b.eltype &&
+    length(a.args) == length(b.args) && same_term(a, b, Set{Tuple{UInt, UInt}}()))
+Base.isequal(a::Apply, b::Apply) = a == b
+
+Base.:(==)(a::Recomputed, b::Recomputed) = a === b || (a.hash == b.hash && a.value == b.value &&
+    a.extents == b.extents && a.index == b.index && same_term(a, b, Set{Tuple{UInt, UInt}}()))
+Base.isequal(a::Recomputed, b::Recomputed) = a == b
 
 # An order on terms by what they compute at the kernel's indices, never by
 # the numbers of the values they read, so that groups alike up to the
@@ -97,7 +137,7 @@ Base.hash(t::Recomputed, h::UInt) = hash(t.hash, h)
 # constants, as the graph orders operands. Compiled once, whatever the kinds
 # of the two terms, which meet as a program's operands happen to.
 function term_order(@nospecialize(a::Term), @nospecialize(b::Term))
-    a === b && return 0
+    (a === b || a == b) && return 0
     r = cmp(term_rank(a), term_rank(b))
     r != 0 ? r : same_rank_order(a, b)
 end
@@ -160,13 +200,25 @@ Interned() = Interned([(ReentrantLock(), Dict{UInt, Vector{Term}}()) for _ in 1:
 # interned.
 const INTERNED = Base.ScopedValues.ScopedValue{Union{Nothing, Interned}}(nothing)
 
+function same_fields(u::Apply, t::Apply)
+    u.f === t.f && u.eltype === t.eltype && length(u.args) == length(t.args) || return false
+    for i in eachindex(u.args)
+        a, b = u.args[i], t.args[i]
+        (a === b || isequal(a, b)) || return false
+    end
+    true
+end
+same_fields(u::Recomputed, t::Recomputed) =
+    u.value == t.value && u.extents == t.extents && u.index == t.index && (u.body === t.body || isequal(u.body, t.body))
+same_fields(::Term, ::Term) = false
+
 function intern(t::T) where {T <: Union{Apply, Recomputed}}
     interned = INTERNED[]
     interned === nothing && return t
     lock, table = interned.tables[t.hash % length(interned.tables) + 1]
     @lock lock begin
         alike = get!(() -> Term[], table, t.hash)
-        k = findfirst(u -> u === t, alike)
+        k = findfirst(u -> same_fields(u, t), alike)
         k === nothing ? (push!(alike, t); t) : alike[k]::T
     end
 end
