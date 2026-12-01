@@ -46,4 +46,11 @@ doubled(t, n) = foldl((x, _) -> IR.Apply(-, (x, x), Float32), 1:n; init = t)
         walk()
         @test leaf.visits[] == 1
     end
+    # Equal DAGs built in separate interning tables (as across two preparations
+    # sharing `cuTileExt.SAID`) share no subterm pointers and must compare in
+    # linear time rather than walking every path.
+    @test doubled(IR.Load(1, (IR.var(1),)), n) == doubled(IR.Load(1, (IR.var(1),)), n)
+    @test isequal(doubled(IR.Load(1, (IR.var(1),)), n), doubled(IR.Load(1, (IR.var(1),)), n))
+    ex2 = prepare(p, x; target = T.CUDATarget(T.cuTileGenerator(); device = 0), build = false)
+    @test length(C.group_views(ex2)) == 1
 end
