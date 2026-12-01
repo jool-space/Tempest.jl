@@ -219,12 +219,12 @@ identity, for a kernel stored with what its compilation used of that code
 (`dependencies`).
 """
 Base.@nospecializeinfer content_key(@nospecialize(parts...); checked::Bool = false) = _content_key(parts, checked)
-Base.@nospecializeinfer _content_key(@nospecialize(parts::Tuple), checked::Bool) = bytes2hex(sha256(_canonical_text(parts, checked)))
+Base.@nospecializeinfer _content_key(@nospecialize(parts::Tuple), checked::Bool) = bytes2hex(sha256(_canonical_bytes(parts, checked)))
 
 "The content of `parts` written out, with the identities of the packages they name."
-Base.@nospecializeinfer canonical_text(@nospecialize(parts...); checked::Bool = false) = _canonical_text(parts, checked)
+Base.@nospecializeinfer canonical_text(@nospecialize(parts...); checked::Bool = false) = String(_canonical_bytes(parts, checked))
 
-Base.@nospecializeinfer function _canonical_text(@nospecialize(parts::Tuple), checked::Bool)
+Base.@nospecializeinfer function _canonical_bytes(@nospecialize(parts::Tuple), checked::Bool)
     c = Canonical()
     print(c.io, "julia ", VERSION, " ", Base.GIT_VERSION_INFO.commit, " options ", compiler_options(), "\n")
     for i in 1:nfields(parts)
@@ -234,7 +234,7 @@ Base.@nospecializeinfer function _canonical_text(@nospecialize(parts::Tuple), ch
     for m in sort!(collect(c.roots); by = string)
         print(c.io, m, " = ", checked && own_code(m) ? "checked by dependencies" : package_identity(m), "\n")
     end
-    String(take!(c.io))
+    take!(c.io)
 end
 
 # The command-line options that change generated code.

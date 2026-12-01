@@ -40,6 +40,9 @@ closure(s) = x -> s * x
     @test occursin("Tempest = checked by dependencies", C.canonical_text(T.logsumexp; checked = true))
     @test occursin("Base = image", C.canonical_text(T.logsumexp, sin; checked = true))
     @test C.content_key(T.logsumexp; checked = true) != C.content_key(T.logsumexp)
+    # `content_key` hashes the canonical bytes directly, matching `canonical_text`.
+    big = ntuple(i -> :(x + $i), 200)
+    @test C.content_key(big) == bytes2hex(C.sha256(Vector{UInt8}(codeunits(C.canonical_text(big)))))
 end
 
 # Code a key does not name, since only inference finds it: a stored kernel

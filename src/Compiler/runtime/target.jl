@@ -304,6 +304,18 @@ task_state(target) = () -> nothing
 
 ## The floor's launches.
 
+# Floor kernel functions generated on the CPU, kept for the session by their
+# canonical source so identical kernels across layers share one function and
+# compile once.
+const HOST_KERNELS = SessionTable{String, Any}()
+
+function host_kernel(source::Expr)
+    key = content_key(GeneratedSource(source))
+    asked = session()
+    found = get(HOST_KERNELS, key, nothing)
+    found === nothing ? get!(HOST_KERNELS, key, generated(source), asked) : found
+end
+
 """
     floor_launch(target, kernel::ScalarKernel, args) -> launch
 
@@ -317,7 +329,7 @@ item, in the names its body reads: `lin` the item, `part` of `parts`, and
 """
 function floor_launch(::CPUTarget, k::ScalarKernel, args)
     if k.split === nothing
-        f = generated(:(function (buffers, n)
+        f = host_kernel(:(function (buffers, n)
             for lin in 0:(n - 1)
                 $(k.body)
             end
@@ -326,7 +338,7 @@ function floor_launch(::CPUTarget, k::ScalarKernel, args)
         return HostLaunch(f, (args, k.items), k.slots)
     end
     k.split.lanes == 1 || throw(ArgumentError("the CPU runs each part of a split item as one lane, not $(k.split.lanes)"))
-    f = generated(:(function (buffers, n, parts)
+    f = host_kernel(:(function (buffers, n, parts)
         lane, lanes = 0, 1
         for lin in 0:(n - 1), part in 0:(parts - 1)
             $(k.body)
