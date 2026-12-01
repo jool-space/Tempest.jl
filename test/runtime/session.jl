@@ -395,3 +395,32 @@ end
     @test C.once!(() -> (Threads.atomic_add!(calls, 1); 99), t, 1) == 99
     @test calls[] == 2
 end
+
+@testset "identical CPU floor kernels share one generated function within a session" begin
+    layer(w, s, t, h) = tanh.((w * h) .* s .+ t)
+    function stack3(w1, s1, t1, w2, s2, t2, w3, s3, t3, x)
+        h = layer(w1, s1, t1, x)
+        h = layer(w2, s2, t2, h)
+        sum(abs2, layer(w3, s3, t3, h))
+    end
+    fns(ex) = [l.f for r in ex.launches if r isa C.FloorRun for l in r.launches]
+    args = (
+        single(data(8, 8; scale = 2)), single(data(8, 6; scale = 3)), single(data(8, 6; scale = 5)),
+        single(data(8, 8; scale = 7)), single(data(8, 6; scale = 11)), single(data(8, 6; scale = 13)),
+        single(data(8, 8; scale = 17)), single(data(8, 6; scale = 19)), single(data(8, 6; scale = 23)),
+        single(data(8, 6; scale = 29)),
+    )
+    p = trace(stack3, args...)
+    C.forget_session!()
+    ex1 = prepare(p, args...; target = T.CPUTarget())
+    f1 = fns(ex1)
+    @test length(unique(f1)) < length(f1)
+    @test only(only(C.leaves(outputs(execute!(ex1))))) ≈ only(C.leaves(interpret(p, args...))) rtol = 1.0e-4
+    # A second preparation in the same session reuses the exact same generated functions.
+    ex2 = prepare(p, args...; target = T.CPUTarget())
+    f2 = fns(ex2)
+    @test length(f2) == length(f1) && all(map(===, f1, f2))
+    # Forgetting the session drops the cached host kernels.
+    C.forget_session!()
+    @test length(C.HOST_KERNELS) == 0
+end
