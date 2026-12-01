@@ -295,28 +295,165 @@ function holder(arrays, @nospecialize(x))
     end
 end
 
+# Precomputed structure for fast repeated-call checking: `:pure` subtrees
+# contain no mutable containers (`Vector` or mutable structs), so `x === prev`
+# implies every leaf inside is `===`. Mutable containers are snapshotted into
+# fresh element/field vectors so in-place mutations are always detected.
+struct FastNode
+    kind::Symbol # :pure, :leaf, :vector, :struct, :never
+    children::Vector{FastNode}
+end
+
+const FAST_EMPTY = FastNode[]
+
+function fast_node(e, vectors_1d::Vector{Tuple{Int, Int}})
+    if e isa InputType
+        length(e.dims) == 1 && push!(vectors_1d, (e.argument, e.dims[1]))
+        return (FastNode(:leaf, FAST_EMPTY), true)
+    elseif e isa Tuple || e isa NamedTuple
+        kids = FastNode[]
+        pure = true
+        for k in 1:nfields(e)
+            sub, p = fast_node(getfield(e, k), vectors_1d)
+            push!(kids, sub)
+            pure &= p
+        end
+        return (pure ? FastNode(:pure, FAST_EMPTY) : FastNode(:struct, kids), pure)
+    elseif e isa Parts
+        T = typeof(e).parameters[1]
+        is_vec = T <: Vector
+        is_mut = is_vec || ismutabletype(T)
+        parts = e.parts
+        kids = FastNode[]
+        pure = !is_mut
+        for k in 1:nfields(parts)
+            sub, p = fast_node(getfield(parts, k), vectors_1d)
+            push!(kids, sub)
+            pure &= p
+        end
+        kind = is_vec ? :vector : (pure ? :pure : :struct)
+        return (FastNode(kind, kind === :pure ? FAST_EMPTY : kids), pure)
+    else
+        return ismutable(e) ? (FastNode(:never, FAST_EMPTY), false) : (FastNode(:pure, FAST_EMPTY), true)
+    end
+end
+
+function build_fast_nodes(sig::Tuple)
+    vectors_1d = Tuple{Int, Int}[]
+    nodes = FastNode[first(fast_node(e, vectors_1d)) for e in sig]
+    (nodes, vectors_1d)
+end
+
+function snapshot_node(n::FastNode, @nospecialize(x))
+    k = n.kind
+    (k === :pure || k === :leaf) && return x
+    k === :never && return nothing
+    cs = n.children
+    if k === :vector
+        return Any[snapshot_node(cs[i], x[i]) for i in eachindex(cs)]
+    end
+    (typeof(x), Any[snapshot_node(cs[i], getfield(x, i)) for i in eachindex(cs)])
+end
+
+function same_node(n::FastNode, @nospecialize(x), @nospecialize(snap))
+    k = n.kind
+    (k === :pure || k === :leaf) && return x === snap
+    k === :never && return false
+    cs = n.children
+    if k === :vector
+        x isa Vector || return false
+        sv = snap::Vector{Any}
+        length(x) == length(cs) || return false
+        @inbounds for i in eachindex(cs)
+            same_node(cs[i], x[i], sv[i]) || return false
+        end
+        return true
+    end
+    st = snap::Tuple{DataType, Vector{Any}}
+    typeof(x) === st[1] || return false
+    sv = st[2]
+    @inbounds for i in eachindex(cs)
+        same_node(cs[i], getfield(x, i), sv[i]) || return false
+    end
+    true
+end
+
 """
 A function traced and prepared by `compile`. Calls run one at a time, from
 any task. `c.executable` is the prepared program the calls run.
 """
-struct Compiled{F}
-    f::F
-    executable::Executable
-    signature::Tuple
-    globals::Vector{Pair{GlobalRef, Any}}
+mutable struct Compiled{F}
+    const f::F
+    const executable::Executable
+    const signature::Tuple
+    const globals::Vector{Pair{GlobalRef, Any}}
     # Held by each call: the calls share the executable's buffers.
-    lock::ReentrantLock
+    const lock::ReentrantLock
+    # Fast-path state for repeated calls with identical pointed/referenced arrays.
+    const fast_nodes::Vector{FastNode}
+    const vectors_1d::Vector{Tuple{Int, Int}}
+    last_snap::Union{Nothing, Vector{Any}}
+    last_arrays::Union{Nothing, Vector{Any}}
 end
 
-Compiled(f, ex::Executable, signature, globals) = Compiled(f, ex, signature, globals, ReentrantLock())
+function Compiled(f, ex::Executable, signature, globals, lock::ReentrantLock = ReentrantLock())
+    fast_nodes, vectors_1d = build_fast_nodes(signature)
+    Compiled(f, ex, signature, globals, lock, fast_nodes, vectors_1d, nothing, nothing)
+end
+
+function fast_call_ok(c::Compiled, @nospecialize(call))
+    snap = c.last_snap
+    xs = c.last_arrays
+    (snap === nothing || xs === nothing) && return false
+    nodes = c.fast_nodes
+    length(call) == length(nodes) || return false
+    @inbounds for k in eachindex(nodes)
+        same_node(nodes[k], getfield(call, k), snap[k]) || return false
+    end
+    for (g, value) in c.globals
+        isequal(getglobal(g.mod, g.name), value) || return false
+    end
+    @inbounds for (k, len) in c.vectors_1d
+        length(xs[k]) == len || return false
+    end
+    same_addresses!(c.executable, xs)
+end
+
+function remember_fast!(c::Compiled, @nospecialize(call), b::Passed)
+    ex = c.executable
+    # Only remember when every argument is already held by `ex.pointed` or
+    # `ex.referenced` (with no host write-back needed), so zero array lifetimes
+    # are extended past `ex`'s own references.
+    xs = b.arrays
+    if all(isnothing, ex.back) &&
+            all(k -> (xs[k] === ex.pointed[k] && b.at[k] == ex.at[k]) || xs[k] === ex.referenced[k], eachindex(xs))
+        nodes = c.fast_nodes
+        c.last_snap = Any[snapshot_node(nodes[k], getfield(call, k)) for k in eachindex(nodes)]
+        c.last_arrays = xs
+    else
+        c.last_snap = nothing
+        c.last_arrays = nothing
+    end
+    nothing
+end
 
 function (c::Compiled)(@nospecialize(args...))
     call = (c.f, args...)
-    # Its arrays' addresses are asked, its arrays bound and its results
-    # read each on its device (see `on_each_device`), and its run puts each
-    # step on its own (see `walk`).
-    b = bound(c, call)
-    @lock c.lock called(c.executable, b, call)
+    @lock c.lock begin
+        if fast_call_ok(c, call)
+            ex = c.executable
+            taken!(ex)
+            ex.captured === nothing ? execute!(ex) : replay!(ex)
+            return returned(ex)
+        end
+        # Its arrays' addresses are asked, its arrays bound and its results
+        # read each on its device (see `on_each_device`), and its run puts each
+        # step on its own (see `walk`).
+        b = bound(c, call)
+        out = called(c.executable, b, call)
+        remember_fast!(c, call, b)
+        out
+    end
 end
 
 # A call of the compiled function, its arrays `b` as `bound` finds them, run

@@ -253,6 +253,27 @@ end
     @test C.execute(p, args...) == C.execute(C.plan(C.rewrite(C.lower(trace(h, args...)))), args...)
 end
 
+@testset "scalar broadcasts and widenings are remade locally rather than copied or pieced" begin
+    # A 4-byte scalar position broadcast into a 64-element mask/clamp read on 3
+    # devices crosses the 4-byte scalar twice rather than scattering pieces.
+    f(pos, a, b, c) = begin
+        idx = reshape(Int32.(1:64), 64)
+        d = clamp.(pos[1] .- idx, Int32(0), Int32(31))
+        m = d .< Int32(16)
+        (sum(ifelse.(m, a, 0.0f0)), sum(ifelse.(m, b, 0.0f0)), sum(ifelse.(m, c, 0.0f0)))
+    end
+    args = (Int32[20], rand(Float32, 64), rand(Float32, 64), rand(Float32, 64))
+    p = C.verify(placed_plan(f, args, [1, 1, 2, 3]))
+    @test sort(crossed_bytes(p)) == [4, 4]
+    @test C.execute(p, args...) == C.execute(C.plan(C.rewrite(C.lower(trace(f, args...)))), args...)
+    # A Float32 widening of a Float16 value read on another device crosses Float16.
+    widen_f(x, y) = sum(Float32.(x) .* y)
+    wargs = (Float16.(rand(Float32, 32)), rand(Float32, 32))
+    wp = C.verify(placed_plan(widen_f, wargs, [1, 2]))
+    @test crossed_bytes(wp) == [sizeof(wargs[1])]
+    @test C.execute(wp, wargs...) == C.execute(C.plan(C.rewrite(C.lower(trace(widen_f, wargs...)))), wargs...)
+end
+
 # A sum of two devices' terms, read on its own device and on a third that
 # holds neither, is copied to the third once: made again there, both terms
 # would cross to it, and the second device's link would carry its term to

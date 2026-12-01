@@ -103,9 +103,11 @@ mutable struct Executable
     captured::Union{Nothing, Captured}
     # The device each of the plan's labels stands for (see `Placement`), and
     # each argument's and each result's, where a binding finds, binds and
-    # writes back the one and returns the other (see `on_each_device`).
+    # writes back the one and returns the other (see `on_each_device`), with
+    # argument indices grouped once per device in order of first appearance.
     devices::Vector{Union{Nothing, Int}}
     argument_devices::Vector{Union{Nothing, Int}}
+    argument_buckets::Vector{Pair{Union{Nothing, Int}, Vector{Int}}}
     result_devices::Vector{Union{Nothing, Int}}
     # Per device of `devices`, the stream that used the executable last
     # there, nothing before its first use (see `taken!`).
@@ -423,13 +425,14 @@ Base.@nospecializeinfer function planned(prep::Setup, decided, @nospecialize(inp
     device(v) = devices[p.graph.devices[v]]
     on(f, v) = on_device(f, target, device(v))
     argument_devices = Union{Nothing, Int}[haskey(input, k) ? device(input[k]) : devices[1] for k in 1:n]
+    argument_buckets = device_buckets(argument_devices)
     result_devices = Union{Nothing, Int}[device(result_value(k)) for k in eachindex(p.graph.results)]
     if !build
         none(n) = Vector{Any}(nothing, n)
         return Executable(program, p, target, s, Any[], none(length(values)),
             none(n), none(n), none(length(p.graph.results)), nothing,
             Any[], none(length(p.groups)), Any[ds...], Any[considered...], Any[], Copy[], Step[], Touches[], Schedule(target, Step[], Touches[]), nothing,
-            devices, argument_devices, result_devices, none(length(devices)), Vector{Union{Nothing, Uses}}(nothing, n), none(n),
+            devices, argument_devices, argument_buckets, result_devices, none(length(devices)), Vector{Union{Nothing, Uses}}(nothing, n), none(n),
             zeros(UInt, n), zeros(UInt, n), fill(false, n), none(n), 1, false, reached)
     end
     slots = Any[on_device(() -> allocate(target, UInt8, bytes), target, devices[s.devices[k]]) for (k, bytes) in enumerate(s.sizes)]
@@ -555,7 +558,21 @@ Base.@nospecializeinfer function planned(prep::Setup, decided, @nospecialize(inp
     lap!(:executable, clock)
     Executable(program, p, target, s, slots, kept, arguments, referenced, results, outputs_over(program, results),
         launches, Any[b[2] for b in built], Any[b[3] for b in built], Any[considered...], saves, copies, steps, touches, schedule, nothing,
-        devices, argument_devices, result_devices, Vector{Any}(nothing, length(devices)), used, pointed, at, zeros(UInt, n), fill(false, n), Vector{Any}(nothing, n), 1, true, reached)
+        devices, argument_devices, argument_buckets, result_devices, Vector{Any}(nothing, length(devices)), used, pointed, at, zeros(UInt, n), fill(false, n), Vector{Any}(nothing, n), 1, true, reached)
+end
+
+# Group indices `1:length(devs)` by device in order of first appearance.
+function device_buckets(devs::Vector{Union{Nothing, Int}})
+    buckets = Pair{Union{Nothing, Int}, Vector{Int}}[]
+    for (k, d) in enumerate(devs)
+        i = findfirst(p -> p.first == d, buckets)
+        if i === nothing
+            push!(buckets, d => Int[k])
+        else
+            push!(buckets[i].second, k)
+        end
+    end
+    buckets
 end
 
 # The address of array `x`'s first element, as a number, as `pointer` gives
@@ -908,9 +925,42 @@ end
 # an array asked its address is taken by it for the launches that follow,
 # as a result is (see `taken`).
 function located!(b::Passed, ex::Executable, @nospecialize(inputs), paths, writer)
-    on_each_device(k -> locate!(b, k, b.arrays[k]), k -> b.devices[k], ex.target, eachindex(b.arrays))
+    for (dev, ks) in ex.argument_buckets
+        on_device(ex.target, dev) do
+            for k in ks
+                locate!(b, k, b.arrays[k])
+            end
+        end
+    end
     isempty(ex.program.writes) || refuse_shared(ex, b, inputs, paths, writer)
     b
+end
+
+# Verify on each device that every argument array in `xs` is still bound where
+# `ex` points (and take/synchronize each array via `address_of` on its device).
+function same_addresses!(ex::Executable, xs::Vector{Any})
+    pointed, referenced, at = ex.pointed, ex.referenced, ex.at
+    for (dev, ks) in ex.argument_buckets
+        ok = on_device(ex.target, dev) do
+            same_device_addresses(ex.target, xs, pointed, referenced, at, ks)
+        end
+        ok || return false
+    end
+    true
+end
+
+function same_device_addresses(::Target, xs::Vector{Any}, pointed::Vector{Any}, referenced::Vector{Any}, at::Vector{UInt}, ks::Vector{Int})
+    @inbounds for k in ks
+        x = xs[k]
+        if x === pointed[k]
+            address_of(x) == at[k] || return false
+        elseif x === referenced[k]
+            address_of(x)
+        else
+            return false
+        end
+    end
+    true
 end
 
 # A call whose arrays share memory with one the program writes throws: the
@@ -1047,7 +1097,13 @@ function point_each!(ex::Executable, b::Passed)
     xs = b.arrays
     length(xs) == length(ex.arguments) || throw(ArgumentError("expected $(length(ex.arguments)) arrays, got $(length(xs))"))
     moves = Moves()
-    on_each_device(k -> point_leaf!(ex, k, xs[k], b.at[k], moves), k -> ex.argument_devices[k], ex.target, eachindex(xs))
+    for (dev, ks) in ex.argument_buckets
+        on_device(ex.target, dev) do
+            for k in ks
+                point_leaf!(ex, k, xs[k], b.at[k], moves)
+            end
+        end
+    end
     for (_, a) in ex.program.writes
         x = xs[a]
         ex.back[a] = x === ex.pointed[a] || x === ex.referenced[a] ? nothing : x
@@ -1060,6 +1116,10 @@ end
 # checked in a few hundred nanoseconds, by one body whatever the leaf's type
 # (see `locate!`).
 function point_leaf!(ex::Executable, k::Int, @nospecialize(x), at::UInt, moves::Moves)
+    if at == ex.at[k] && x === ex.pointed[k]
+        ex.seen[k] = at
+        return
+    end
     if ex.pointable[k] !== nothing && pointable(ex.target, x, at)
         again = at == ex.seen[k]
         ex.seen[k] = at

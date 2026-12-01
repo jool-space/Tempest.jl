@@ -674,6 +674,42 @@ end
     @test at_once("Tempest")
 end
 
+@testset "fast repeated calls detect mutations in containers, 1D lengths, globals, and direct point!" begin
+    mutable struct FastBox{V}
+        v::V
+    end
+    a = data(4; scale = 0.3)
+    b = data(4; scale = 0.2)
+    vs = [copy(a)]
+    box = FastBox(copy(b))
+    # Repeated call hits the fast path and agrees.
+    f(vs, box) = sum(vs[1] .* box.v)
+    c = compile(f, vs, box)
+    @test isapprox(c(vs, box), f(vs, box); rtol = 1.0e-12)
+    @test c.last_snap !== nothing
+    @test isapprox(c(vs, box), f(vs, box); rtol = 1.0e-12)
+    # In-place replacement of a Vector element is detected.
+    a2 = data(4; scale = 0.5)
+    vs[1] = a2
+    @test isapprox(c(vs, box), f(vs, box); rtol = 1.0e-12)
+    # In-place mutation of a mutable struct field is detected.
+    b2 = data(4; scale = 0.7)
+    box.v = b2
+    @test isapprox(c(vs, box), f(vs, box); rtol = 1.0e-12)
+    # In-place resize! of a 1D vector throws ArgumentError rather than silently reusing.
+    bad = copy(a2)
+    vs[1] = bad
+    @test isapprox(c(vs, box), f(vs, box); rtol = 1.0e-12)
+    resize!(bad, 5)
+    @test_throws ArgumentError c(vs, box)
+    # Direct point! on the underlying executable invalidates the fast path.
+    vs[1] = a2
+    @test isapprox(c(vs, box), f(vs, box); rtol = 1.0e-12)
+    a3 = data(4; scale = 0.9)
+    C.point!(c.executable, f, [a3], box)
+    @test isapprox(c(vs, box), f(vs, box); rtol = 1.0e-12)
+end
+
 if CUDA_FUNCTIONAL
     @testset "compiled on CUDA" begin
         m, x = Dense(single(data(64, 32; scale = 0.3)), single(data(64)), tanh), single(data(32, 16; scale = 0.5))

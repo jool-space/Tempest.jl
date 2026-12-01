@@ -204,6 +204,7 @@ mutable struct Crossing{W}
     from::Any
     to_address::CUDACore.CuPtr{Cvoid}
     from_address::CUDACore.CuPtr{Cvoid}
+    const from_device::Int
     const values::Pair{Int, Int}
     const offset::Int
     const way::W
@@ -218,7 +219,7 @@ function Tempest.Compiler.crossing(::CUDATarget, to, from, values::Pair{Int, Int
     source = Tempest.Compiler.device_of(from)
     direct = Direct(source)
     way = direct === nothing ? Staging(sizeof(to), source) : direct
-    Crossing(to, from, address(to), address(from), values, bytes, way)
+    Crossing(to, from, address(to), address(from), source, values, bytes, way)
 end
 
 Tempest.Compiler.Implement.repoints(::Crossing) = true
@@ -243,7 +244,7 @@ end
 # One copy on the source's link out, which the reader's stream waits for.
 function cross!(d::Direct, c::Crossing)
     reader = CUDACore.context()
-    CUDACore.device!(Tempest.Compiler.device_of(c.from)) do
+    CUDACore.device!(c.from_device) do
         CUDACore.cuMemcpyPeerAsync(c.to_address, reader, c.from_address + c.offset, CUDACore.context(), sizeof(c.to), CUDACore.stream())
         CUDACore.record(d.copied)
     end
@@ -259,7 +260,7 @@ function cross!(s::Staging, c::Crossing)
         k = mod1(i, length(s.host))
         n = min(CHUNK, bytes - at)
         host = pointer(s.host[k])
-        CUDACore.device!(Tempest.Compiler.device_of(c.from)) do
+        CUDACore.device!(c.from_device) do
             CUDACore.wait(s.uploaded[k])
             CUDACore.cuMemcpyDtoHAsync_v2(host, c.from_address + c.offset + at, n, CUDACore.stream())
             CUDACore.record(s.downloaded[k])
@@ -735,6 +736,51 @@ function moved_by(moves, before, after)
 end
 
 Tempest.Compiler.replay(::CUDATarget, g::Graph) = CUDACore.launch(g.exec)
+Tempest.Compiler.replay_segment(target::CUDATarget, s::Own, g::Graph) =
+    Tempest.Compiler.on_device(() -> CUDACore.launch(g.exec), target, s.device)
+
+function Tempest.Compiler.replay_segment(target::CUDATarget, l::Lane, steps::Vector{Tempest.Compiler.Scheduled})
+    if length(steps) == 1
+        s = steps[1]
+        c = s.step.run
+        if c isa Crossing{Staging} && sizeof(c.to) <= CHUNK
+            st = c.way
+            bytes = sizeof(c.to)
+            host = pointer(st.host[1])
+            Tempest.Compiler.on_device(target, l.from) do
+                for e in s.waits
+                    CUDACore.cuStreamWaitEvent(l.out, e, 0)
+                end
+                CUDACore.cuStreamWaitEvent(l.out, st.uploaded[1], 0)
+                CUDACore.cuMemcpyDtoHAsync_v2(host, c.from_address + c.offset, bytes, l.out)
+                CUDACore.cuEventRecord(st.downloaded[1], l.out)
+            end
+            Tempest.Compiler.on_device(target, l.to) do
+                CUDACore.cuStreamWaitEvent(l.upload, st.downloaded[1], 0)
+                CUDACore.cuMemcpyHtoDAsync_v2(c.to_address, host, bytes, l.upload)
+                CUDACore.cuEventRecord(st.uploaded[1], l.upload)
+                s.signal === nothing || CUDACore.cuEventRecord(s.signal, l.upload)
+            end
+            return nothing
+        elseif c isa Crossing{Direct}
+            d = c.way
+            reader = Tempest.Compiler.on_device(CUDACore.context, target, l.to)
+            Tempest.Compiler.on_device(target, l.from) do
+                for e in s.waits
+                    CUDACore.cuStreamWaitEvent(l.out, e, 0)
+                end
+                CUDACore.cuMemcpyPeerAsync(c.to_address, reader, c.from_address + c.offset, CUDACore.context(), sizeof(c.to), l.out)
+                CUDACore.cuEventRecord(d.copied, l.out)
+            end
+            Tempest.Compiler.on_device(target, l.to) do
+                CUDACore.cuStreamWaitEvent(l.upload, d.copied, 0)
+                s.signal === nothing || CUDACore.cuEventRecord(s.signal, l.upload)
+            end
+            return nothing
+        end
+    end
+    Tempest.Compiler.on_stream(() -> Tempest.Compiler.replay(target, steps), target, l)
+end
 # A graph released is destroyed, and what it launches is let go with it: kept
 # in `GRAPHS` until the graph is collected and the table next read, a timed
 # claim's launch held its decider's workspace past the decider.

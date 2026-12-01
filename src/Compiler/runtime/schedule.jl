@@ -273,11 +273,15 @@ function record(target::Target, s::Schedule, keep)
     Captured(s, segments, at)
 end
 
+# Launch one captured segment on its stream; targets may specialize to avoid
+# per-segment wrapper overhead on crossing lanes.
+replay_segment(target::Target, stream, graph) = on_stream(() -> replay(target, graph), target, stream)
+
 # Launch what `r` recorded, segment by segment, between the call's two ends.
 function replay_recording(target::Target, r::Captured)
     fork!(target, r.schedule)
     for s in r.segments
-        on_stream(() -> replay(target, s.graph), target, s.stream)
+        replay_segment(target, s.stream, s.graph)
     end
     rejoin!(target, r.schedule)
 end
