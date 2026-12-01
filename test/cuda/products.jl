@@ -329,3 +329,76 @@ end
         @test after.covered == before.covered
     end
 end
+
+@testset "full-precision register budget, occupancy scaling, sweep gathers, and spill threshold" begin
+    Ext = Base.get_extension(Tempest, :cuTileExt)
+    a = Float32.(data(256, 256; scale = 0.1))
+    b = Float32.(data(256, 256; scale = 0.2))
+    p = C.plan(C.lower(trace((x, y) -> x * y, a, b)))
+    gv = C.group_view(p, only(g for g in p.groups if g.kind isa C.ReductionKind))
+    M, N, K, _ = Ext.product_axes(gv)
+    tiling = [Ext.TileAxis(M, 256, 1, false), Ext.TileAxis(K, 256, 1, true), Ext.TileAxis(N, 256, 1, false)]
+
+    # Full-precision Float32 sweeps get 3/8 of the CTA register budget at K=16
+    # and 1/4 at K=32 (FFMA operand unrolling), while epilogues keep the full
+    # CTA register budget.
+    cl_f32_k16 = Ext.product_claim(gv, tiling, 64, 64, 16, 1, :full)
+    cl_f32_k32 = Ext.product_claim(gv, tiling, 64, 64, 32, 1, :full)
+    cl_f32_32x64_k32 = Ext.product_claim(gv, tiling, 32, 64, 32, 1, :full)
+    cl_f32_k32_w8 = Ext.product_claim(gv, tiling, 64, 64, 32, 1, :full; options = Ext.ProductOptions(8, false, 0))
+    cl_tf32_k32 = Ext.product_claim(gv, tiling, 64, 64, 32, 1, :tf32)
+    @test Ext.product_register_limit(Ext.Context(gv, cl_f32_k16.schedule); sweep = true) == (Ext.cta_register_bytes(nothing) * 3) ÷ 8
+    @test Ext.product_register_limit(Ext.Context(gv, cl_f32_k16.schedule); sweep = false) == Ext.cta_register_bytes(nothing)
+    @test Ext.product_register_limit(Ext.Context(gv, cl_f32_k32.schedule); sweep = true) == Ext.cta_register_bytes(nothing) ÷ 4
+    @test Ext.product_register_limit(Ext.Context(gv, cl_tf32_k32.schedule); sweep = true) == Ext.cta_register_bytes(nothing)
+    @test Ext.product_fits(Ext.Context(gv, cl_f32_k16.schedule))
+    @test !Ext.product_fits(Ext.Context(gv, cl_f32_k32.schedule))
+    @test Ext.product_fits(Ext.Context(gv, cl_f32_32x64_k32.schedule))
+    @test Ext.product_fits(Ext.Context(gv, cl_f32_k32_w8.schedule))
+
+    # Occupancy > 1 scales the register budget down across resident CTAs.
+    cl_tf32_occ2 = Ext.product_claim(gv, tiling, 64, 64, 32, 1, :tf32; occupancy = 2)
+    cl_tf32_w8_occ2 = Ext.product_claim(gv, tiling, 64, 64, 32, 1, :tf32; options = Ext.ProductOptions(8, false, 0), occupancy = 2)
+    @test Ext.product_register_limit(Ext.Context(gv, cl_tf32_occ2.schedule)) == Ext.cta_register_bytes(nothing) ÷ 2
+    @test Ext.product_register_limit(Ext.Context(gv, cl_tf32_w8_occ2.schedule)) < Ext.cta_register_bytes(8) ÷ 2
+
+    # Gathered loads in the sweep count Int32 index + 64-bit pointer overhead
+    # per lane, matching product_epilogue_bytes.
+    W = Float32.(data(96, 64; scale = 0.02))
+    E = Float32.(data(64, 256; scale = 0.01))
+    ix = Int32.(mod1.(1:240, 256))
+    pg = C.plan(C.lower(trace((w, e, t) -> w * e[:, t], W, E, ix)))
+    gvg = C.group_view(pg, only(g for g in pg.groups if g.kind isa C.ReductionKind))
+    Mg, Ng, Kg, _ = Ext.product_axes(gvg)
+    gtiling = [Ext.TileAxis(Mg, 96, 1, false), Ext.TileAxis(Kg, 64, 1, true), Ext.TileAxis(Ng, 240, 1, false)]
+    cl_gather = Ext.product_claim(gvg, gtiling, 64, 64, 16, 1, :full)
+    # 64*64*4 (acc) + 64*16*4 (W) + 16*64*(4+4+8) (gathered E) + 64*4 (ix)
+    @test Ext.product_sweep_bytes(Ext.Context(gvg, cl_gather.schedule)) >= 64 * 64 * 4 + 64 * 16 * 4 + 16 * 64 * 16
+
+    # Tiny product tiles (< SPILL_MONOTONE_AREA) do not dominate strictly larger tiles.
+    C.forget_session!()
+    cl_tiny = Ext.product_claim(gv, tiling, 16, 16, 16, 1, :full)
+    Ext.record_spill!(gv, cl_tiny.schedule)
+    @test !Ext.spilled_already(gv, cl_f32_k16.schedule)
+
+    # Full-precision Float32 causal attention backward (D=64, H=4, S=256, B=2)
+    # settles without failed claims and replays warm.
+    q = Float32.(data(64, 4, 256, 2; scale = 0.2))
+    k = Float32.(data(64, 4, 256, 2; scale = 0.2))
+    v = Float32.(data(64, 4, 256, 2; scale = 0.2))
+    p_attn = differentiate(trace((q, k, v) -> sum(abs2, Ops.attention(q, k, v; causal = true)), q, k, v))
+    target_full = T.CUDATarget(T.cuTileGenerator(); precision = :full)
+    withenv("TEMPEST_CACHE" => mktempdir(), "TEMPEST_REPLAY" => "true", "TEMPEST_CROSSCHECK" => "false") do
+        ex = prepare(p_attn, CuArray(q), CuArray(k), CuArray(v); target = target_full, measure = :none)
+        @test all(d -> d === nothing || isempty(d.failed), ex.decisions)
+        for run in ex.launches
+            run isa Ext.TileRun || continue
+            @test all(l -> Ext.local_bytes(l.fun) <= Ext.SPILL_THRESHOLD, run.launches)
+        end
+        before = C.reached_counts()
+        prepare(p_attn, CuArray(q), CuArray(k), CuArray(v); target = target_full, measure = :none)
+        after = C.reached_counts()
+        @test after.replayed - before.replayed == 1
+        @test after.covered == before.covered
+    end
+end
