@@ -100,14 +100,14 @@ end
         k, seq = size(idx)
         gu = dropdims(sum(Float32.(w13[:, :, idx]) .* reshape(Float32.(x), D, 1, 1, seq); dims = 1); dims = 1)
         gate, up = gu[1:I, :, :], gu[(I + 1):(2I), :, :]
-        a = Core.BFloat16.(softcap.(gate, 30.0f0) .* sigmoid.(gate) .* softcap.(up, 30.0f0))
+        a = BFloat16s.BFloat16.(softcap.(gate, 30.0f0) .* sigmoid.(gate) .* softcap.(up, 30.0f0))
         y = dropdims(sum(Float32.(w2[:, :, idx]) .* reshape(Float32.(a), I, 1, k, seq); dims = 1); dims = 1)
         dropdims(sum(y .* reshape(weights, 1, k, seq); dims = 2); dims = 2)
     end
     D, I, E, k, seq = 16, 8, 4, 2, 6
-    w13 = Core.BFloat16.(data(D, 2I, E; scale = 0.2))
-    w2 = Core.BFloat16.(data(I, D, E; scale = 0.2))
-    x = Core.BFloat16.(data(D, seq; scale = 0.3))
+    w13 = BFloat16s.BFloat16.(data(D, 2I, E; scale = 0.2))
+    w2 = BFloat16s.BFloat16.(data(I, D, E; scale = 0.2))
+    x = BFloat16s.BFloat16.(data(D, seq; scale = 0.3))
     idx = ROUTING[:, 1:seq]
     wt = Float32.(data(k, seq; scale = 0.5))
     formed = C.with_forms(lowered(gated_moe, w13, w2, x, idx, wt), C.form_laws(T.CPUTarget()))
@@ -117,7 +117,7 @@ end
     @test length(bundled) == 4
     for q in bundled
         @test length(q.store) == 1
-        @test formed.values[only(q.store)].eltype === Core.BFloat16
+        @test formed.values[only(q.store)].eltype === BFloat16s.BFloat16
         p = C.plan(formed; forms = (q.site => q.form,), store = q.store)
         C.verify(p)
         @test p.stored[only(q.store)]
