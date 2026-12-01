@@ -340,9 +340,28 @@ function build_reference(d::Decider, among, f, args...; recomputing = false, flo
     g = only(p.groups)
     view = group_view(p, g)
     launches = Tuple{Symbol, Any, Vector{Work}}[]
-    for i in among, c in (offered ? offer(i, d.target, view) : Iterators.take(Base.invokelatest(claims, i, d.target, view), 1))
-        built = Base.invokelatest(build_claim, i, c, d.target, view, buffers!(timing, p, g), resources!(d.resources, i))
-        push!(launches, (package_name(i), first(built), Base.invokelatest(estimate, i, c, d.target, view)))
+    for i in among
+        fallback = nothing
+        added = false
+        for c in (offered ? offer(i, d.target, view) : Iterators.take(Base.invokelatest(claims, i, d.target, view), 1))
+            built = try
+                Base.invokelatest(build_claim, i, c, d.target, view, buffers!(timing, p, g), resources!(d.resources, i))
+            catch err
+                if err isa Implement.SpillFallback
+                    if err.built !== nothing && (fallback === nothing || err.bytes < fallback[1])
+                        fallback = (err.bytes, c, err.built)
+                    end
+                    continue
+                end
+                rethrow()
+            end
+            push!(launches, (package_name(i), first(built), Base.invokelatest(estimate, i, c, d.target, view)))
+            added = true
+        end
+        if !added && fallback !== nothing
+            _, c, built = fallback
+            push!(launches, (package_name(i), first(built), Base.invokelatest(estimate, i, c, d.target, view)))
+        end
     end
     floor && push!(launches, (:floor, first(build_floor(d.target, p, g, buffers!(timing, p, g))), floor_estimate(p, g, floor_splits(timing), floor_lanes(d.target))))
     Reference(launches)

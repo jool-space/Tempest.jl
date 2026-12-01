@@ -33,7 +33,7 @@
 # after, and on the record it leaves could rank its proposals otherwise:
 # what it reached is kept, marked unsettled, for what replaces it.
 
-const REACHED_SCHEMA = 3
+const REACHED_SCHEMA = 4
 const REACHED_MAGIC = "Tempest decisions\n"
 # The decisions store shares the kernel store's capacity bound
 # (`JULIA_OBJCACHE_CAPACITY`, 512 MiB on 64-bit, 32 MiB on 32-bit), evicting

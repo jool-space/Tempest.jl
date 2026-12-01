@@ -90,3 +90,37 @@ end
         @test again.reached.taken == ex.reached.taken
     end
 end
+
+@testset "grouped forms with a gated activation propose storing the narrowest map" begin
+    softcap(v, c) = c * tanh(v / c)
+    sigmoid(z) = one(z) / (one(z) + exp(-z))
+    function gated_moe(w13, w2, x, idx, weights)
+        D, I2, _ = size(w13)
+        I = I2 ÷ 2
+        k, seq = size(idx)
+        gu = dropdims(sum(Float32.(w13[:, :, idx]) .* reshape(Float32.(x), D, 1, 1, seq); dims = 1); dims = 1)
+        gate, up = gu[1:I, :, :], gu[(I + 1):(2I), :, :]
+        a = Core.BFloat16.(softcap.(gate, 30.0f0) .* sigmoid.(gate) .* softcap.(up, 30.0f0))
+        y = dropdims(sum(Float32.(w2[:, :, idx]) .* reshape(Float32.(a), I, 1, k, seq); dims = 1); dims = 1)
+        dropdims(sum(y .* reshape(weights, 1, k, seq); dims = 2); dims = 2)
+    end
+    D, I, E, k, seq = 16, 8, 4, 2, 6
+    w13 = Core.BFloat16.(data(D, 2I, E; scale = 0.2))
+    w2 = Core.BFloat16.(data(I, D, E; scale = 0.2))
+    x = Core.BFloat16.(data(D, seq; scale = 0.3))
+    idx = ROUTING[:, 1:seq]
+    wt = Float32.(data(k, seq; scale = 0.5))
+    formed = C.with_forms(lowered(gated_moe, w13, w2, x, idx, wt), C.form_laws(T.CPUTarget()))
+    chs = C.sites(formed)
+    @test count(q -> isempty(q.store), chs) == 4
+    bundled = filter(q -> !isempty(q.store), chs)
+    @test length(bundled) == 4
+    for q in bundled
+        @test length(q.store) == 1
+        @test formed.values[only(q.store)].eltype === Core.BFloat16
+        p = C.plan(formed; forms = (q.site => q.form,), store = q.store)
+        C.verify(p)
+        @test p.stored[only(q.store)]
+        @test agree(only(C.execute(p, w13, w2, x, idx, wt)), gated_moe(w13, w2, x, idx, wt); rtol = 1.0e-3)
+    end
+end

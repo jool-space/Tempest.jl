@@ -47,3 +47,43 @@ end
         end
     end
 end
+
+@testset "choosing a form bundles storing its revisited maps" begin
+    # Form 1 computes `A * act((M * B) * x)` and Form 2 computes
+    # `A * act(M * (B * x))`, with the activation narrowed to Float32 before
+    # multiplying by `A`. Choosing Form 2 alone recomputes the activation for
+    # every row of `A`, whereas the companion `Choose` storing the narrowest
+    # map lets the cover take Form 2 with its activation stored in one step
+    # and replays cleanly.
+    act(z) = 30.0 * tanh(z / 30.0) / (1.0 + exp(-z))
+    M, A, B, x = data(64, 64; scale = 0.1), data(64, 64; scale = 0.2), data(64, 16; scale = 0.2), data(16; scale = 0.3)
+    form1(M, A, B, x) = A * Float64.(Float32.(act.((M * B) * x)))
+    form2(M, A, B, x) = A * Float64.(Float32.(act.(M * (B * x))))
+    formed = C.with_forms(lowered(form1, M, A, B, x), [Respelled(lowered(form2, M, A, B, x))])
+    chs = C.sites(formed)
+    @test length(chs) == 2
+    plain = only(q for q in chs if isempty(q.store))
+    bundled = only(q for q in chs if !isempty(q.store))
+    @test length(bundled.store) == 1
+    @test formed.values[only(bundled.store)].eltype === Float32
+    withenv("TEMPEST_CACHE" => mktempdir()) do
+        d = C.Decider(T.CPUTarget(), formed)
+        decided = C.reach!(d)
+        @test bundled in decided.reached.taken
+        @test !(plain in decided.reached.taken)
+        weighed = only(c for c in decided.considered if c.proposal == bundled)
+        @test weighed.accepted
+        @test occursin("storing %", sprint(C.explain, decided.plan, weighed))
+        @test agree(C.execute(decided.plan, M, A, B, x), [form1(M, A, B, x)])
+        C.store_reached(C.settled(decided.reached, d))
+        withenv("TEMPEST_CROSSCHECK" => "false") do
+            (again, counts, _), replayed, covered = counted(() -> C.tallied(() -> C.reach!(C.Decider(T.CPUTarget(), formed))))
+            @test (replayed, covered, counts[:trials]) == (1, 0, 0)
+            @test again.reached.taken == decided.reached.taken
+        end
+        withenv("TEMPEST_CROSSCHECK" => "true") do
+            _, replayed, covered = counted(() -> C.reach!(C.Decider(T.CPUTarget(), formed)))
+            @test (replayed, covered) == (1, 1)
+        end
+    end
+end
