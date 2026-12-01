@@ -84,9 +84,45 @@ end
 # tiles sure to spill before invoking tileiras; the built kernel's driver
 # local-memory attribute (`local_bytes`) is the exact check.
 const DEFAULT_WORKERS = 4
+const PRODUCER_WARPS = 4
 const WARP_SIZE = 32
 const MAX_REGS_PER_THREAD = 255
+const SM_REGISTER_BYTES = 65536 * 4
 cta_register_bytes(workers) = something(workers, DEFAULT_WORKERS) * WARP_SIZE * MAX_REGS_PER_THREAD * 4
+
+# A gathered load also materializes an Int32 lane index tile and a 64-bit
+# pointer per lane.
+load_lane_bytes(g::GroupView, t::Load) =
+    sizeof(g.values[t.value].eltype) + (gathers(t) ? sizeof(Int32) + sizeof(Ptr{Cvoid}) : 0)
+
+# Whether a product schedule lowers its main product to full-precision Float32
+# CUDA-core FFMA (rather than Tensor Core MMA for half types or TF32).
+function product_full_precision(c::Context)
+    c.s.precision === :full || return false
+    g = c.g
+    first_product = findfirst(r -> product_factors(g.values[r].fold, g.terms[r]) !== nothing, g.reductions)
+    first_product === nothing && return false
+    r = g.reductions[first_product]
+    product_eltype(c, product_factors(g.values[r].fold, g.terms[r])) === Float32
+end
+
+# Effective CTA register budget for a product schedule:
+# - Scales down when `occupancy > 1` splits the SM's 65,536 registers across
+#   resident CTAs (each carrying `workers` worker warps plus producer warps).
+# - Full-precision Float32 sweeps lower `muladd` to CUDA-core FFMA instead of
+#   Tensor Core MMA, holding operand fragments in registers (~3/8 of the CTA
+#   register file at K ≤ 16, and 1/4 when K > 16 unrolls FFMA operands across
+#   the accumulator).
+function product_register_limit(c::Context; sweep::Bool = true)
+    w = something(c.s.options.workers, DEFAULT_WORKERS)
+    occ = something(c.s.occupancy, 1)
+    raw = cta_register_bytes(w)
+    limit = occ > 1 ? min(raw ÷ occ, SM_REGISTER_BYTES * w ÷ ((w + PRODUCER_WARPS) * occ)) : raw
+    if sweep && product_full_precision(c)
+        limit = c.s.tiling[2].tile > 16 ? limit ÷ 4 : (limit * 3) ÷ 8
+    end
+    limit
+end
 
 # Lanes of reduction `r`'s accumulator tile: the kept tile axes its term spans.
 function stat_lanes(c::Context, r)
@@ -94,35 +130,81 @@ function stat_lanes(c::Context, r)
     prod(q -> spans[q] && !c.s.tiling[q].reduced ? tile(c)[q] : 1, eachindex(c.s.tiling); init = 1)
 end
 
+# Bytes of reduction `r`'s accumulator tiles as `sum_accumulators!` emits them:
+# an exponential fold's running maximum and sum of weights span only the axes
+# they depend on (e.g. queries), not the full M×N matrix tile.
+function accumulator_bytes(c::Context, r)
+    f, body = fold_of(c, r), c.g.terms[r]
+    sums = fold_sums(c, r)
+    sums === nothing && return Float64(stat_lanes(c, r) * sizeof(accumulator(c, r)))
+    p = sweep_axis(c.s)
+    P = step_plane(c, f, body, p)
+    bytes = sum(sums; init = 0.0) do (term, product)
+        product === nothing ? Float64(prod(summed_shape(c, P, term, p); init = 1) * sizeof(term.eltype)) :
+            Float64(tile(c)[product[3]] * tile(c)[product[4]] * sizeof(Float32))
+    end
+    if f isa Relative{Exponential}
+        y = first(shifted_parts(c, body))
+        bytes += prod(summed_shape(c, P, y, p); init = 1) * sizeof(shifted_type(c, f, body))
+    end
+    bytes
+end
+
+function recomputed_inner_bytes(c::Context, t::Recomputed, seen_loads::Set{Any}, seen_recomp::Set{Any})
+    e = fold_context(c, t)
+    g = c.g
+    bytes = 0.0
+    for u in subterms((t.body,))
+        if u isa Load
+            key = (u.value, u.index, length(e.s.tiling))
+            key in seen_loads && continue
+            push!(seen_loads, key)
+            lanes = prod((any(k -> mentions(u, k), ax.axes) ? ax.tile : 1 for ax in e.s.tiling); init = 1)
+            bytes += lanes * load_lane_bytes(g, u)
+        elseif u isa Recomputed
+            rkey = (u.value, u.extents, length(e.s.tiling))
+            rkey in seen_recomp && continue
+            push!(seen_recomp, rkey)
+            lanes = prod((any(k -> mentions(u, k), ax.axes) ? ax.tile : 1 for ax in e.s.tiling); init = 1)
+            bytes += lanes * sizeof(g.values[u.value].eltype)
+            bytes += recomputed_inner_bytes(e, u, seen_loads, seen_recomp)
+        end
+    end
+    bytes
+end
+
 function product_sweep_bytes(c::Context)
     c = transposing(c)
     g, s = c.g, c.s
     n = length(g.domain)
+    swept_axes = [a for ax in s.tiling if ax.reduced for a in ax.axes]
     acc = sum(g.reductions; init = 0.0) do r
-        stat_lanes(c, r) * sizeof(accumulator(c, r))
+        accumulator_bytes(c, r)
     end
-    loads_bytes = 0.0
+    sweep_loads = 0.0
+    hoisted_outputs = 0.0
+    hoisted_inner = 0.0
     seen_recomp_loads = Set{Any}()
+    seen_recomp = Set{Any}()
     for t in subterms([g.terms[r] for r in g.reductions])
         if t isa Load && mentions_within(t, n)
-            loads_bytes += prod(spanned_shape(c, t); init = 1) * sizeof(g.values[t.value].eltype)
+            sweep_loads += prod(spanned_shape(c, t); init = 1) * load_lane_bytes(g, t)
         elseif t isa Recomputed
             rt = g.values[t.value].eltype
             lanes = prod((any(k -> mentions(t, k), ax.axes) ? ax.tile : 1 for ax in s.tiling); init = 1)
-            loads_bytes += lanes * sizeof(rt)
-            step = s.options.inner > 0 ? s.options.inner : product_step(s.precision, rt)
-            for u in subterms((t.body,))
-                u isa Load || continue
-                key = (u.value, u.index)
-                key in seen_recomp_loads && continue
-                push!(seen_recomp_loads, key)
-                outer = prod((any(k -> mentions(u, k), ax.axes) ? ax.tile : 1 for ax in s.tiling); init = 1)
-                inner = prod((min(step, ext) for (k, ext) in enumerate(t.extents) if mentions(u, n + k)); init = 1)
-                loads_bytes += outer * inner * sizeof(g.values[u.value].eltype)
+            out_bytes = lanes * sizeof(rt)
+            if any(a -> mentions(t, a), swept_axes)
+                sweep_loads += out_bytes + recomputed_inner_bytes(c, t, seen_recomp_loads, seen_recomp)
+            else
+                # A fold that does not move along the swept axis is hoisted
+                # before the sweep loop: its result stays live across the sweep,
+                # while hoisted inner sweeps run sequentially before it.
+                hoisted_outputs += out_bytes
+                hoisted_inner = max(hoisted_inner, recomputed_inner_bytes(c, t, Set{Any}(), Set{Any}()))
             end
         end
     end
-    acc + loads_bytes
+    acc + hoisted_outputs + max(sweep_loads, hoisted_inner)
 end
 
 function product_epilogue_bytes(c::Context)
@@ -133,17 +215,15 @@ function product_epilogue_bytes(c::Context)
         if s isa Stat
             bytes += stat_lanes(c, s.value) * sizeof(c.g.values[s.value].eltype)
         elseif s isa Load && mentions_within(s, length(c.g.domain))
-            # A gathered load also materializes an Int32 lane index tile and a
-            # 64-bit pointer per lane.
-            per_lane = sizeof(c.g.values[s.value].eltype) + (gathers(s) ? sizeof(Int32) + sizeof(Ptr{Cvoid}) : 0)
-            bytes += prod(spanned_shape(c, s); init = 1) * per_lane
+            bytes += prod(spanned_shape(c, s); init = 1) * load_lane_bytes(c.g, s)
         end
     end
     bytes
 end
 
-product_fits(c::Context) = (limit = cta_register_bytes(c.s.options.workers);
-    product_sweep_bytes(c) <= limit && product_epilogue_bytes(c) <= limit)
+product_fits(c::Context) =
+    product_sweep_bytes(c) <= product_register_limit(c; sweep = true) &&
+    product_epilogue_bytes(c) <= product_register_limit(c; sweep = false)
 product_footprint(c::Context) = max(product_sweep_bytes(c), product_epilogue_bytes(c))
 
 # The claim under tile `(tm, tn, tk)`, its sum split `split` ways, over
@@ -276,7 +356,7 @@ function product_variants(target, g::GroupView, c::Claim)
     for occupancy in (nothing, 2)
         occupancy == s.occupancy && continue
         x = product_claim(g, s.tiling, M.tile, N.tile, K.tile, s.splits, s.precision; options = o, occupancy)
-        x === nothing || push!(found, x)
+        x !== nothing && product_fits(Context(g, x.schedule)) && push!(found, x)
     end
     found
 end

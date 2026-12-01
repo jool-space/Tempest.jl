@@ -942,7 +942,21 @@ function spilled_already(g::GroupView, s::TileSchedule)
     end
 end
 
+# Local-memory bytes/thread above which a built kernel is refused as a register
+# spill. Small frames (≤ 96 B/thread, e.g. 32–72 B from tileiras scratch slots,
+# sin/gather ABI, or minor prologue/epilogue spills) are common on small tiles
+# and often run faster than forcing a smaller tile or extra worker warps
+# (Float32 full-precision 64×128×16 at 72 B is 1.6× faster on 1024³ than
+# zero-spill 64×64×16); true inner-loop register spills are ≥ 120–1672 B/thread.
+const SPILL_THRESHOLD = 96
+
+# Minimum product output tile area (M×N lanes) whose spill monotonically implies
+# strictly larger tiles will spill: below 1024 lanes (e.g. 8×32 or 16×16),
+# tileiras can unroll aggressively and spill where larger tiles do not.
+const SPILL_MONOTONE_AREA = 1024
+
 function record_spill!(g::GroupView, s::TileSchedule)
+    s.sketch === :product && s.tiling[1].tile * s.tiling[3].tile < SPILL_MONOTONE_AREA && return nothing
     list = get!(() -> SpillList(), SPILLED, spill_key(g, s))
     entry = spill_entry(s)
     @lock list.lock (entry in list.entries || push!(list.entries, entry))
@@ -1016,7 +1030,7 @@ function launch_kernels(e::Emitted, order, buffers, schedule, target; check_spil
     end
     result = (TileRun(first.(built), getindex.(built, 2), (scratch, buffers)), BuiltTiles(schedule, e.kernels))
     max_spill = maximum(last, built; init = 0)
-    if max_spill > 0
+    if max_spill > SPILL_THRESHOLD
         worst = built[argmax(last.(built))]
         regs = register_count(worst[1].fun)
         throw(Implement.SpillFallback("cuTile kernel spilled $max_spill bytes/thread to local memory ($regs registers/thread)", result, max_spill))
