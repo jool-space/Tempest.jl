@@ -469,6 +469,33 @@ end
             @test agree(got, want; rtol = 1.0e-4)
         end
     end
+    # Transposed split-K orientation (`3×128`, tile `4×64×16`) where `lse` is
+    # unstored and read by a narrower post-fold output (as Inkling-2's sink
+    # gate reads reshaped `lse`): the unstored fold's partial and fold
+    # workspaces must omit the unspanned `Dh` axis so `outputs at the folds'
+    # positions` does not try to broadcast a wider tile into a narrower output.
+    function decode_with_unstored_lse(q, k, v, len)
+        s = Einops.@einsum(k, q, "d h c, d (g h) -> c g h", h = size(k, 2)) ./ sqrt(Float32(size(q, 1)))
+        s = ifelse.(axes(k, 3) .<= reshape(len, 1, 1, 1), s, -Inf32)
+        lse = T.logsumexp(s; dims = 1)
+        o = Einops.@einsum(v, exp.(s .- lse), "d h c, c g h -> d (g h)")
+        gate = exp.(.-abs.(reshape(lse, 1, 24)))
+        ifelse.(reshape(len .> 0, 1, 1), o .* gate, 0.0f0)
+    end
+    pu = trace(decode_with_unstored_lse, qs, ks, vs, len_s)
+    exu = withenv(() -> prepare(pu, map(CuArray, (qs, ks, vs, len_s))...; target), "TEMPEST_PRODUCT_TILE" => "4,64,16")
+    @test all(k -> !(k isa C.FloorKernels), exu.kernels)
+    @test any(k -> occursin("tile 4×64×16", string(k)) && occursin("summing split", string(k)) && occursin("online softmax", string(k)), exu.kernels)
+    for m in (Int32[0], Int32[1], Int32[100], Int32[2048])
+        bind!(exu, 4 => CuArray(m))
+        got = Array(only(C.leaves(outputs(execute!(exu)))))
+        if m[1] == 0
+            @test all(iszero, got) && all(isfinite, got)
+        else
+            want = Array(only(C.leaves(interpret(pu, qs, ks, vs, m))))
+            @test agree([got], [want]; rtol = 1.0e-4)
+        end
+    end
 end
 
 # Attention's online softmax recomputed inside a projection of its output, as

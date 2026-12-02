@@ -536,22 +536,6 @@ end
 # their state's.
 fold_sums(c::Context, r) = sweep_sums(c, fold_of(c, r), c.g.terms[r], sweep_axis(c.s))
 
-# The tile axes fold `r`'s term (or any earlier fold statistic it reads) spans.
-function fold_tile_spans(c::Context, r)
-    term = c.g.terms[r]
-    spans = tile_spans(c, term)
-    for s in subterms((term,))
-        if s isa Stat
-            sub = fold_tile_spans(c, s.value)
-            for q in something(fold_tiles(c, s.value), Int[])
-                sub[q] = false
-            end
-            spans .|= sub
-        end
-    end
-    spans
-end
-
 # The tile shape of fold `r`'s accumulator during a sweep along `p`: wide along
 # every axis `r` reduces (preserving multiplicity for non-idempotent folds such as
 # `prod` or `GenericFold` even when the term is constant along a reduced axis)
