@@ -764,6 +764,15 @@ end
 kept_tiles_of(c::Context, r) = [i for i in eachindex(c.s.tiling) if !(i in fold_tiles(c, r))]
 fold_tile_shape(c::Context, r) = ntuple(i -> i in fold_tiles(c, r) ? 1 : tile(c)[i], length(c.s.tiling))
 
+# The kept tile axes that fold `r`'s output actually spans: a narrower fold in
+# a wider group (such as `logsumexp` beside attention's weighted sum) omits
+# unspanned kept axes so its partial workspace and merge kernel match its view.
+function partial_kept_tiles(c::Context, r)
+    kept = kept_tiles_of(c, r)
+    v = output_view(c, r)
+    v === nothing ? kept : [i for i in kept if v.spans[i]]
+end
+
 # A fold's value as a view over the tiling: its own buffer when stored, else a
 # workspace of its shape (a fold that later launches read).
 function fold_spec!(c::Context, r, workspaces)
@@ -798,7 +807,7 @@ end
 partial_key(r, i) = (:partials, r, i)
 
 function partial_spec!(c::Context, r, i, slots, workspaces)
-    sizes = (Tuple(c.s.tiling[q].extent for q in kept_tiles_of(c, r))..., slots)
+    sizes = (Tuple(c.s.tiling[q].extent for q in partial_kept_tiles(c, r))..., slots)
     strides = Tuple(prod(sizes[1:(d - 1)]; init = 1) for d in eachindex(sizes))
     key = partial_key(r, i)
     workspaces[key] = Workspace(key, typeof(fold_init(fold_of(c, r), accumulator(c, r))[i]), prod(sizes))
@@ -806,16 +815,25 @@ function partial_spec!(c::Context, r, i, slots, workspaces)
 end
 
 # Store fold `r`'s partial state (a tile with its reduced tile axes at one) at
-# block indices `indices` along the axes it keeps, in `slot`.
+# block indices `indices` along the axes its output spans, in `slot`. When `r`
+# omits a kept axis the grid tiles over, only the first block along that axis
+# writes the partial to avoid duplicate concurrent writes.
 function store_partial!(k, st, c::Context, r, state, @nospecialize(indices), slot, slots, workspaces)
-    kept = kept_tiles_of(c, r)
+    all_kept = kept_tiles_of(c, r)
+    kept = partial_kept_tiles(c, r)
+    omitted = [q for q in all_kept if !(q in kept)]
+    target_shape = ntuple(i -> i in kept ? tile(c)[i] : 1, length(c.s.tiling))
     shape = (Tuple(tile(c)[q] for q in kept)..., 1)
     index = (Tuple(indices[q] for q in kept)..., slot)
+    body = isempty(omitted) ? st : Any[]
     for (i, s) in enumerate(state)
         sym = argument!(k, partial_spec!(c, r, i, slots, workspaces))
-        value = :(reshape($(ct.broadcast_to)($s, $(fold_tile_shape(c, r))), $shape))
-        push!(st, :($(tile_store)($sym; index = ($(index...),), tile = $value)))
+        value = :(reshape($(ct.broadcast_to)($s, $target_shape), $shape))
+        push!(body, :($(tile_store)($sym; index = ($(index...),), tile = $value)))
     end
+    isempty(omitted) || push!(st, :(if $(conjoined([:($(indices[q]) == Int32(1)) for q in omitted]))
+        $(body...)
+    end))
 end
 
 # The partial state of each fold in `rs` over the tile at `indices`.
@@ -826,8 +844,13 @@ Base.@nospecializeinfer function tile_states!(k, st, c::Context, rs, @nospeciali
     valid = tile_mask!(st, c, indices)
     for r in rs
         f, A = fold_of(c, r), accumulator(c, r)
-        x = as_accumulator(st, names[c.g.terms[r]], A, term_eltype(c.g.terms[r], c.g), tile(c))
-        states[r] = direct_state!(st, f, A, x, valid, Tuple(fold_tiles(c, r)))
+        kept = partial_kept_tiles(c, r)
+        reduced = fold_tiles(c, r)
+        omitted = [q for q in kept_tiles_of(c, r) if !(q in kept)]
+        shape = isempty(omitted) ? tile(c) : ntuple(i -> i in omitted ? 1 : tile(c)[i], length(c.s.tiling))
+        valid_r = isempty(omitted) ? valid : inside(c, [i for i in eachindex(c.s.tiling) if !(i in omitted)], indices)
+        x = as_accumulator(st, names[c.g.terms[r]], A, term_eltype(c.g.terms[r], c.g), shape)
+        states[r] = direct_state!(st, f, A, x, valid_r, Tuple(reduced))
     end
     states
 end
