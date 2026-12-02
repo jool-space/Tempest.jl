@@ -336,7 +336,7 @@ end
 
 # The values a group reads directly from storage, its own excepted: those its
 # terms load, and for a fold by key its initial contents. Excludes `mask_reads`,
-# which are always inputs or constants (never owned by any kernel).
+# which are inputs, constants, or cross-device copies (`Crossed`) of them.
 function direct_reads(graph, g::Group)
     reads = Set{Int}()
     for v in members(g)

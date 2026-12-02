@@ -44,22 +44,35 @@ function masks_inherited!(graph::IndexGraph, before::IndexGraph, again)
 end
 
 """
+    mask_source(graph, u) -> Bool
+
+Whether value `u` may be read by a kernel to bound its sweep: an input, a
+constant, or a cross-device copy (`Crossed`) of one (whose own crossing kernel
+depends on no other kernel).
+"""
+function mask_source(graph::IndexGraph, u)
+    d = graph.values[u].definition
+    d isa Union{Input, ConstantArray} && return true
+    d isa Crossed && graph.values[d.operand.value].definition isa Union{Input, ConstantArray}
+end
+
+"""
     mask_reads(graph, v) -> Vector{Int}
 
-The inputs the formulas of `v`'s mask, and of where it is observed, read, as
-a length the device holds: a kernel that reads or stores `v` may read them to
-bound its sweep (see `masked` and `observed`), and needs run after no other
-kernel to.
+The inputs, constants, or cross-device copies of them that the formulas of
+`v`'s mask, and of where it is observed, read, as a length the device holds: a
+kernel that reads or stores `v` may read them to bound its sweep (see `masked`
+and `observed`).
 """
 function mask_reads_from!(into, graph::IndexGraph, mask, obs)
     if mask !== nothing
         for e in first(mask), u in indirect_values(e)
-            graph.values[u].definition isa Union{Input, ConstantArray} && push!(into, u)
+            mask_source(graph, u) && push!(into, u)
         end
     end
     if obs !== nothing
         for e in obs, u in indirect_values(e)
-            graph.values[u].definition isa Union{Input, ConstantArray} && push!(into, u)
+            mask_source(graph, u) && push!(into, u)
         end
     end
     into

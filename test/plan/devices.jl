@@ -573,3 +573,40 @@ end
     a = only(v for v in eachindex(q.graph.values) if q.graph.values[v].definition isa C.Input && q.graph.devices[v] != q.graph.devices[r])
     @test invalid_by(() -> C.verify(q, with(s; staged = [r => a]))) == 5
 end
+
+# Runtime mask bounds (`positions`) crossed from device 1 to device 2 stay in
+# `mask_reads`, keep their crossing untrimmed and ordered before the kernels
+# that read them, and report the same `structure(p).bounded` count on both
+# devices. Consecutive calls with different lengths must agree with the CPU
+# interpreter (catching a kernel ordered before the crossing reading stale data).
+@testset "runtime mask reads cross devices" begin
+    function two_device_attn(q0, k0, v0, q1, k1, v1, len)
+        function attn(q, k, v, len)
+            s = C.contract(k, q, (1, 2, 3), (1, 4, 3), (2, 4, 3)) .* 0.25f0
+            s = ifelse.(axes(k, 2) .<= reshape(len, 1, 1, :), s, -Inf32)
+            probs = exp.(s .- T.logsumexp(s; dims = 1))
+            C.contract(v, probs, (1, 2, 3), (2, 4, 3), (1, 4, 3))
+        end
+        (attn(q0, k0, v0, len), attn(q1, k1, v1, len))
+    end
+    rng = Random.Xoshiro(11)
+    q0, k0, v0 = randn(rng, Float32, 16, 4, 2), randn(rng, Float32, 16, 64, 2), randn(rng, Float32, 16, 64, 2)
+    q1, k1, v1 = randn(rng, Float32, 16, 4, 2), randn(rng, Float32, 16, 64, 2), randn(rng, Float32, 16, 64, 2)
+    len1, len2 = Int32[17, 50], Int32[60, 5]
+    args1 = (q0, k0, v0, q1, k1, v1, len1)
+    args2 = (q0, k0, v0, q1, k1, v1, len2)
+    labels = [1, 1, 1, 2, 2, 2, 1]
+    pl = C.verify(placed_plan(two_device_attn, args1, labels))
+    q, _, s = C.storage(pl)
+    @test C.verify(q, s) === q
+    # Both devices' Q·Kᵀ and online-softmax kernels are runtime-mask bounded.
+    whole = C.plan(C.rewrite(C.lower(trace(two_device_attn, args1...))))
+    @test C.structure(pl).bounded == C.structure(whole).bounded
+    @test C.structure(pl).bounded >= 4
+    for dev in (1, 2)
+        @test any(v -> pl.graph.devices[v] == dev && !isempty(C.mask_reads(pl.graph, v)), eachindex(pl.graph.values))
+    end
+    # Consecutive calls with different lengths both match the single-device plan.
+    @test C.execute(pl, args1...) == C.execute(whole, args1...)
+    @test C.execute(pl, args2...) == C.execute(whole, args2...)
+end

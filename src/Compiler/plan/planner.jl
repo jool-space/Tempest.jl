@@ -629,8 +629,20 @@ function trim_outputs!(grounds::Grounds, k::Kernels)
     for o in graph.results, r in read_values(o)
         external[r] = true
     end
-    for (j, g) in enumerate(groups), r in get!(() -> direct_reads(graph, g), k.reads, j)
-        owner[r] != j && (external[r] = true)
+    has_crossings = any(v -> v.definition isa Crossed, graph.values)
+    for (j, g) in enumerate(groups)
+        dr = get!(() -> direct_reads(graph, g), k.reads, j)
+        for r in dr
+            owner[r] != j && (external[r] = true)
+        end
+        if has_crossings
+            for v in dr, r in mask_reads(graph, v)
+                owner[r] != j && (external[r] = true)
+            end
+            for v in members(g), r in mask_reads(graph, v)
+                owner[r] != j && (external[r] = true)
+            end
+        end
     end
     # The folds a fold over other than the primary axes reads stay stored: a
     # realization that completes it in a launch of its own loads them.
@@ -702,17 +714,38 @@ function order_groups(graph, groups, owner, reads = nothing)
     seen = zeros(Int, n)
     after_deg = zeros(Int, n)
     waiting = Vector{Int}(undef, n)
+    has_crossings = any(v -> v.definition isa Crossed, graph.values)
     for k in 1:n
         deps_off[k] = length(deps_data) + 1
-        rs = reads === nothing ? direct_reads(graph, groups[k]) : get(() -> direct_reads(graph, groups[k]), reads, k)
+        dr = reads === nothing ? direct_reads(graph, groups[k]) : get(() -> direct_reads(graph, groups[k]), reads, k)
         deg = 0
-        for r in rs
+        for r in dr
             d = owner[r]
             if d > 0 && d != k && seen[d] != k
                 seen[d] = k
                 push!(deps_data, d)
                 after_deg[d] += 1
                 deg += 1
+            end
+        end
+        if has_crossings
+            for v in dr, r in mask_reads(graph, v)
+                d = owner[r]
+                if d > 0 && d != k && seen[d] != k
+                    seen[d] = k
+                    push!(deps_data, d)
+                    after_deg[d] += 1
+                    deg += 1
+                end
+            end
+            for v in members(groups[k]), r in mask_reads(graph, v)
+                d = owner[r]
+                if d > 0 && d != k && seen[d] != k
+                    seen[d] = k
+                    push!(deps_data, d)
+                    after_deg[d] += 1
+                    deg += 1
+                end
             end
         end
         waiting[k] = deg
