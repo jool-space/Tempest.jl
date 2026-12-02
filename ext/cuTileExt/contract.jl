@@ -329,7 +329,7 @@ function oriented_claims(target, g::GroupView, facts, M, N, K, B)
                         ProductOptions(8, s.options.transposes, s.options.inner))) for s in (x.schedule for x in found)]
                     fitting = filter(x -> product_fits(Context(g, x.schedule); pre_hopper), widened)
                 end
-                return isempty(fitting) ? [argmin(x -> product_footprint(Context(g, x.schedule)), found)] : fitting
+                return isempty(fitting) ? (pre_hopper ? Claim[] : [argmin(x -> product_footprint(Context(g, x.schedule)), found)]) : fitting
             end
             return found
         end
