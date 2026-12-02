@@ -21,7 +21,9 @@ to storage (inputs and constants apart), and their bytes.
 function structure(p::Plan)
     graph = p.graph
     stored = [id for id in eachindex(graph.values) if p.stored[id] && !(graph.values[id].definition isa Union{Input, ConstantArray})]
-    (kernels = length(p.groups), stored, bytes = sum(v -> value_bytes(graph.values[v]), stored; init = 0))
+    bounded = count(g -> any(v -> !isempty(mask_reads(graph, v)), direct_reads(graph, g)) ||
+        any(v -> !isempty(mask_reads(graph, v)), members(g)), p.groups)
+    (kernels = length(p.groups), stored, bytes = sum(v -> value_bytes(graph.values[v]), stored; init = 0), bounded)
 end
 
 """

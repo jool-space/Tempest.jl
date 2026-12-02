@@ -569,3 +569,53 @@ end
         end
     end
 end
+
+# Runtime mask bounds (`positions`) on device 0 crossed to device 1: cuTile
+# skips masked tiles and steps on both devices, and consecutive calls with
+# different lengths (replaying the same executable) agree with the CPU reference.
+@testset "runtime mask early-exit across devices" begin
+    if CUDACore.ndevices() < 2
+        @test_skip "needs two devices"
+    else
+        on(d, a) = CUDACore.device!(() -> CuArray(a), d)
+        function two_device_decode(q0, k0, v0, q1, k1, v1, len)
+            function attn(q, k, v, len)
+                s = C.contract(k, q, (1, 2, 3), (1, 4, 3), (2, 4, 3)) .* 0.25f0
+                s = ifelse.(axes(k, 2) .<= reshape(len, 1, 1, :), s, -Inf32)
+                probs = exp.(s .- T.logsumexp(s; dims = 1))
+                C.contract(v, probs, (1, 2, 3), (2, 4, 3), (1, 4, 3))
+            end
+            (attn(q0, k0, v0, len), attn(q1, k1, v1, len))
+        end
+        rng = Xoshiro(12)
+        q0, k0, v0 = randn(rng, Float32, 32, 4, 2) .* 0.1f0, randn(rng, Float32, 32, 512, 2) .* 0.2f0, randn(rng, Float32, 32, 512, 2) .* 0.3f0
+        q1, k1, v1 = randn(rng, Float32, 32, 4, 2) .* 0.1f0, randn(rng, Float32, 32, 512, 2) .* 0.2f0, randn(rng, Float32, 32, 512, 2) .* 0.3f0
+        len1, len2, len3 = Int32[37, 250], Int32[400, 12], Int32[5, 512]
+        dev_args(len) = (on(0, q0), on(0, k0), on(0, v0), on(1, q1), on(1, k1), on(1, v1), on(0, len))
+        target = T.CUDATarget(T.cuTileGenerator())
+        c = compile(two_device_decode, dev_args(len1)...; target)
+        ex = c.executable
+        @test C.structure(ex.plan).bounded >= 4
+        # Both device 0 and device 1 must emit masked-step skipping kernels.
+        for dev in (0, 1)
+            ks = [string(ex.kernels[i]) for (i, st) in enumerate(ex.steps) if st.device == dev && !C.crosses(st)]
+            @test any(k -> occursin("masked steps skipped", k), ks)
+        end
+        # Consecutive calls with changing lengths must each match CPU reference,
+        # both with in-place mutation of the same device buffer (captured graph
+        # replay) and with newly allocated buffers (repointing).
+        p = trace(two_device_decode, q0, k0, v0, q1, k1, v1, len1)
+        args = dev_args(len1)
+        for len in (len1, len2, len3, len1)
+            CUDACore.device!(() -> copyto!(args[7], len), 0)
+            got = map(Array, c(args...))
+            want = interpret(p, q0, k0, v0, q1, k1, v1, len)
+            @test agree(collect(got), collect(want); rtol = 1.0e-4)
+        end
+        for len in (len2, len3)
+            got = map(Array, c(dev_args(len)...))
+            want = interpret(p, q0, k0, v0, q1, k1, v1, len)
+            @test agree(collect(got), collect(want); rtol = 1.0e-4)
+        end
+    end
+end
