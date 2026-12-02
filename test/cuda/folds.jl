@@ -129,3 +129,29 @@ end
     @test loop_depth(ext.source(only(k.kernels))) == 1
     @test agree(C.leaves(outputs(execute!(ex))), C.leaves(interpret(p, args...)); rtol = 1.0e-4)
 end
+
+# Non-idempotent folds (`prod`) whose term is constant along an axis they reduce
+# must keep the reduced axis wide so multiplicity is preserved, while still
+# staying narrow along unspanned kept axes when a sibling fold is wider.
+@testset "prod fold preserves reduced-axis multiplicity and narrows unspanned kept axes" begin
+    # Constant along reduced axis 2 (extent 16): prod over (1, 2) must raise each
+    # element of `x` to the 16th power, not collapse axis 2 to extent 1.
+    f_red(x, y) = (prod(x .+ zero.(y); dims = (1, 2)), sum(y; dims = (1, 2)))
+    x1 = Float32.(0.99 .+ 0.02 .* data(64, 1, 4))
+    y1 = single(data(64, 16, 4; scale = 0.1))
+    p1 = trace(f_red, x1, y1)
+    ex1 = prepare(p1, CuArray(x1), CuArray(y1); target = T.CUDATarget(T.cuTileGenerator()))
+    @test all(k -> !(k isa C.FloorKernels), ex1.kernels)
+    @test agree(C.leaves(outputs(execute!(ex1))), C.leaves(interpret(p1, x1, y1)); rtol = 1.0e-4)
+
+    # Constant along kept axis 1 (extent 128), reduced along streamed axis 2 (extent 512):
+    # sibling sum spans axis 1 while prod writes a narrow (1, 8) output.
+    f_kept(x, y) = (prod(x; dims = 1), sum(y .* reshape(x, 1, size(x, 1), size(x, 2)); dims = 2))
+    x2 = Float32.(0.999 .+ 0.002 .* data(512, 8))
+    y2 = single(data(128, 512, 8; scale = 0.1))
+    p2 = trace(f_kept, x2, y2)
+    ex2 = prepare(p2, CuArray(x2), CuArray(y2); target = T.CUDATarget(T.cuTileGenerator()))
+    @test all(k -> !(k isa C.FloorKernels), ex2.kernels)
+    @test all(d -> d === nothing || isempty(d.failed), ex2.decisions)
+    @test agree(C.leaves(outputs(execute!(ex2))), C.leaves(interpret(p2, x2, y2)); rtol = 1.0e-4)
+end

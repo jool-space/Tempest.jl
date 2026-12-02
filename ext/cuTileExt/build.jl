@@ -553,12 +553,15 @@ function fold_tile_spans(c::Context, r)
 end
 
 # The tile shape of fold `r`'s accumulator during a sweep along `p`: wide along
-# `p` and every axis `r` spans, and 1 along kept axes `r` is constant on so
-# writing a narrower output that reads `Stat(r)` never narrows a wider tile.
+# every axis `r` reduces (preserving multiplicity for non-idempotent folds such as
+# `prod` or `GenericFold` even when the term is constant along a reduced axis)
+# and along every kept axis `r` spans, and 1 along kept axes `r` is constant on
+# so writing a narrower output that reads `Stat(r)` never narrows a wider tile.
 function fold_shape(c::Context, r)
     p = sweep_axis(c.s)
+    reduced = something(fold_tiles(c, r), Int[])
     spans = fold_tile_spans(c, r)
-    ntuple(q -> (q == p || spans[q]) ? tile(c)[q] : 1, length(c.s.tiling))
+    ntuple(q -> (q == p || q in reduced || spans[q]) ? tile(c)[q] : 1, length(c.s.tiling))
 end
 
 # A fold's state is named by its place among the group's reductions, not by its
