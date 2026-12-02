@@ -513,7 +513,7 @@ end
             copy = ready(() -> CUDACore.zeros(Float32, n - offset), to)
             built = CUDACore.device!(() -> C.crossing(target, copy, source, 2 => 1, offset), to)
             @test built.way isa (reaches ? CX.Direct : CX.Staging)
-            staged = CUDACore.device!(() -> CX.Crossing(copy, source, built.to_address, built.from_address, 2 => 1, built.offset, CX.Staging(sizeof(copy), from)), to)
+            staged = CUDACore.device!(() -> CX.Crossing(copy, source, built.to_address, built.from_address, built.from_device, 2 => 1, built.offset, CX.Staging(sizeof(copy), from)), to)
             for crossing in (built, staged)
                 ready(() -> fill!(copy, 0), to)
                 C.on_stream(() -> crossing(), target, lane)
