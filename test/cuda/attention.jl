@@ -203,6 +203,37 @@ end
     end
 end
 
+# A streamed sweep whose bare maximum fold does not vary along a kept feature
+# axis that a sibling online-softmax fold spans, while a narrower output writes
+# that maximum (as Inkling-2's sink gate reads `m + log(Z)` alongside `V * p`
+# with relative bias recomputed): the maximum's accumulator stays narrow along
+# the unspanned feature axis so `store_nd` never narrows a wide tile in Tile IR.
+@testset "narrow fold output beside a wide streamed online softmax" begin
+    function with_sink(q, k, v, r, proj, sink, pos)
+        dist = reshape(pos, 1, 1) .- axes(k, 3)
+        profiles = proj[clamp.(dist, 0, size(proj, 1) - 1) .+ 1, :]
+        bias = Einops.@einsum(profiles, r, "c t e, e g h t -> c g h t")
+        bias = ifelse.(reshape(dist .< size(proj, 1), :, 1, 1, 1), bias, 0.0f0)
+        s = Einops.@einsum(k, q, "d h c, d (g h) t -> c g h t", h = size(k, 2)) ./ sqrt(Float32(size(q, 1))) .+ bias
+        s = ifelse.(axes(k, 3) .<= reshape(pos, 1, 1, 1, 1), s, -Inf32)
+        m = maximum(s; dims = 1)
+        e = exp.(s .- m)
+        z = sum(e; dims = 1)
+        o = Einops.@einsum(v, e ./ z, "d h c, c g h t -> d (g h) t")
+        lse = reshape(m .+ log.(z), 1, :, 1)
+        o ./ (1.0f0 .+ exp.(reshape(sink, 1, :, 1) .- lse))
+    end
+    args = (single(data(128, 24, 1; scale = 0.2)), single(data(128, 8, 512; scale = 0.2)),
+        single(data(128, 8, 512; scale = 0.2)), single(data(64, 3, 8, 1; scale = 0.2)),
+        single(data(64, 64; scale = 0.2)), single(data(1, 3, 8, 1; scale = 0.2)), Int32[100])
+    p = trace(with_sink, args...)
+    target = T.CUDATarget(T.cuTileGenerator())
+    ex = prepare(p, map(CuArray, args)...; target)
+    @test all(k -> !(k isa C.FloorKernels), ex.kernels)
+    @test all(d -> d === nothing || isempty(d.failed), ex.decisions)
+    @test agree(C.leaves(outputs(execute!(ex))), C.leaves(interpret(p, args...)); rtol = 1.0e-4)
+end
+
 # A layer's gradient whose sums recompute the hidden product they read:
 # generated as folds that recompute it, stepping at a product's depths.
 @testset "sums that recompute a product, generated" begin
