@@ -764,28 +764,62 @@ end
 kept_tiles_of(c::Context, r) = [i for i in eachindex(c.s.tiling) if !(i in fold_tiles(c, r))]
 fold_tile_shape(c::Context, r) = ntuple(i -> i in fold_tiles(c, r) ? 1 : tile(c)[i], length(c.s.tiling))
 
-# The kept tile axes that fold `r`'s output actually spans: a narrower fold in
-# a wider group (such as `logsumexp` beside attention's weighted sum) omits
-# unspanned kept axes so its partial workspace and merge kernel match its view.
+# The tile axes fold `r`'s term (or any earlier fold statistic it reads) spans.
+function fold_tile_spans(c::Context, r)
+    term = c.g.terms[r]
+    spans = tile_spans(c, term)
+    for s in subterms((term,))
+        if s isa Stat
+            sub = fold_tile_spans(c, s.value)
+            for q in something(fold_tiles(c, s.value), Int[])
+                sub[q] = false
+            end
+            spans .|= sub
+        end
+    end
+    spans
+end
+
+# The kept tile axes fold `r` spans: its output view when stored, else the axes
+# its term (and any earlier statistics it reads) spans. Unstored narrower folds
+# (such as `logsumexp` beside attention's weighted sum) omit unspanned kept
+# axes so their partial and fold workspaces never inflate along wider axes.
 function partial_kept_tiles(c::Context, r)
     kept = kept_tiles_of(c, r)
-    v = output_view(c, r)
-    v === nothing ? kept : [i for i in kept if v.spans[i]]
+    if c.g.values[r].stored
+        v = output_view(c, r)
+        v === nothing ? kept : [i for i in kept if v.spans[i]]
+    else
+        spans = fold_tile_spans(c, r)
+        [i for i in kept if spans[i]]
+    end
 end
 
 # A fold's value as a view over the tiling: its own buffer when stored, else a
-# workspace of its shape (a fold that later launches read).
+# workspace over the kept tile axes it actually spans (for later launches).
 function fold_spec!(c::Context, r, workspaces)
     v, spec = fold_view(c, r)
     val = c.g.values[r]
-    val.stored || (workspaces[spec.buffer] = Workspace(spec.buffer, val.eltype, storage_length(val)))
+    val.stored || (workspaces[spec.buffer] = Workspace(spec.buffer, val.eltype, prod(spec.sizes; init = 1)))
     (v, spec)
 end
 
 function fold_view(c::Context, r)
-    v = output_view(c, r)
+    if c.g.values[r].stored
+        v = output_view(c, r)
+        return (v, value_spec(c, v))
+    end
+    kept = partial_kept_tiles(c, r)
+    n = length(c.s.tiling)
+    strides_list = zeros(Int, n)
+    s = 1
+    for q in kept
+        strides_list[q] = s
+        s *= c.s.tiling[q].extent
+    end
+    v = View(r, 0, Tuple(strides_list), ntuple(q -> q in kept, n))
     spec = value_spec(c, v)
-    c.g.values[r].stored ? (v, spec) : (v, ArgSpec(fold_key(r), spec.offset, spec.sizes, spec.strides))
+    (v, ArgSpec(fold_key(r), spec.offset, spec.sizes, spec.strides))
 end
 
 fold_key(r) = (:fold, r)
