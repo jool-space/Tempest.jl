@@ -106,6 +106,12 @@ function product_full_precision(c::Context)
     product_eltype(c, product_factors(g.values[r].fold, g.terms[r])) === Float32
 end
 
+is_pre_hopper(target::CUDATarget) =
+    CUDACore.functional() && CUDACore.capability(target.device === nothing ? CUDACore.device() : CUDACore.CuDevice(target.device)) < v"9.0"
+
+has_recomputed_sweep(c::Context) =
+    any(r -> any(t -> t isa Recomputed, subterms((c.g.terms[r],))), c.g.reductions)
+
 # Effective CTA register budget for a product schedule:
 # - Scales down when `occupancy > 1` splits the SM's 65,536 registers across
 #   resident CTAs (each carrying `workers` worker warps plus producer warps).
@@ -113,13 +119,22 @@ end
 #   Tensor Core MMA, holding operand fragments in registers (~3/8 of the CTA
 #   register file at K ≤ 16, and 1/4 when K > 16 unrolls FFMA operands across
 #   the accumulator).
-function product_register_limit(c::Context; sweep::Bool = true)
+# - On pre-Hopper architectures (Ampere/Ada, < sm_90, without TMA/WGMMA),
+#   `mma.sync` holds fragments in thread registers: sweeps recomputing a fold
+#   take the 3/8 sweep budget, and fused epilogues take half the CTA budget.
+function product_register_limit(c::Context; sweep::Bool = true, pre_hopper::Bool = false)
     w = something(c.s.options.workers, DEFAULT_WORKERS)
     occ = something(c.s.occupancy, 1)
     raw = cta_register_bytes(w)
     limit = occ > 1 ? min(raw ÷ occ, SM_REGISTER_BYTES * w ÷ ((w + PRODUCER_WARPS) * occ)) : raw
     if sweep && product_full_precision(c)
         limit = c.s.tiling[2].tile > 16 ? limit ÷ 4 : (limit * 3) ÷ 8
+    elseif pre_hopper
+        if sweep && has_recomputed_sweep(c)
+            limit = (limit * 3) ÷ 8
+        elseif !sweep
+            limit = limit ÷ 2
+        end
     end
     limit
 end
@@ -132,7 +147,8 @@ end
 
 # Bytes of reduction `r`'s accumulator tiles as `sum_accumulators!` emits them:
 # an exponential fold's running maximum and sum of weights span only the axes
-# they depend on (e.g. queries), not the full M×N matrix tile.
+# they depend on (e.g. queries), not the full M×N matrix tile. Each `muladd`
+# accumulator occupies at least a 16×16 register tile in `tileiras`.
 function accumulator_bytes(c::Context, r)
     f, body = fold_of(c, r), c.g.terms[r]
     sums = fold_sums(c, r)
@@ -141,7 +157,7 @@ function accumulator_bytes(c::Context, r)
     P = step_plane(c, f, body, p)
     bytes = sum(sums; init = 0.0) do (term, product)
         product === nothing ? Float64(prod(summed_shape(c, P, term, p); init = 1) * sizeof(term.eltype)) :
-            Float64(tile(c)[product[3]] * tile(c)[product[4]] * sizeof(Float32))
+            Float64(max(tile(c)[product[3]], 16) * max(tile(c)[product[4]], 16) * sizeof(Float32))
     end
     if f isa Relative{Exponential}
         y = first(shifted_parts(c, body))
@@ -211,19 +227,24 @@ function product_epilogue_bytes(c::Context)
     outs = [m for m in c.g.outputs if !(m in c.g.reductions)]
     isempty(outs) && return 0.0
     bytes = 0.0
+    seen_loads = Set{Any}()
+    seen_recomp = Set{Any}()
     for s in subterms([c.g.terms[m] for m in outs])
         if s isa Stat
             bytes += stat_lanes(c, s.value) * sizeof(c.g.values[s.value].eltype)
         elseif s isa Load && mentions_within(s, length(c.g.domain))
             bytes += prod(spanned_shape(c, s); init = 1) * load_lane_bytes(c.g, s)
+        elseif s isa Recomputed
+            lanes = prod((any(k -> mentions(s, k), ax.axes) ? ax.tile : 1 for ax in c.s.tiling); init = 1)
+            bytes += lanes * sizeof(c.g.values[s.value].eltype) + recomputed_inner_bytes(c, s, seen_loads, seen_recomp)
         end
     end
     bytes
 end
 
-product_fits(c::Context) =
-    product_sweep_bytes(c) <= product_register_limit(c; sweep = true) &&
-    product_epilogue_bytes(c) <= product_register_limit(c; sweep = false)
+product_fits(c::Context; pre_hopper::Bool = false) =
+    product_sweep_bytes(c) <= product_register_limit(c; sweep = true, pre_hopper) &&
+    product_epilogue_bytes(c) <= product_register_limit(c; sweep = false, pre_hopper)
 product_footprint(c::Context) = max(product_sweep_bytes(c), product_epilogue_bytes(c))
 
 # The claim under tile `(tm, tn, tk)`, its sum split `split` ways, over
@@ -298,14 +319,15 @@ function oriented_claims(target, g::GroupView, facts, M, N, K, B)
         end
         if !isempty(found)
             if named_tile() === nothing
-                fitting = filter(x -> product_fits(Context(g, x.schedule)), found)
+                pre_hopper = is_pre_hopper(target)
+                fitting = filter(x -> product_fits(Context(g, x.schedule); pre_hopper), found)
                 if isempty(fitting) && named_options() === nothing
                     # When no tile fits in default 4 worker warps, widen to 8
                     # worker warps (doubling the CTA register budget) before
                     # returning an oversized 4-warp tile that would spill.
                     widened = [Claim(TileSchedule(s.sketch, s.tiling, s.splits, s.occupancy, s.swizzle, s.precision,
                         ProductOptions(8, s.options.transposes, s.options.inner))) for s in (x.schedule for x in found)]
-                    fitting = filter(x -> product_fits(Context(g, x.schedule)), widened)
+                    fitting = filter(x -> product_fits(Context(g, x.schedule); pre_hopper), widened)
                 end
                 return isempty(fitting) ? [argmin(x -> product_footprint(Context(g, x.schedule)), found)] : fitting
             end
@@ -322,6 +344,7 @@ function product_variants(target, g::GroupView, c::Claim)
     s.sketch === :product && named_tile() === nothing || return Claim[]
     facts = product_facts(target, g)
     facts === nothing && return Claim[]
+    pre_hopper = is_pre_hopper(target)
     M, K, N = s.tiling[1:3]
     may_split = splittable(facts, [K.axes; [a for ax in s.tiling[4:end] if ax.reduced for a in ax.axes]])
     natural(tk) = product_split(s.tiling, M.tile, N.tile, tk, may_split)
@@ -333,7 +356,7 @@ function product_variants(target, g::GroupView, c::Claim)
         # A split sum transposes nothing.
         options = split > 1 ? ProductOptions(s.options.workers, false, s.options.inner) : s.options
         x = product_claim(g, s.tiling, M.tile, N.tile, tk, split, s.precision; options, s.occupancy)
-        x !== nothing && product_fits(Context(g, x.schedule)) && push!(found, x)
+        x !== nothing && product_fits(Context(g, x.schedule); pre_hopper) && push!(found, x)
     end
     # A product that recomputes a fold also takes its other options
     # (`product_options`), and the products inside what it recomputes twice as
@@ -348,7 +371,7 @@ function product_variants(target, g::GroupView, c::Claim)
     for options in [[ProductOptions(x.workers, x.transposes, o.inner) for x in product_options(target, g, s)]; deeper]
         options == o && continue
         x = product_claim(g, s.tiling, M.tile, N.tile, K.tile, s.splits, s.precision; options, s.occupancy)
-        x !== nothing && product_fits(Context(g, x.schedule)) && push!(found, x)
+        x !== nothing && product_fits(Context(g, x.schedule); pre_hopper) && push!(found, x)
     end
     # Two blocks a multiprocessor, as cuTile's own attention kernel asks:
     # BFloat16 attention's forward took 50 μs so against 62 at tileiras's
@@ -356,7 +379,7 @@ function product_variants(target, g::GroupView, c::Claim)
     for occupancy in (nothing, 2)
         occupancy == s.occupancy && continue
         x = product_claim(g, s.tiling, M.tile, N.tile, K.tile, s.splits, s.precision; options = o, occupancy)
-        x !== nothing && product_fits(Context(g, x.schedule)) && push!(found, x)
+        x !== nothing && product_fits(Context(g, x.schedule); pre_hopper) && push!(found, x)
     end
     found
 end

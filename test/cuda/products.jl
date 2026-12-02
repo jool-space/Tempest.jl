@@ -401,4 +401,33 @@ end
         @test after.replayed - before.replayed == 1
         @test after.covered == before.covered
     end
+
+    # Narrow muladd tiles (tn < 16) occupy at least a 16×16 accumulator register
+    # tile in tileiras: 12 fused 64×4×16 Float32 :full reductions exceed the
+    # 4-warp sweep budget while 32×4×16 fits.
+    xn = Float32.(data(2304, 64; scale = 0.02))
+    qs = ntuple(_ -> Float32.(data(2304, 4; scale = 0.02)), 12)
+    pn = C.plan(C.lower(trace((x, qs...) -> map(q -> transpose(x) * q, qs), xn, qs...)))
+    gvn = C.group_view(pn, only(pn.groups))
+    Mn, Nn, Kn, _ = Ext.product_axes(gvn)
+    ntiling = [Ext.TileAxis(Mn, 64, 1, false), Ext.TileAxis(Kn, 2304, 1, true), Ext.TileAxis(Nn, 4, 1, false)]
+    cl_64x4 = Ext.product_claim(gvn, ntiling, 64, 4, 16, 1, :full)
+    cl_32x4 = Ext.product_claim(gvn, ntiling, 32, 4, 16, 1, :full)
+    @test !Ext.product_fits(Ext.Context(gvn, cl_64x4.schedule))
+    @test Ext.product_fits(Ext.Context(gvn, cl_32x4.schedule))
+
+    # Pre-Hopper (< sm_90) scales epilogue limits by 1/2 and recomputed-fold
+    # sweeps by 3/8 while keeping plain half-precision GEMM sweeps untouched.
+    @test Ext.product_register_limit(Ext.Context(gv, cl_tf32_k32.schedule); sweep = true, pre_hopper = true) == Ext.cta_register_bytes(nothing)
+    @test Ext.product_register_limit(Ext.Context(gv, cl_tf32_k32.schedule); sweep = false, pre_hopper = true) == Ext.cta_register_bytes(nothing) ÷ 2
+    qb = BFloat16.(data(128, 64; scale = 0.05))
+    kb = BFloat16.(data(128, 256; scale = 0.05))
+    lr = C.lower(trace((q, k) -> transpose(q ./ sqrt.(sum(abs2, Float32.(q); dims = 1) .+ 1.0f-6)) * k, qb, kb))
+    pr = C.plan(lr; recompute = [v for (v, val) in enumerate(lr.values) if val.definition isa C.Reduction][1:1])
+    gvr = C.group_view(pr, only(pr.groups))
+    Mr, Nr, Kr, _ = Ext.product_axes(gvr)
+    rtiling = [Ext.TileAxis(Mr, 64, 1, false), Ext.TileAxis(Kr, 128, 1, true), Ext.TileAxis(Nr, 256, 1, false)]
+    cl_r = Ext.product_claim(gvr, rtiling, 64, 128, 32, 1, :full)
+    @test Ext.has_recomputed_sweep(Ext.Context(gvr, cl_r.schedule))
+    @test Ext.product_register_limit(Ext.Context(gvr, cl_r.schedule); sweep = true, pre_hopper = true) == (Ext.cta_register_bytes(nothing) * 3) ÷ 8
 end

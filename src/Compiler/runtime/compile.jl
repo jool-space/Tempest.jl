@@ -304,12 +304,10 @@ struct FastNode
     children::Vector{FastNode}
 end
 
-const FAST_EMPTY = FastNode[]
-
 function fast_node(e, vectors_1d::Vector{Tuple{Int, Int}})
     if e isa InputType
         length(e.dims) == 1 && push!(vectors_1d, (e.argument, e.dims[1]))
-        return (FastNode(:leaf, FAST_EMPTY), true)
+        return (FastNode(:leaf, FastNode[]), true)
     elseif e isa Tuple || e isa NamedTuple
         kids = FastNode[]
         pure = true
@@ -318,7 +316,7 @@ function fast_node(e, vectors_1d::Vector{Tuple{Int, Int}})
             push!(kids, sub)
             pure &= p
         end
-        return (pure ? FastNode(:pure, FAST_EMPTY) : FastNode(:struct, kids), pure)
+        return (pure ? FastNode(:pure, FastNode[]) : FastNode(:struct, kids), pure)
     elseif e isa Parts
         T = typeof(e).parameters[1]
         is_vec = T <: Vector
@@ -332,9 +330,9 @@ function fast_node(e, vectors_1d::Vector{Tuple{Int, Int}})
             pure &= p
         end
         kind = is_vec ? :vector : (pure ? :pure : :struct)
-        return (FastNode(kind, kind === :pure ? FAST_EMPTY : kids), pure)
+        return (FastNode(kind, kind === :pure ? FastNode[] : kids), pure)
     else
-        return ismutable(e) ? (FastNode(:never, FAST_EMPTY), false) : (FastNode(:pure, FAST_EMPTY), true)
+        return ismutable(e) ? (FastNode(:never, FastNode[]), false) : (FastNode(:pure, FastNode[]), true)
     end
 end
 
