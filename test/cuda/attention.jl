@@ -369,19 +369,45 @@ end
             Einops.@einsum(v, exp.(s .- T.logsumexp(s; dims = 1)), "d n h b, n g h b -> d (g h) b"))
         attend(sin.(attend(q)))
     end
-    # Over 512 keys, blocks many enough that the scores' sum is not split.
+    # Over 512 keys, split-K online softmax fuses `Q·Kᵀ` into the sweep over
+    # keys so both layers skip masked steps without materialising scores.
     k5, v5, n5 = single(data(64, 512, 2, 3; scale = 0.2)), single(data(64, 512, 2, 3; scale = 0.3)), Int32[37, 512, 1]
     p = trace(chosen, q3, k5, v5, n5)
-    prepared(skip) = withenv(() -> prepare(p, map(CuArray, (q3, k5, v5, n5))...; target), "TEMPEST_SKIP_MASKED" => skip)
-    ex, every = prepared("1"), prepared("0")
-    @test count(k -> occursin("masked steps skipped", string(k)), ex.kernels) == 2
-    @test count(k -> occursin("masked tiles skipped", string(k)), ex.kernels) == 2
+    prepared(prog, skip) = withenv(() -> prepare(prog, map(CuArray, (q3, k5, v5, n5))...; target), "TEMPEST_SKIP_MASKED" => skip)
+    ex, every = prepared(p, "1"), prepared(p, "0")
+    @test count(k -> occursin("masked steps skipped", string(k)) && occursin("online softmax", string(k)), ex.kernels) == 2
     for m in (n5, Int32[512, 5, 130])
         bind!(ex, 4 => CuArray(m))
         bind!(every, 4 => CuArray(m))
         o = Array(only(C.leaves(outputs(execute!(ex)))))
         @test agree([o], [Array(only(C.leaves(outputs(execute!(every)))))]; rtol = 1.0e-6)
         @test agree([o], [interpret(p, q3, k5, v5, m)]; rtol = 1.0e-4)
+    end
+    # When bare scores stay stored (read by two reductions, both only where
+    # `seen` holds), their product skips masked tiles and the reductions skip
+    # masked steps.
+    function chosen_stored(q, k, v, len)
+        seen = axes(k, 2) .<= reshape(len, 1, 1, 1, :)
+        function attend(x)
+            qk = Einops.@einsum(k, x, "d n h b, d (g h) b -> n g h b", h = size(k, 3)) .* 0.25f0
+            s = ifelse.(seen, qk, -Inf32)
+            o = Einops.@einsum(v, exp.(s .- T.logsumexp(s; dims = 1)), "d n h b, n g h b -> d (g h) b")
+            (o, sum(ifelse.(seen, qk, 0.0f0); dims = 1))
+        end
+        o1, t1 = attend(q)
+        o2, t2 = attend(sin.(o1))
+        (o2, t1 .+ t2)
+    end
+    ps_bare = trace(chosen_stored, q3, k5, v5, n5)
+    ex_b, every_b = prepared(ps_bare, "1"), prepared(ps_bare, "0")
+    @test count(k -> occursin("masked steps skipped", string(k)), ex_b.kernels) >= 2
+    @test count(k -> occursin("masked tiles skipped", string(k)), ex_b.kernels) == 2
+    for m in (n5, Int32[512, 5, 130])
+        bind!(ex_b, 4 => CuArray(m))
+        bind!(every_b, 4 => CuArray(m))
+        got = map(Array, C.leaves(outputs(execute!(ex_b))))
+        @test agree(got, map(Array, C.leaves(outputs(execute!(every_b)))); rtol = 1.0e-6)
+        @test agree(got, C.leaves(interpret(ps_bare, q3, k5, v5, m)); rtol = 1.0e-4)
     end
     # Over a BFloat16s.BFloat16 cache, the probabilities rounded to it
     # before their product, as Vallmo's decode rounds them: the product
@@ -412,6 +438,37 @@ end
     ex = prepare(p, map(CuArray, (q, k1, v1, n))...; target, recompute = streaming(p, target))
     @test !(only(ex.kernels) isa C.FloorKernels)
     @test agree(C.leaves(outputs(execute!(ex))), [interpret(p, q, k1, v1, n)]; rtol = 1.0e-4)
+
+    # Decode over a long cache with few query heads per KV head and a shared
+    # log-sum-exp beside the weighted sum (as Inkling-2's sink gate reads):
+    # splitting the online-softmax product across keys (`summing split N ways`)
+    # merges both the (D, G, H) weighted sum and the narrower (G, H) log-sum-exp
+    # partials cleanly, including empty split chunks when `pos` is short or 0.
+    function decode_with_lse(q, k, v, len)
+        s = Einops.@einsum(k, q, "d h c, d (g h) -> c g h", h = size(k, 2)) ./ sqrt(Float32(size(q, 1)))
+        s = ifelse.(axes(k, 3) .<= reshape(len, 1, 1, 1), s, -Inf32)
+        lse = T.logsumexp(s; dims = 1)
+        o = Einops.@einsum(v, exp.(s .- lse), "d h c, c g h -> d (g h)")
+        (ifelse.(reshape(len .> 0, 1, 1), o, 0.0f0), lse)
+    end
+    qs = single(data(128, 24; scale = 0.1))
+    ks = single(data(128, 8, 2048; scale = 0.1))
+    vs = single(data(128, 8, 2048; scale = 0.1))
+    len_s = Int32[100]
+    ps = trace(decode_with_lse, qs, ks, vs, len_s)
+    exs = prepare(ps, map(CuArray, (qs, ks, vs, len_s))...; target)
+    @test all(k -> !(k isa C.FloorKernels), exs.kernels)
+    @test any(k -> occursin("summing split", string(k)) && occursin("online softmax", string(k)) && occursin("masked steps skipped", string(k)), exs.kernels)
+    for m in (Int32[0], Int32[1], Int32[100], Int32[1000], Int32[2048])
+        bind!(exs, 4 => CuArray(m))
+        got = map(Array, C.leaves(outputs(execute!(exs))))
+        if m[1] == 0
+            @test all(iszero, got[1]) && all(isfinite, got[1])
+        else
+            want = C.leaves(interpret(ps, qs, ks, vs, m))
+            @test agree(got, want; rtol = 1.0e-4)
+        end
+    end
 end
 
 # Attention's online softmax recomputed inside a projection of its output, as

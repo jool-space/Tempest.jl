@@ -659,23 +659,29 @@ function split_phase_kernel(c::Context, phase, earlier, workspaces, slots)
     names = Dict{Term, Any}()
     load_folds!(k, st, c, earlier, names, at(:(Int32(1))), workspaces)
     sums = phase_sums(c, phase)
-    accumulators = Dict(r => fold_accumulators!(st, c, r, sums[r]) for r in phase)
+    shared = shared_sums(c, phase, sums)
+    stepping = filter(r -> !haskey(shared, r), phase)
+    accumulators = Dict(r => fold_accumulators!(st, c, r, sums[r]) for r in stepping)
+    for (r, (R, places)) in shared
+        accumulators[r] = [accumulators[R][1]; accumulators[R][places]]
+    end
     chunk = cld(sweeps(c.s), c.s.splits)
     t = gensym(:t)
     loop = Any[]
-    valid = has_elementwise_fold(c, phase) ? valid_mask!(loop, c, at(t)[p]) : nothing
+    valid = has_elementwise_fold(c, stepping) ? valid_mask!(loop, c, at(t)[p]) : nothing
     scope = copy(names)
-    classes = mask_classes(k, c, phase, p, indices, sweeps(c.s))
+    classes = mask_classes(k, c, stepping, p, indices, sweeps(c.s))
     if classes === nothing
-        emit_tiles!(k, loop, c, phase_roots(c, phase, sums), scope, at(t)...)
-        foreach(r -> fold_step!(k, loop, c, r, sums[r], accumulators[r], scope, valid, at(t)), phase)
+        emit_tiles!(k, loop, c, phase_roots(c, stepping, sums), scope, at(t)...)
+        foreach(r -> fold_step!(k, loop, c, r, sums[r], accumulators[r], scope, valid, at(t)), stepping)
     else
         k.name *= ", folds stepping by their masks"
         class_steps!(k, loop, c, classes, sums, accumulators, scope, valid, at(t), t)
     end
-    live = live_steps(k, c, phase, p, indices, sweeps(c.s))
+    live = live_steps(k, c, stepping, p, indices, sweeps(c.s))
     lo, hi = live === nothing ? (:(Int32(1)), :(Int32($(sweeps(c.s))))) : live
     live === nothing || (k.name *= ", masked steps skipped")
+    any(r -> fold_of(c, r) isa Relative{Exponential}, phase) && (k.name *= ", online softmax")
     push!(st, :(for $t in max($lo, (part - Int32(1)) * Int32($chunk) + Int32(1)):min($hi, part * Int32($chunk), Int32($(sweeps(c.s))))
         $(loop...)
     end))
@@ -690,7 +696,7 @@ end
 # Complete folds from their partial states: each block merges every slot of a
 # tile of the kept extents, all slots in one step where they fit.
 function merge_kernel(c::Context, rs, slots, workspaces)
-    kept = kept_tiles_of(c, first(rs))
+    kept = partial_kept_tiles(c, first(rs))
     extents = [c.s.tiling[q].extent for q in kept]
     width = min(nextpow(2, slots), FULL_TILE_ELEMENTS)
     budget = max(1, 2048 ÷ width)
@@ -737,7 +743,7 @@ end
 function merge_kernels(c::Context, rs, slots, workspaces)
     groups = Dict{Tuple{Vector{Int}, Int}, Vector{Int}}()
     for r in rs
-        push!(get!(groups, (kept_tiles_of(c, r), slots[r]), Int[]), r)
+        push!(get!(groups, (partial_kept_tiles(c, r), slots[r]), Int[]), r)
     end
     [merge_kernel(c, groups[key], key[2], workspaces) for key in sort!(collect(keys(groups)))]
 end

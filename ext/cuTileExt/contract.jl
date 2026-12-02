@@ -33,8 +33,9 @@ function product_tiles(target, T, m, n, k; recomputing)
 end
 
 # What the product sketch needs of a group beyond its axes: the type of its
-# factors, the folds recomputed inside its sum, and whether every fold is a
-# plain sum, which a split may merge; nothing when the group is no product.
+# factors, the folds recomputed inside its sum, and whether every fold's partial
+# states merge across splits (plain sums and exponential online-softmax folds);
+# nothing when the group is no product.
 function product_facts(target, g::GroupView)
     target isa CUDATarget && g.kind === :reduction || return nothing
     folds = [g.values[r].fold for r in g.reductions]
@@ -47,7 +48,7 @@ function product_facts(target, g::GroupView)
     c = Context(g, TileSchedule(:product, TileAxis[], 1, nothing, 0, :full))
     recomputed = [s for r in g.reductions for s in subterms((g.terms[r],)) if s isa Recomputed]
     (T = product_eltype(c, product_factors(g.values[with_product].fold, g.terms[with_product])), recomputed,
-        sums = all(f -> f isa SumFold, folds))
+        sums = all(f -> f isa Union{SumFold, Relative{Exponential}}, folds))
 end
 
 # The type a product of factors `x` and `y` runs in: a half type when either
@@ -62,8 +63,7 @@ end
 
 # Whether a product's sum over the `swept` axes may be split among blocks: not
 # when a recomputed fold does not move along them, so is computed once per
-# block before the sweep, which every split would repeat; nor for a relative
-# fold.
+# block before the sweep, which every split would repeat.
 splittable(facts, swept) = facts.sums && !any(s -> !any(a -> mentions(s, a), swept), facts.recomputed)
 
 # How many ways the sum of tile `(tm, tn, tk)` over `tiling` (M, K and N, then
