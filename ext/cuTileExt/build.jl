@@ -204,8 +204,9 @@ function unsplit_kernel(c::Context, workspaces, slots)
                     fold_step!(k, loop, c, r, sums[r], accumulators[r], scope, valid, at(t))
                 else
                     f, A = fold_of(c, r), accumulator(c, r)
-                    x = as_accumulator(loop, scope[c.g.terms[r]], A, term_eltype(c.g.terms[r], c.g), tile(c))
-                    states[r] = direct_state!(loop, f, A, x, valid1, p)
+                    x = as_accumulator(loop, scope[c.g.terms[r]], A, term_eltype(c.g.terms[r], c.g), fold_shape(c, r))
+                    dims = fold_tiles(c, r)
+                    states[r] = direct_state!(loop, f, A, x, valid1, dims === nothing ? p : Tuple(dims))
                 end
             end
             foreach(r -> add_step!(k, loop, c, r, scope, at(t)), adding)
@@ -535,6 +536,31 @@ end
 # their state's.
 fold_sums(c::Context, r) = sweep_sums(c, fold_of(c, r), c.g.terms[r], sweep_axis(c.s))
 
+# The tile axes fold `r`'s term (or any earlier fold statistic it reads) spans.
+function fold_tile_spans(c::Context, r)
+    term = c.g.terms[r]
+    spans = tile_spans(c, term)
+    for s in subterms((term,))
+        if s isa Stat
+            sub = fold_tile_spans(c, s.value)
+            for q in something(fold_tiles(c, s.value), Int[])
+                sub[q] = false
+            end
+            spans .|= sub
+        end
+    end
+    spans
+end
+
+# The tile shape of fold `r`'s accumulator during a sweep along `p`: wide along
+# `p` and every axis `r` spans, and 1 along kept axes `r` is constant on so
+# writing a narrower output that reads `Stat(r)` never narrows a wider tile.
+function fold_shape(c::Context, r)
+    p = sweep_axis(c.s)
+    spans = fold_tile_spans(c, r)
+    ntuple(q -> (q == p || spans[q]) ? tile(c)[q] : 1, length(c.s.tiling))
+end
+
 # A fold's state is named by its place among the group's reductions, not by its
 # value: value numbers differ between groups that are alike, and a name that
 # held one would give each such group a kernel of its own.
@@ -542,19 +568,22 @@ function fold_accumulators!(st, c::Context, r, sums)
     f, A, place = fold_of(c, r), accumulator(c, r), findfirst(==(r), c.g.reductions)
     sums === nothing || return sum_accumulators!(st, c, f, c.g.terms[r], sums, sweep_axis(c.s), Symbol(:acc_, place))
     acc = state_symbols(place, f, A)
-    init_state!(st, acc, f, A, tile(c))
+    init_state!(st, acc, f, A, fold_shape(c, r))
     acc
 end
 
 function fold_step!(k, st, c::Context, r, sums, acc, scope, valid, @nospecialize(indices))
     f, A, term = fold_of(c, r), accumulator(c, r), c.g.terms[r]
     sums === nothing || return sum_step!(k, st, c, f, term, sums, acc, scope, valid, indices, sweep_axis(c.s))
-    x = as_accumulator(st, scope[term], A, term_eltype(term, c.g), tile(c))
+    x = as_accumulator(st, scope[term], A, term_eltype(term, c.g), fold_shape(c, r))
     accumulate_elements!(st, f, A, acc, x, valid)
 end
 
-fold_state!(st, c::Context, r, sums, acc) =
-    sums === nothing ? reduce_state!(st, fold_of(c, r), accumulator(c, r), acc, sweep_axis(c.s)) : sum_state(c, fold_of(c, r), c.g.terms[r], sums, acc, sweep_axis(c.s))
+function fold_state!(st, c::Context, r, sums, acc)
+    sums === nothing || return sum_state(c, fold_of(c, r), c.g.terms[r], sums, acc, sweep_axis(c.s))
+    dims = fold_tiles(c, r)
+    reduce_state!(st, fold_of(c, r), accumulator(c, r), acc, dims === nothing ? sweep_axis(c.s) : Tuple(dims))
+end
 
 phase_roots(c::Context, phase, sums) = unique(Term[x for r in phase for x in step_roots(c, fold_of(c, r), c.g.terms[r], sums[r])])
 
