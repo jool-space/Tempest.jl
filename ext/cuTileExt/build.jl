@@ -828,7 +828,7 @@ function recurrence_kernel(c::Context)
     at = copy(indices)
     at[p] = t
     loop = Any[]
-    held = Context(c.g, c.s, held_states)
+    held = Context(c.g, c.s, held_states, c.approx)
     members = [m for m in c.g.outputs if !(m in states)]
     # A member along none of the steps is of the last alone, computed and
     # stored there.
@@ -917,7 +917,7 @@ define their kernels once, each launching them on its own values. A kernel's
 function is defined once, for its key: its compiled kernel (`FUNCTIONS`) is
 kept by it, the code it calls named in the key it was emitted for.
 """
-const EMITTED = Tempest.Compiler.SessionTable{Tuple{Vector{Any}, Vector{Any}, Vector{Int}}, Emitted}()
+const EMITTED = Tempest.Compiler.SessionTable{Tuple{Vector{Any}, Vector{Any}, Vector{Int}, Bool}, Emitted}()
 
 # Schedule key stripped of compiler hints (`occupancy` and `options.workers`),
 # which are passed to `cuTile.tile_job` so variants differing only in hints
@@ -991,11 +991,12 @@ function build_claim(::cuTileGenerator, claim::Claim, target, g::GroupView, buff
     check_spill = !(claim.schedule.sketch === :product && named_tile() !== nothing)
     check_spill && spilled_already(g, claim.schedule) &&
         throw(Implement.SpillFallback("cuTile kernel ruled out: a smaller tile of this schedule spilled to local memory", nothing, 0))
-    c = Context(g, claim.schedule)
+    approx = Tempest.Compiler.permits_rewrites(target)
+    c = Context(g, claim.schedule; approx)
     held = filter(r -> g.values[r].into isa Load && Tempest.Compiler.same_storage(buffers[g.values[r].into.value], buffers[r]), keyed_folds(c))
     order = numbering(g)
     numbers = Dict(v => k for (k, v) in enumerate(order))
-    key = (derived(g), emitted_key(claim.schedule), sort!([numbers[r] for r in held]))
+    key = (derived(g), emitted_key(claim.schedule), sort!([numbers[r] for r in held]), approx)
     asked = Tempest.Compiler.session()
     e = get(EMITTED, key, nothing)
     if e === nothing

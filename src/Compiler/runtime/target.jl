@@ -43,9 +43,9 @@ packages are loaded when it is made, cuBLAS's, cuDNN's and cuTile's.
   products in Float32, `:tf32` allows TF32 tensor cores for them, and
   `:tf32x3` splits each Float32 factor into two TF32 parts and sums three
   tensor-core products (close to Float32 accuracy).
-- `online`: permits the online softmax: a sum weighted by a softmax
-  accumulates in one pass with the softmax's maximum, rescaled as it grows,
-  which changes rounding.
+- `online`: permits the online softmax (a sum weighted by a softmax
+  accumulates in one pass with the softmax's maximum, rescaled as it grows)
+  and other rewrites or approximate Float32 divisions that change rounding.
 - `rounded_backward`: lets a backward read a forward's sum as the program
   rounds it to half precision, where the sums of the derivative are
   exchanged, rather than in Float32.

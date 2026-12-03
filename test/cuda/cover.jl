@@ -577,7 +577,7 @@ end
     r = C.Resources(target)
     run_base, _ = C.Implement.build_claim(T.cuTileGenerator(), base, target, gv, bufs, C.resources!(r, T.cuTileGenerator()))
     emitted_count = length(Ext.EMITTED.table)
-    emitted_entry = get(Ext.EMITTED, (Ext.derived(gv), Ext.emitted_key(s), Int[]), nothing)
+    emitted_entry = get(Ext.EMITTED, (Ext.derived(gv), Ext.emitted_key(s), Int[], C.permits_rewrites(target)), nothing)
     @test emitted_entry !== nothing
     @test Ext.kernel_hints(only(emitted_entry.kernels), with_occ.schedule) == (2, with_occ.schedule.options.workers)
     @test Ext.kernel_hints(only(emitted_entry.kernels), with_workers.schedule) == (with_workers.schedule.occupancy, 8)
@@ -585,7 +585,7 @@ end
     run_workers, _ = C.Implement.build_claim(T.cuTileGenerator(), with_workers, target, gv, bufs, C.resources!(r, T.cuTileGenerator()))
     run_occ, _ = C.Implement.build_claim(T.cuTileGenerator(), with_occ, target, gv, bufs, C.resources!(r, T.cuTileGenerator()))
     @test length(Ext.EMITTED.table) == emitted_count
-    @test get(Ext.EMITTED, (Ext.derived(gv), Ext.emitted_key(with_workers.schedule), Int[]), nothing) === emitted_entry
+    @test get(Ext.EMITTED, (Ext.derived(gv), Ext.emitted_key(with_workers.schedule), Int[], C.permits_rewrites(target)), nothing) === emitted_entry
     @test only(run_base.launches).fun !== only(run_workers.launches).fun
     @test only(run_base.launches).fun !== only(run_occ.launches).fun
     run_workers()
