@@ -78,7 +78,7 @@ end
     places = C.Places()
     # Early residual-stream folds fan out past the consumer limit and are not proposed.
     folds = findall(v -> v.definition isa C.Reduction && v.dims == (16, 8), graph.values)
-    @test !(first(folds) in C.recomputable_folds(graph; max_consumers = 8))
+    @test !(first(folds) in C.recomputable_folds(graph; max_consumers = C.MAX_RECOMPUTE_CONSUMERS))
     # Interior layers share one `ProposalKey` (not spanning the whole stack).
     keys = [C.proposal_key(base, a, C.Recompute(f), places) for f in folds[2:end-1]]
     @test length(unique(keys)) == 1

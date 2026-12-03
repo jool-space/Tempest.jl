@@ -164,6 +164,10 @@ function recomputable_folds(s::NamedTuple, kept = Set{Int}(); pinned = Set{Int}(
         reads_elsewhere = all(((u, at),) -> values[u].definition.iteration != d.iteration || at != own, consumers)
         reads_elsewhere || continue
         hoisted = fold_hoisted(values, consumers)
+        # Non-hoisted `Relative` (online-softmax) folds are kept stored: inner
+        # recomputed folds do not run `live_steps` mask early-exit, and at small
+        # extents eliminating a launch can price/measure cheaper at full extent
+        # while dropping early exit and repeating the softmax per consumer tile.
         hoisted || (!(d.fold isa Relative) && !recomputes(values, v, sweeping, results, materialized) &&
             !any(u -> u > v && recomputes(values, u, (v,), results, materialized), sweeping)) || continue
         push!(selected, v)

@@ -435,7 +435,7 @@ function proposals(d::Decider, base::Plan, region::Region = whole_plan(base), se
     end
     foreach(q -> push!(found, (q, nothing)), shifted_maps(base, region.groups, a))
     if region.graph && any_recomputes_folds(d.target)
-        for v in sort!(collect(recomputable_folds(d.graph, d.kept; pinned = d.pinned, forms, max_consumers = 8)))
+        for v in sort!(collect(recomputable_folds(d.graph, d.kept; pinned = d.pinned, forms, max_consumers = MAX_RECOMPUTE_CONSUMERS)))
             push!(found, (Recompute(v), nothing))
         end
     end
@@ -809,6 +809,16 @@ moved(cv::Covering, w::Weighed) = any(id -> !(id in cv.kept), w.around)
 # The key of `w`'s proposal in the current plan.
 current_key(cv::Covering, w::Weighed) = proposal_key(cv.current.plan, around(cv, cv.current.plan, cv.taken), w.proposal, cv.places)
 
+# Maximum distinct consumer folds a fold proposed for recomputation by the cover
+# may fan out to through maps. Legitimate recomputable folds (attention scores,
+# projections, norms, MLP/RK4 hidden activations) reach at most ~5 consumers;
+# higher fan-out occurs on residual-stream outputs (`o_proj`/`down_proj` across
+# a Transformer stack or `w2 * tanh(...)` across RK4 steps), where recomputing
+# unstors the stream and cascades across the whole stack. Applied in both wave 1
+# and `refind_recomputes!` (in Llama, wave 1 otherwise selects `o_proj` and
+# blocks downstream projections/scores).
+const MAX_RECOMPUTE_CONSUMERS = 8
+
 # Any `Recompute(v)` already proposed that was neither taken nor waiting as a
 # positive-gain or moved proposal is staying stored: folds that read it, held
 # back by `recomputable_folds` while it was still a candidate, can now be
@@ -825,7 +835,7 @@ function refind_recomputes!(cv::Covering)
     empty!(cv.refused_recomputes)
     union!(cv.refused_recomputes, refused)
     folds = recomputable_folds(cv.current.storing, union(cv.d.kept, refused);
-        pinned = union(cv.d.pinned, taken, pending_recompute), max_consumers = 8)
+        pinned = union(cv.d.pinned, taken, pending_recompute), max_consumers = MAX_RECOMPUTE_CONSUMERS)
     fresh = Tuple{Proposal, Union{Nothing, Implementation}}[
         (Recompute(v), nothing) for v in sort!(collect(folds))
         if !(Recompute(v) in cv.proposed) && !nests_recompute(cv.current, Proposal[Recompute(v)])]
