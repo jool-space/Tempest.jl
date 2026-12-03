@@ -247,7 +247,8 @@ stack(L, dev; width = 64) =
     if CUDA_FUNCTIONAL
         # Proposals alike in the generator's plan are priced once and taken
         # together: the cover's trials and comparisons do not grow with the
-        # layers, 37 trials for 4 layers and 35 for 16. Each trial plans the
+        # layers once the stack has an interior alternating fold (6 layers has
+        # first, interior and last, matching 16). Each trial plans the
         # whole program, and the planner's dependency check (`ancestors`,
         # `depends`) still grows faster than the layers.
         function cover_work(L)
@@ -256,7 +257,7 @@ stack(L, dev; width = 64) =
             _, counts, _ = C.tallied(() -> prepare(p, x, layers; target = T.CUDATarget(), build = false))
             counts
         end
-        shallow, deep = cover_work(4), cover_work(16)
+        shallow, deep = cover_work(6), cover_work(16)
         @test deep[:trials] <= shallow[:trials] && deep[:compared] <= shallow[:compared]
     end
 end

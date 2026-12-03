@@ -111,11 +111,36 @@ function reached(p::Plan, a::Around, v)
     filter!(!=(0), found)
 end
 
+# The groups of `p` that recomputing fold `v` reaches: its own, those owning
+# what it loads, and every group reading `v` directly or through maps (whether
+# stored in `p` or not, since `recomputed_where_read` turns maps of a
+# recomputed fold unstored too unless kept materialized).
+function recompute_reached(p::Plan, a::Around, v)
+    v > length(p.owner) && return Int[]
+    values = p.graph.values
+    found = pushfirst!([p.owner[r] for r in loaded(p, v)], p.owner[v])
+    pending, seen = [v], Set{Int}()
+    while !isempty(pending)
+        for w in a.followers[pop!(pending)]
+            w in seen && continue
+            push!(seen, w)
+            push!(found, p.owner[w])
+            values[w].definition isa Pointwise && push!(pending, w)
+        end
+    end
+    filter!(!=(0), found)
+end
+
 # The groups of `p` that a change to value `v` could change: those it
 # reaches, and those that could grow into it, reading what it loads; in a
 # stack of layers the latter may span them all.
 neighbours(p::Plan, a::Around, v) =
     v > length(p.owner) ? Int[] : [reached(p, a, v); (a.reading[r] for r in loaded(p, v))...]
+
+proposal_neighbours(p::Plan, a::Around, q::Recompute) =
+    Set([recompute_reached(p, a, q.value); (a.reading[r] for r in loaded(p, q.value))...])
+proposal_neighbours(p::Plan, a::Around, q::Proposal) =
+    Set(j for v in fixes(q) for j in neighbours(p, a, v))
 
 # The groups of `p` that hold value `v`: its own, and those owning what it
 # loads; a map no group owns is computed inside the groups that read it,
@@ -214,9 +239,19 @@ exactly where the text of their groups, edit and values' shapes, written
 out and numbered together, is one: a place's text never holds the ` || `
 each edit starts with, so where the place ends in that text is known.
 """
+# The groups that determine a proposal's key: for `Recompute` and `RecomputeMaps`,
+# also the groups reading each fixed value (`reached`), because recomputing a
+# value moves its work into its readers — changing a reader (e.g. storing a map
+# between the fold and its consumer) changes what recomputing the fold does.
+key_groups(p::Plan, a::Around, q::Recompute) =
+    Set(recompute_reached(p, a, q.value))
+key_groups(p::Plan, a::Around, q::RecomputeMaps) =
+    reduce(union!, (reached(p, a, v) for v in fixes(q)); init = Set{Int}())
+key_groups(p::Plan, a::Around, q::Proposal) =
+    reduce(union!, (held(p, a, v) for v in fixes(q)); init = Set{Int}())
+
 function proposal_key(p::Plan, a::Around, q::Proposal, places::Places)
-    around = Set{Int}()
-    foreach(v -> union!(around, held(p, a, v)), fixes(q))
+    around = key_groups(p, a, q)
     place = proposal_place!(places, p, sort!(collect(around); by = j -> a.places[j]))
     io = IOBuffer()
     key_text(io, p, q)
@@ -296,7 +331,7 @@ function revisited_maps(p::Plan, groups = eachindex(p.groups))
     unstored_map(v) = values[v].definition isa Pointwise && !p.stored[v]
     for g in view(p.groups, groups)
         g.kind isa ReductionKind || continue
-        for r in g.reductions
+        for r in Iterators.flatten((g.reductions, recomputed_in(g)))
             d = values[r].definition
             d isa Reduction || continue
             sweep = Domain(d.iteration)
@@ -315,6 +350,7 @@ function revisited_maps(p::Plan, groups = eachindex(p.groups))
                     continue
                 end
                 of_recomputed_fold(p, v) && continue
+                of_positions(values, v) && continue
                 push!(found, v)
                 while values[v].definition.f isa Cast && only(values[v].definition.operands) isa Read
                     v = only(values[v].definition.operands).value
@@ -347,6 +383,24 @@ function of_recomputed_fold(p::Plan, v)
         end
     end
     false
+end
+
+# Whether map `v` computes from positions and literals alone (see `of_positions`
+# in `storing.jl`), which is cheaper to recompute where read than to store.
+function of_positions(values, v)
+    pending, seen = [v], Set([v])
+    while !isempty(pending)
+        d = values[pop!(pending)].definition
+        d isa Pointwise || return false
+        for o in operands(d)
+            o isa Read || continue
+            u = o.value
+            u in seen && continue
+            push!(seen, u)
+            push!(pending, u)
+        end
+    end
+    true
 end
 
 """
@@ -573,6 +627,7 @@ mutable struct Covering
     const taken::Vector{Proposal}
     const considered::Vector{Considered}
     const proposed::Set{Proposal}
+    const refused_recomputes::Set{Int}
     const seen::Seen
     failed::Int
     const pending::Vector{Weighed}
@@ -597,7 +652,7 @@ function Covering(d::Decider, based::Planned, clock)
     base = based.plan
     known = IdDict{Plan, Tuple{Vector{GroupIdentity}, Set{GroupIdentity}}}()
     _, kept = identities!(known, base)
-    Covering(d, based, start, sites(d.graph), based, Proposal[], Considered[], Set{Proposal}(), Seen(), length(d.failed), Weighed[], Dict{String, Vector{Weighed}}(),
+    Covering(d, based, start, sites(d.graph), based, Proposal[], Considered[], Set{Proposal}(), Set{Int}(), Seen(), length(d.failed), Weighed[], Dict{String, Vector{Weighed}}(),
         kept, Dict{ProposalKey, Union{Nothing, Tuple{Comparison, Union{Nothing, Implementation}}}}(),
         known, Places(), IdDict{Plan, Around}(), IdDict{IndexGraph, Vector{Vector{Int}}}(), Dict{ProposalKey, Task}(), Set{ProposalKey}(), Task[], clock)
 end
@@ -629,6 +684,7 @@ end
 # set first tried does not form one group.
 function trial(cv::Covering, current::Planned, taken, qs)
     tally!(:trials)
+    nests_recompute(current, qs) && return nothing
     if isempty(taken)
         sets = inputs(cv.d, qs).fixed
         length(sets) == 1 && !forms_one_group(cv, only(sets)) && return nothing
@@ -698,6 +754,7 @@ end
 # Like `trial`, returning only the `Plan` (skipping formation recording).
 function trial_plan(cv::Covering, current::Planned, taken, qs)
     tally!(:trials)
+    nests_recompute(current, qs) && return nothing
     if isempty(taken)
         sets = inputs(cv.d, qs).fixed
         length(sets) == 1 && !forms_one_group(cv, only(sets)) && return nothing
@@ -761,15 +818,15 @@ function weigh!(cv::Covering, at::Planned, proposed)
     cv.clock = lap!(:cover_search_ahead, cv.clock)
     ranked = Tuple{Float64, Proposal, Union{Nothing, Implementation}, ProposalKey}[]
     for (q, i, k) in keyed
-        x = get!(() -> priced_plan(cv, trials[k], p, q, i, pricing[k]), cv.priced, k)
+        pricing[k] || continue
+        x = get!(() -> priced_plan(cv, trials[k], p, q, i, true), cv.priced, k)
         x === nothing || push!(ranked, (x[1].old - x[1].new, q, i, k))
     end
     cv.clock = lap!(:cover_pricing, cv.clock)
     edits = Dict{ProposalKey, String}()
-    near(q) = Set(j for v in fixes(q) for j in neighbours(p, a, v))
     for (gain, q, i, k) in ranked
         edit = get!(() -> edit_key(cv.known, p, trials[k]), edits, k)
-        push!(cv.pending, Weighed(gain, q, i, k, edit, [group_identity(p, p.groups[j]) for j in near(q)]))
+        push!(cv.pending, Weighed(gain, q, i, k, edit, [group_identity(p, p.groups[j]) for j in proposal_neighbours(p, a, q)]))
     end
     # In order of gain, then of values; those weighed before first where
     # alike.
@@ -786,6 +843,32 @@ moved(cv::Covering, w::Weighed) = any(id -> !(id in cv.kept), w.around)
 # The key of `w`'s proposal in the current plan.
 current_key(cv::Covering, w::Weighed) = proposal_key(cv.current.plan, around(cv, cv.current.plan, cv.taken), w.proposal, cv.places)
 
+# Any `Recompute(v)` already proposed that was neither taken nor waiting as a
+# positive-gain or moved proposal is staying stored: folds that read it, held
+# back by `recomputable_folds` while it was still a candidate, can now be
+# proposed with it kept and taken/pending recomputations pinned so they can
+# compete before lower-gain stores materialize their outputs.
+function refind_recomputes!(cv::Covering)
+    any_recomputes_folds(cv.d.target) || return false
+    taken = cv.current.inputs.recompute
+    pending_recompute = Set(w.proposal.value for w in cv.pending
+        if w.proposal isa Recompute && (w.gain > 0.0 || moved(cv, w)))
+    refused = Set(q.value for q in cv.proposed
+        if q isa Recompute && !(q.value in taken) && !(q.value in pending_recompute))
+    (isempty(refused) || refused == cv.refused_recomputes) && return false
+    empty!(cv.refused_recomputes)
+    union!(cv.refused_recomputes, refused)
+    folds = recomputable_folds(cv.current.storing, union(cv.d.kept, refused);
+        pinned = union(cv.d.pinned, taken, pending_recompute))
+    fresh = Tuple{Proposal, Union{Nothing, Implementation}}[
+        (Recompute(v), nothing) for v in sort!(collect(folds))
+        if !(Recompute(v) in cv.proposed) && !nests_recompute(cv.current, Proposal[Recompute(v)])]
+    isempty(fresh) && return false
+    foreach(((q, _),) -> push!(cv.proposed, q), fresh)
+    weigh!(cv, cv.current, fresh)
+    true
+end
+
 """
     take_in_order!(cv)
 
@@ -799,7 +882,9 @@ planned against a plan no longer current, and are not used. After a class
 is taken, proposals are found again (see `refind!`).
 """
 function take_in_order!(cv::Covering)
-    while !isempty(cv.pending)
+    while true
+        while refind_recomputes!(cv); end
+        isempty(cv.pending) && break
         class = pop!(cv.classes, first(cv.pending).edit)
         plan_ahead!(cv, class)
         search_moved_ahead!(cv, class)
@@ -894,6 +979,7 @@ those found over the whole plan are compared with them.
 function refind!(cv::Covering, was)
     p, forms = cv.current.plan, cv.current.inputs.forms
     a = around(cv, p, cv.taken)
+    forms != was.inputs.forms && empty!(cv.refused_recomputes)
     within = region(cv.d, p, was.plan, cv.known, cv.failed, forms != was.inputs.forms, a)
     crosscheck = crosschecking() ? copy(cv.seen) : nothing
     found = proposals(cv.d, p, within, cv.seen; forms, choices = cv.choices, a)

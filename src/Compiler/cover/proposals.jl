@@ -141,12 +141,20 @@ explain(io, q::Recompute, c, why) = c.accepted && println(io, "%", q.value, " is
 # layer stored both, 201 MB each: 19.1 ms a layer's step, against 12.4 with
 # both recomputed.
 # Whether recomputing pays is the cover's decision, by cost.
-function recomputable_folds(graph, kept = Set{Int}(); pinned = Set{Int}(), forms = Dict{Int, Int}())
-    s = storing(graph; forms)
+recomputable_folds(graph::IndexGraph, kept = Set{Int}(); pinned = Set{Int}(), forms = Dict{Int, Int}()) =
+    recomputable_folds(storing(graph; forms), kept; pinned)
+
+function recomputable_folds(s::NamedTuple, kept = Set{Int}(); pinned = Set{Int}())
     graph, results, materialized = s.graph, s.results, s.materialized
     values = graph.values
-    users = readers(graph)
+    users = s.resolution.users
     selected = Set{Int}()
+    sweeping = Set{Int}()
+    for u in pinned
+        u <= length(values) && values[u].definition isa Reduction || continue
+        cs = fold_consumers(values, users, results, materialized, u)
+        (cs === nothing || !fold_hoisted(values, cs)) && push!(sweeping, u)
+    end
     for v in eachindex(values)
         d = values[v].definition
         s.live[v] && d isa Reduction && !(v in results) && !materialized[v] && !(v in kept) && !(v in pinned) || continue
@@ -155,11 +163,43 @@ function recomputable_folds(graph, kept = Set{Int}(); pinned = Set{Int}(), forms
         own = Tuple(var(k) for k in eachindex(d.iteration) if !(k in d.reduced))
         reads_elsewhere = all(((u, at),) -> values[u].definition.iteration != d.iteration || at != own, consumers)
         reads_elsewhere || continue
-        hoisted = all(((u, at),) -> !any(k -> any(e -> mentions(e, k), at), values[u].definition.reduced), consumers)
-        hoisted || !recomputes(values, v, union(selected, pinned), results, materialized) || continue
+        hoisted = fold_hoisted(values, consumers)
+        hoisted || !recomputes(values, v, sweeping, results, materialized) || continue
         push!(selected, v)
+        hoisted || push!(sweeping, v)
     end
     selected
+end
+
+fold_hoisted(values, consumers) =
+    all(((u, at),) -> !any(k -> any(e -> mentions(e, k), at), values[u].definition.reduced), consumers)
+
+# Whether adding `qs`'s `Recompute` proposals on top of `current` would make a
+# non-hoisted recomputed fold read another non-hoisted recomputed fold through
+# unstored maps (a nested sweep, as `recomputable_folds` excludes for batch sets).
+function nests_recompute(current::Planned, qs)
+    added = Int[q.value for q in qs if q isa Recompute]
+    isempty(added) && return false
+    already = current.inputs.recompute
+    isempty(already) && length(added) == 1 && return false
+    s = current.storing
+    values, users, results, materialized = s.graph.values, s.resolution.users, s.results, s.materialized
+    function hoisted(v)
+        consumers = fold_consumers(values, users, results, materialized, v)
+        consumers !== nothing && fold_hoisted(values, consumers)
+    end
+    sweeping_added = Set(v for v in added if v <= length(values) && values[v].definition isa Reduction && !hoisted(v))
+    isempty(sweeping_added) && return false
+    sweeping_already = Set(r for r in already if r <= length(values) && values[r].definition isa Reduction && !hoisted(r))
+    all_sweeping = union(sweeping_already, sweeping_added)
+    for v in sweeping_added
+        others = setdiff(all_sweeping, (v,))
+        !isempty(others) && recomputes(values, v, others, results, materialized) && return true
+    end
+    for r in sweeping_already
+        recomputes(values, r, sweeping_added, results, materialized) && return true
+    end
+    false
 end
 
 # The folds fold `v` reaches through maps, with the index at which each reads

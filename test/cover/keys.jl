@@ -5,8 +5,7 @@
 # text first mentions them. Proposals have one key exactly where they have
 # one such text.
 function whole_key(p, a, q)
-    around = Set{Int}()
-    foreach(v -> union!(around, C.held(p, a, v)), C.fixes(q))
+    around = C.key_groups(p, a, q)
     io = IOBuffer()
     foreach(j -> print(io, "| ", C.numbered_text(p, p.groups[j])), sort!(collect(around); by = j -> a.places[j]))
     C.key_text(io, p, q)
@@ -58,4 +57,34 @@ end
         @test 4 * length(places.numbers) < length(proposed)
         @test sum(k -> sizeof(k.edit), keys) < sum(g -> sizeof(C.numbered_text(base, g)), base.groups)
     end
+end
+
+# Recomputing a fold turns maps of it unstored too (`recomputed_where_read`),
+# so its proposal key and neighbours must look through stored pointwise outputs
+# of its group to the consumer groups it would fold into. Otherwise storing an
+# intermediate map between them leaves the fold's key and neighbours unchanged
+# and lets a stale comparison accept recomputing the fold into an unclaimed
+# pointwise kernel.
+@testset "a Recompute proposal's key and neighbours see through stored maps to its consumer" begin
+    function gated(w1, w2, x, y)
+        s = w1 * x
+        m = 1.0f0 ./ (1.0f0 .+ exp.(.-s))
+        g = BFloat16.(y .* m)
+        w2 * g
+    end
+    args = (single(data(16, 32; scale = 0.1)), single(data(32, 16; scale = 0.1)),
+        single(data(32, 8; scale = 0.1)), single(data(16, 8; scale = 0.1)))
+    graph = C.lower(trace(gated, args...))
+    d = C.Decider(T.CPUTarget(), graph; measure = false)
+    base = C.Planned(d.graph, C.Inputs(d)).plan
+    fold = only(v for (v, x) in enumerate(graph.values) if x.definition isa C.Reduction && x.dims == (16, 8))
+    gate = only(v for (v, x) in enumerate(graph.values) if x.definition isa C.Pointwise && x.eltype == BFloat16 && x.dims == (16, 8))
+    consumer = only(v for (v, x) in enumerate(graph.values) if x.definition isa C.Reduction && x.dims == (32, 8))
+    a_base = C.Around(base, Vector{Int}[])
+    places = C.Places()
+    @test base.owner[consumer] in C.proposal_neighbours(base, a_base, C.Recompute(fold))
+    after = C.plan(graph; store = [gate])
+    a_after = C.Around(after, Vector{Int}[])
+    @test C.proposal_key(base, a_base, C.Recompute(fold), places) !=
+          C.proposal_key(after, a_after, C.Recompute(fold), places)
 end
