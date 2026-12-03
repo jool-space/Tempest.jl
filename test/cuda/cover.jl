@@ -164,6 +164,57 @@ end
     @test agree(filter(!isnothing, C.leaves(outputs(execute!(measured)))), reference; rtol = 1.0e-2)
 end
 
+# In inference, projections have no in-place weight update keeping them out of
+# `recomputable_folds`, so the first wave proposes the projection and holds
+# back the attention scores that read it. Once the projection stays stored, a
+# later wave proposes the scores; and `revisited_maps` walks into recomputed
+# folds so a map computed over the query (such as a normalization) can be
+# stored apart rather than recomputed across every key block, while pure maps
+# of positions (such as a causal mask) are not proposed for storage.
+@testset "attention's scores are proposed in inference after projections stay stored" begin
+    function infer(wq, x, k, v)
+        q0 = reshape(wq * x, 64, 4, 256, 2)
+        q = q0 ./ sqrt.(sum(abs2, q0; dims = 1) .+ 1.0f-6)
+        Ops.attention(q, k, v; causal = true)
+    end
+    wq = single(data(256, 256; scale = 0.1))
+    x = single(data(256, 512; scale = 0.1))
+    k = single(data(64, 4, 256, 2; scale = 0.2))
+    v = single(data(64, 4, 256, 2; scale = 0.3))
+    p = trace(infer, wq, x, k, v)
+    graph = C.rewrite(C.lower(p))
+    scores_ids = findall(x -> x.definition isa C.Reduction && x.dims == (256, 4, 256, 2), graph.values)
+    @test length(scores_ids) == 1
+    scores = only(scores_ids)
+    # First wave alone proposes the projection, holding back the scores.
+    @test !(scores in C.recomputable_folds(graph))
+    # With scores recomputed, `revisited_maps` finds the normalized query map
+    # through the recomputed fold, and does not propose the causal position mask.
+    recomp_plan = C.plan(graph; recompute = [scores])
+    rev = C.revisited_maps(recomp_plan)
+    @test any(u -> graph.values[u].dims == (64, 4, 256, 2), rev)
+    @test !any(u -> C.of_positions(graph.values, u), rev)
+    # The cover proposes and recomputes the scores without storing them.
+    ex = prepare(p, map(CuArray, (wq, x, k, v))...; target = T.CUDATarget(), measure = :none)
+    @test any(c -> c.proposal == C.Recompute(scores), ex.considered)
+    @test !ex.plan.stored[scores]
+    @test agree(C.leaves(outputs(execute!(ex))), [interpret(p, wq, x, k, v)]; rtol = 1.0e-3)
+    # Storing an intermediate map between a fold and its consumer does not let a
+    # stale `Recompute` of the fold slip into an unclaimed `floor` kernel.
+    function gated(w1, w2, x, y)
+        s = w1 * x
+        m = 1.0f0 ./ (1.0f0 .+ exp.(.-s))
+        g = BFloat16.(y .* m)
+        w2 * g
+    end
+    gargs = (single(data(256, 256; scale = 0.1)), BFloat16.(data(256, 256; scale = 0.1)),
+        single(data(256, 256; scale = 0.1)), single(data(256, 256; scale = 0.1)))
+    gp = trace(gated, gargs...)
+    gex = prepare(gp, map(CuArray, gargs)...; target = T.CUDATarget(), measure = :none)
+    @test !any(k -> k isa C.FloorKernels, gex.kernels)
+    @test agree(C.leaves(outputs(execute!(gex))), [interpret(gp, gargs...)]; rtol = 2.0e-2)
+end
+
 @testset "the search is staged" begin
     # The generator claims a product under every output tile at the
     # default depth, and the cover tries the variants of the one that

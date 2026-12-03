@@ -296,7 +296,7 @@ function revisited_maps(p::Plan, groups = eachindex(p.groups))
     unstored_map(v) = values[v].definition isa Pointwise && !p.stored[v]
     for g in view(p.groups, groups)
         g.kind isa ReductionKind || continue
-        for r in g.reductions
+        for r in Iterators.flatten((g.reductions, recomputed_in(g)))
             d = values[r].definition
             d isa Reduction || continue
             sweep = Domain(d.iteration)
@@ -315,6 +315,7 @@ function revisited_maps(p::Plan, groups = eachindex(p.groups))
                     continue
                 end
                 of_recomputed_fold(p, v) && continue
+                of_positions(values, v) && continue
                 push!(found, v)
                 while values[v].definition.f isa Cast && only(values[v].definition.operands) isa Read
                     v = only(values[v].definition.operands).value
@@ -347,6 +348,24 @@ function of_recomputed_fold(p::Plan, v)
         end
     end
     false
+end
+
+# Whether map `v` computes from positions and literals alone (see `of_positions`
+# in `storing.jl`), which is cheaper to recompute where read than to store.
+function of_positions(values, v)
+    pending, seen = [v], Set([v])
+    while !isempty(pending)
+        d = values[pop!(pending)].definition
+        d isa Pointwise || return false
+        for o in operands(d)
+            o isa Read || continue
+            u = o.value
+            u in seen && continue
+            push!(seen, u)
+            push!(pending, u)
+        end
+    end
+    true
 end
 
 """
@@ -416,7 +435,7 @@ function proposals(d::Decider, base::Plan, region::Region = whole_plan(base), se
     end
     foreach(q -> push!(found, (q, nothing)), shifted_maps(base, region.groups, a))
     if region.graph && any_recomputes_folds(d.target)
-        for v in sort!(collect(recomputable_folds(d.graph, d.kept; pinned = d.pinned, forms)))
+        for v in sort!(collect(recomputable_folds(d.graph, d.kept; pinned = d.pinned, forms, max_consumers = MAX_RECOMPUTE_CONSUMERS)))
             push!(found, (Recompute(v), nothing))
         end
     end
@@ -573,6 +592,7 @@ mutable struct Covering
     const taken::Vector{Proposal}
     const considered::Vector{Considered}
     const proposed::Set{Proposal}
+    const refused_recomputes::Set{Int}
     const seen::Seen
     failed::Int
     const pending::Vector{Weighed}
@@ -597,7 +617,7 @@ function Covering(d::Decider, based::Planned, clock)
     base = based.plan
     known = IdDict{Plan, Tuple{Vector{GroupIdentity}, Set{GroupIdentity}}}()
     _, kept = identities!(known, base)
-    Covering(d, based, start, sites(d.graph), based, Proposal[], Considered[], Set{Proposal}(), Seen(), length(d.failed), Weighed[], Dict{String, Vector{Weighed}}(),
+    Covering(d, based, start, sites(d.graph), based, Proposal[], Considered[], Set{Proposal}(), Set{Int}(), Seen(), length(d.failed), Weighed[], Dict{String, Vector{Weighed}}(),
         kept, Dict{ProposalKey, Union{Nothing, Tuple{Comparison, Union{Nothing, Implementation}}}}(),
         known, Places(), IdDict{Plan, Around}(), IdDict{IndexGraph, Vector{Vector{Int}}}(), Dict{ProposalKey, Task}(), Set{ProposalKey}(), Task[], clock)
 end
@@ -629,6 +649,7 @@ end
 # set first tried does not form one group.
 function trial(cv::Covering, current::Planned, taken, qs)
     tally!(:trials)
+    nests_recompute(current, qs) && return nothing
     if isempty(taken)
         sets = inputs(cv.d, qs).fixed
         length(sets) == 1 && !forms_one_group(cv, only(sets)) && return nothing
@@ -698,6 +719,7 @@ end
 # Like `trial`, returning only the `Plan` (skipping formation recording).
 function trial_plan(cv::Covering, current::Planned, taken, qs)
     tally!(:trials)
+    nests_recompute(current, qs) && return nothing
     if isempty(taken)
         sets = inputs(cv.d, qs).fixed
         length(sets) == 1 && !forms_one_group(cv, only(sets)) && return nothing
@@ -761,7 +783,8 @@ function weigh!(cv::Covering, at::Planned, proposed)
     cv.clock = lap!(:cover_search_ahead, cv.clock)
     ranked = Tuple{Float64, Proposal, Union{Nothing, Implementation}, ProposalKey}[]
     for (q, i, k) in keyed
-        x = get!(() -> priced_plan(cv, trials[k], p, q, i, pricing[k]), cv.priced, k)
+        pricing[k] || continue
+        x = get!(() -> priced_plan(cv, trials[k], p, q, i, true), cv.priced, k)
         x === nothing || push!(ranked, (x[1].old - x[1].new, q, i, k))
     end
     cv.clock = lap!(:cover_pricing, cv.clock)
@@ -786,6 +809,42 @@ moved(cv::Covering, w::Weighed) = any(id -> !(id in cv.kept), w.around)
 # The key of `w`'s proposal in the current plan.
 current_key(cv::Covering, w::Weighed) = proposal_key(cv.current.plan, around(cv, cv.current.plan, cv.taken), w.proposal, cv.places)
 
+# Maximum distinct consumer folds a fold proposed for recomputation by the cover
+# may fan out to through maps. Legitimate recomputable folds (attention scores,
+# projections, norms, MLP/RK4 hidden activations) reach at most ~5 consumers;
+# higher fan-out occurs on residual-stream outputs (`o_proj`/`down_proj` across
+# a Transformer stack or `w2 * tanh(...)` across RK4 steps), where recomputing
+# unstors the stream and cascades across the whole stack. Applied in both wave 1
+# and `refind_recomputes!` (in Llama, wave 1 otherwise selects `o_proj` and
+# blocks downstream projections/scores).
+const MAX_RECOMPUTE_CONSUMERS = 8
+
+# Any `Recompute(v)` already proposed that was neither taken nor waiting as a
+# positive-gain or moved proposal is staying stored: folds that read it, held
+# back by `recomputable_folds` while it was still a candidate, can now be
+# proposed with it kept and taken/pending recomputations pinned so they can
+# compete before lower-gain stores materialize their outputs.
+function refind_recomputes!(cv::Covering)
+    any_recomputes_folds(cv.d.target) || return false
+    taken = cv.current.inputs.recompute
+    pending_recompute = Set(w.proposal.value for w in cv.pending
+        if w.proposal isa Recompute && (w.gain > 0.0 || moved(cv, w)))
+    refused = Set(q.value for q in cv.proposed
+        if q isa Recompute && !(q.value in taken) && !(q.value in pending_recompute))
+    (isempty(refused) || refused == cv.refused_recomputes) && return false
+    empty!(cv.refused_recomputes)
+    union!(cv.refused_recomputes, refused)
+    folds = recomputable_folds(cv.current.storing, union(cv.d.kept, refused);
+        pinned = union(cv.d.pinned, taken, pending_recompute), max_consumers = MAX_RECOMPUTE_CONSUMERS)
+    fresh = Tuple{Proposal, Union{Nothing, Implementation}}[
+        (Recompute(v), nothing) for v in sort!(collect(folds))
+        if !(Recompute(v) in cv.proposed) && !nests_recompute(cv.current, Proposal[Recompute(v)])]
+    isempty(fresh) && return false
+    foreach(((q, _),) -> push!(cv.proposed, q), fresh)
+    weigh!(cv, cv.current, fresh)
+    true
+end
+
 """
     take_in_order!(cv)
 
@@ -799,7 +858,9 @@ planned against a plan no longer current, and are not used. After a class
 is taken, proposals are found again (see `refind!`).
 """
 function take_in_order!(cv::Covering)
-    while !isempty(cv.pending)
+    while true
+        while refind_recomputes!(cv); end
+        isempty(cv.pending) && break
         class = pop!(cv.classes, first(cv.pending).edit)
         plan_ahead!(cv, class)
         search_moved_ahead!(cv, class)
@@ -832,10 +893,10 @@ end
 # not compared.
 function take_class!(cv::Covering, taking)
     p = trial(cv, cv.current, cv.taken, Proposal[c.proposal for c in taking])
-    if p === nothing
+    if p === nothing || !all(c -> can_price(cv, p.plan, c.proposal, c.implementation), taking)
         for t in taking
             p = trial(cv, cv.current, cv.taken, Proposal[t.proposal])
-            p === nothing && continue
+            can_price(cv, plan_of(p), t.proposal, t.implementation) || continue
             c = compare(cv.d, p.plan, cv.current.plan, cv.known)
             push!(cv.considered, Considered(t.proposal, t.implementation, c, cheaper(c)))
             cheaper(c) && (cv.current = p; push!(cv.taken, t.proposal))
@@ -894,6 +955,7 @@ those found over the whole plan are compared with them.
 function refind!(cv::Covering, was)
     p, forms = cv.current.plan, cv.current.inputs.forms
     a = around(cv, p, cv.taken)
+    forms != was.inputs.forms && empty!(cv.refused_recomputes)
     within = region(cv.d, p, was.plan, cv.known, cv.failed, forms != was.inputs.forms, a)
     crosscheck = crosschecking() ? copy(cv.seen) : nothing
     found = proposals(cv.d, p, within, cv.seen; forms, choices = cv.choices, a)
