@@ -141,10 +141,10 @@ explain(io, q::Recompute, c, why) = c.accepted && println(io, "%", q.value, " is
 # layer stored both, 201 MB each: 19.1 ms a layer's step, against 12.4 with
 # both recomputed.
 # Whether recomputing pays is the cover's decision, by cost.
-recomputable_folds(graph::IndexGraph, kept = Set{Int}(); pinned = Set{Int}(), forms = Dict{Int, Int}()) =
-    recomputable_folds(storing(graph; forms), kept; pinned)
+recomputable_folds(graph::IndexGraph, kept = Set{Int}(); pinned = Set{Int}(), forms = Dict{Int, Int}(), max_consumers::Int = typemax(Int)) =
+    recomputable_folds(storing(graph; forms), kept; pinned, max_consumers)
 
-function recomputable_folds(s::NamedTuple, kept = Set{Int}(); pinned = Set{Int}())
+function recomputable_folds(s::NamedTuple, kept = Set{Int}(); pinned = Set{Int}(), max_consumers::Int = typemax(Int))
     graph, results, materialized = s.graph, s.results, s.materialized
     values = graph.values
     users = s.resolution.users
@@ -152,19 +152,20 @@ function recomputable_folds(s::NamedTuple, kept = Set{Int}(); pinned = Set{Int}(
     sweeping = Set{Int}()
     for u in pinned
         u <= length(values) && values[u].definition isa Reduction || continue
-        cs = fold_consumers(values, users, results, materialized, u)
+        cs = fold_consumers(values, users, results, materialized, u; limit = max_consumers)
         (cs === nothing || !fold_hoisted(values, cs)) && push!(sweeping, u)
     end
     for v in eachindex(values)
         d = values[v].definition
         s.live[v] && d isa Reduction && !(v in results) && !materialized[v] && !(v in kept) && !(v in pinned) || continue
-        consumers = fold_consumers(values, users, results, materialized, v)
+        consumers = fold_consumers(values, users, results, materialized, v; limit = max_consumers)
         consumers !== nothing && !isempty(consumers) || continue
         own = Tuple(var(k) for k in eachindex(d.iteration) if !(k in d.reduced))
         reads_elsewhere = all(((u, at),) -> values[u].definition.iteration != d.iteration || at != own, consumers)
         reads_elsewhere || continue
         hoisted = fold_hoisted(values, consumers)
-        hoisted || !recomputes(values, v, sweeping, results, materialized) || continue
+        hoisted || (!(d.fold isa Relative) && !recomputes(values, v, sweeping, results, materialized) &&
+            !any(u -> u > v && recomputes(values, u, (v,), results, materialized), sweeping)) || continue
         push!(selected, v)
         hoisted || push!(sweeping, v)
     end
@@ -203,9 +204,13 @@ function nests_recompute(current::Planned, qs)
 end
 
 # The folds fold `v` reaches through maps, with the index at which each reads
-# it; nothing when a reader is neither.
-function fold_consumers(values, users, results, materialized, v)
+# it; nothing when a reader is neither, or when `v` fans out through maps into
+# more than `limit` distinct consumer folds (e.g. a residual stream spanning a
+# stack of layers, where recomputing `v` would unstore the stream and cascade
+# across the stack).
+function fold_consumers(values, users, results, materialized, v; limit::Int = typemax(Int))
     consumers = Tuple{Int, Tuple{Vararg{Affine}}}[]
+    seen_folds = Set{Int}()
     pending = [(u, v, identity_index(values[v].dims)) for u in unique(users[v])]
     # Each reader at each index once: maps reading v along many paths,
     # as a gated update's step reads its state thrice, are as many.
@@ -219,6 +224,8 @@ function fold_consumers(values, users, results, materialized, v)
             at = substituted(index, o.index, domain)
             if du isa Reduction
                 push!(consumers, (u, at))
+                push!(seen_folds, u)
+                length(seen_folds) > limit && return nothing
             elseif du isa Pointwise && !(u in results) && !materialized[u]
                 for x in unique(users[u])
                     (x, u, at) in seen || (push!(seen, (x, u, at)); push!(pending, (x, u, at)))

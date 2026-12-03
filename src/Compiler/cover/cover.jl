@@ -112,20 +112,22 @@ function reached(p::Plan, a::Around, v)
 end
 
 # The groups of `p` that recomputing fold `v` reaches: its own, those owning
-# what it loads, and every group reading `v` directly or through maps (whether
-# stored in `p` or not, since `recomputed_where_read` turns maps of a
-# recomputed fold unstored too unless kept materialized).
+# what it loads, and those reading `v` directly, through values not stored, or
+# through stored pointwise outputs of `v`'s own group (which `recomputed_where_read`
+# turns unstored when `v` is recomputed, without walking past stored maps owned
+# by other groups such as a residual stream).
 function recompute_reached(p::Plan, a::Around, v)
     v > length(p.owner) && return Int[]
     values = p.graph.values
-    found = pushfirst!([p.owner[r] for r in loaded(p, v)], p.owner[v])
+    ov = p.owner[v]
+    found = pushfirst!([p.owner[r] for r in loaded(p, v)], ov)
     pending, seen = [v], Set{Int}()
     while !isempty(pending)
         for w in a.followers[pop!(pending)]
             w in seen && continue
             push!(seen, w)
             push!(found, p.owner[w])
-            values[w].definition isa Pointwise && push!(pending, w)
+            (!p.stored[w] || (ov != 0 && p.owner[w] == ov && values[w].definition isa Pointwise)) && push!(pending, w)
         end
     end
     filter!(!=(0), found)
@@ -239,14 +241,13 @@ exactly where the text of their groups, edit and values' shapes, written
 out and numbered together, is one: a place's text never holds the ` || `
 each edit starts with, so where the place ends in that text is known.
 """
-# The groups that determine a proposal's key: for `Recompute` and `RecomputeMaps`,
-# also the groups reading each fixed value (`reached`), because recomputing a
-# value moves its work into its readers — changing a reader (e.g. storing a map
-# between the fold and its consumer) changes what recomputing the fold does.
+# The groups that determine a proposal's key: for `Recompute`, also the groups
+# reading the fold through unstored values or stored pointwise outputs of its
+# own group (`recompute_reached`), because recomputing a fold moves its work
+# into its readers — changing a reader (e.g. storing a map between the fold and
+# its consumer) changes what recomputing the fold does.
 key_groups(p::Plan, a::Around, q::Recompute) =
     Set(recompute_reached(p, a, q.value))
-key_groups(p::Plan, a::Around, q::RecomputeMaps) =
-    reduce(union!, (reached(p, a, v) for v in fixes(q)); init = Set{Int}())
 key_groups(p::Plan, a::Around, q::Proposal) =
     reduce(union!, (held(p, a, v) for v in fixes(q)); init = Set{Int}())
 
@@ -470,7 +471,7 @@ function proposals(d::Decider, base::Plan, region::Region = whole_plan(base), se
     end
     foreach(q -> push!(found, (q, nothing)), shifted_maps(base, region.groups, a))
     if region.graph && any_recomputes_folds(d.target)
-        for v in sort!(collect(recomputable_folds(d.graph, d.kept; pinned = d.pinned, forms)))
+        for v in sort!(collect(recomputable_folds(d.graph, d.kept; pinned = d.pinned, forms, max_consumers = 8)))
             push!(found, (Recompute(v), nothing))
         end
     end
@@ -859,7 +860,7 @@ function refind_recomputes!(cv::Covering)
     empty!(cv.refused_recomputes)
     union!(cv.refused_recomputes, refused)
     folds = recomputable_folds(cv.current.storing, union(cv.d.kept, refused);
-        pinned = union(cv.d.pinned, taken, pending_recompute))
+        pinned = union(cv.d.pinned, taken, pending_recompute), max_consumers = 8)
     fresh = Tuple{Proposal, Union{Nothing, Implementation}}[
         (Recompute(v), nothing) for v in sort!(collect(folds))
         if !(Recompute(v) in cv.proposed) && !nests_recompute(cv.current, Proposal[Recompute(v)])]
@@ -917,10 +918,10 @@ end
 # not compared.
 function take_class!(cv::Covering, taking)
     p = trial(cv, cv.current, cv.taken, Proposal[c.proposal for c in taking])
-    if p === nothing
+    if p === nothing || !all(c -> can_price(cv, p.plan, c.proposal, c.implementation), taking)
         for t in taking
             p = trial(cv, cv.current, cv.taken, Proposal[t.proposal])
-            p === nothing && continue
+            can_price(cv, plan_of(p), t.proposal, t.implementation) || continue
             c = compare(cv.d, p.plan, cv.current.plan, cv.known)
             push!(cv.considered, Considered(t.proposal, t.implementation, c, cheaper(c)))
             cheaper(c) && (cv.current = p; push!(cv.taken, t.proposal))
