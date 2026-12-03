@@ -199,6 +199,20 @@ end
     @test any(c -> c.proposal == C.Recompute(scores), ex.considered)
     @test !ex.plan.stored[scores]
     @test agree(C.leaves(outputs(execute!(ex))), [interpret(p, wq, x, k, v)]; rtol = 1.0e-3)
+    # Storing an intermediate map between a fold and its consumer does not let a
+    # stale `Recompute` of the fold slip into an unclaimed `floor` kernel.
+    function gated(w1, w2, x, y)
+        s = w1 * x
+        m = 1.0f0 ./ (1.0f0 .+ exp.(.-s))
+        g = BFloat16.(y .* m)
+        w2 * g
+    end
+    gargs = (single(data(256, 256; scale = 0.1)), BFloat16.(data(256, 256; scale = 0.1)),
+        single(data(256, 256; scale = 0.1)), single(data(256, 256; scale = 0.1)))
+    gp = trace(gated, gargs...)
+    gex = prepare(gp, map(CuArray, gargs)...; target = T.CUDATarget(), measure = :none)
+    @test !any(k -> k isa C.FloorKernels, gex.kernels)
+    @test agree(C.leaves(outputs(execute!(gex))), [interpret(gp, gargs...)]; rtol = 2.0e-2)
 end
 
 @testset "the search is staged" begin

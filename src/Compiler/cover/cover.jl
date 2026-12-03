@@ -111,38 +111,11 @@ function reached(p::Plan, a::Around, v)
     filter!(!=(0), found)
 end
 
-# The groups of `p` that recomputing fold `v` reaches: its own, those owning
-# what it loads, and those reading `v` directly, through values not stored, or
-# through stored pointwise outputs of `v`'s own group (which `recomputed_where_read`
-# turns unstored when `v` is recomputed, without walking past stored maps owned
-# by other groups such as a residual stream).
-function recompute_reached(p::Plan, a::Around, v)
-    v > length(p.owner) && return Int[]
-    values = p.graph.values
-    ov = p.owner[v]
-    found = pushfirst!([p.owner[r] for r in loaded(p, v)], ov)
-    pending, seen = [v], Set{Int}()
-    while !isempty(pending)
-        for w in a.followers[pop!(pending)]
-            w in seen && continue
-            push!(seen, w)
-            push!(found, p.owner[w])
-            (!p.stored[w] || (ov != 0 && p.owner[w] == ov && values[w].definition isa Pointwise)) && push!(pending, w)
-        end
-    end
-    filter!(!=(0), found)
-end
-
 # The groups of `p` that a change to value `v` could change: those it
 # reaches, and those that could grow into it, reading what it loads; in a
 # stack of layers the latter may span them all.
 neighbours(p::Plan, a::Around, v) =
     v > length(p.owner) ? Int[] : [reached(p, a, v); (a.reading[r] for r in loaded(p, v))...]
-
-proposal_neighbours(p::Plan, a::Around, q::Recompute) =
-    Set([recompute_reached(p, a, q.value); (a.reading[r] for r in loaded(p, q.value))...])
-proposal_neighbours(p::Plan, a::Around, q::Proposal) =
-    Set(j for v in fixes(q) for j in neighbours(p, a, v))
 
 # The groups of `p` that hold value `v`: its own, and those owning what it
 # loads; a map no group owns is computed inside the groups that read it,
@@ -241,18 +214,9 @@ exactly where the text of their groups, edit and values' shapes, written
 out and numbered together, is one: a place's text never holds the ` || `
 each edit starts with, so where the place ends in that text is known.
 """
-# The groups that determine a proposal's key: for `Recompute`, also the groups
-# reading the fold through unstored values or stored pointwise outputs of its
-# own group (`recompute_reached`), because recomputing a fold moves its work
-# into its readers — changing a reader (e.g. storing a map between the fold and
-# its consumer) changes what recomputing the fold does.
-key_groups(p::Plan, a::Around, q::Recompute) =
-    Set(recompute_reached(p, a, q.value))
-key_groups(p::Plan, a::Around, q::Proposal) =
-    reduce(union!, (held(p, a, v) for v in fixes(q)); init = Set{Int}())
-
 function proposal_key(p::Plan, a::Around, q::Proposal, places::Places)
-    around = key_groups(p, a, q)
+    around = Set{Int}()
+    foreach(v -> union!(around, held(p, a, v)), fixes(q))
     place = proposal_place!(places, p, sort!(collect(around); by = j -> a.places[j]))
     io = IOBuffer()
     key_text(io, p, q)
@@ -825,9 +789,10 @@ function weigh!(cv::Covering, at::Planned, proposed)
     end
     cv.clock = lap!(:cover_pricing, cv.clock)
     edits = Dict{ProposalKey, String}()
+    near(q) = Set(j for v in fixes(q) for j in neighbours(p, a, v))
     for (gain, q, i, k) in ranked
         edit = get!(() -> edit_key(cv.known, p, trials[k]), edits, k)
-        push!(cv.pending, Weighed(gain, q, i, k, edit, [group_identity(p, p.groups[j]) for j in proposal_neighbours(p, a, q)]))
+        push!(cv.pending, Weighed(gain, q, i, k, edit, [group_identity(p, p.groups[j]) for j in near(q)]))
     end
     # In order of gain, then of values; those weighed before first where
     # alike.

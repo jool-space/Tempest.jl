@@ -5,7 +5,8 @@
 # text first mentions them. Proposals have one key exactly where they have
 # one such text.
 function whole_key(p, a, q)
-    around = C.key_groups(p, a, q)
+    around = Set{Int}()
+    foreach(v -> union!(around, C.held(p, a, v)), C.fixes(q))
     io = IOBuffer()
     foreach(j -> print(io, "| ", C.numbered_text(p, p.groups[j])), sort!(collect(around); by = j -> a.places[j]))
     C.key_text(io, p, q)
@@ -59,40 +60,9 @@ end
     end
 end
 
-# Recomputing a fold turns maps of it unstored too (`recomputed_where_read`),
-# so its proposal key and neighbours must look through stored pointwise outputs
-# of its group to the consumer groups it would fold into. Otherwise storing an
-# intermediate map between them leaves the fold's key and neighbours unchanged
-# and lets a stale comparison accept recomputing the fold into an unclaimed
-# pointwise kernel.
-@testset "a Recompute proposal's key and neighbours see through stored maps to its consumer" begin
-    function gated(w1, w2, x, y)
-        s = w1 * x
-        m = 1.0f0 ./ (1.0f0 .+ exp.(.-s))
-        g = BFloat16.(y .* m)
-        w2 * g
-    end
-    args = (single(data(16, 32; scale = 0.1)), single(data(32, 16; scale = 0.1)),
-        single(data(32, 8; scale = 0.1)), single(data(16, 8; scale = 0.1)))
-    graph = C.lower(trace(gated, args...))
-    d = C.Decider(T.CPUTarget(), graph; measure = false)
-    base = C.Planned(d.graph, C.Inputs(d)).plan
-    fold = only(v for (v, x) in enumerate(graph.values) if x.definition isa C.Reduction && x.dims == (16, 8))
-    gate = only(v for (v, x) in enumerate(graph.values) if x.definition isa C.Pointwise && x.eltype == BFloat16 && x.dims == (16, 8))
-    consumer = only(v for (v, x) in enumerate(graph.values) if x.definition isa C.Reduction && x.dims == (32, 8))
-    a_base = C.Around(base, Vector{Int}[])
-    places = C.Places()
-    @test base.owner[consumer] in C.proposal_neighbours(base, a_base, C.Recompute(fold))
-    after = C.plan(graph; store = [gate])
-    a_after = C.Around(after, Vector{Int}[])
-    @test C.proposal_key(base, a_base, C.Recompute(fold), places) !=
-          C.proposal_key(after, a_after, C.Recompute(fold), places)
-end
-
-# `recompute_reached` stops at stored maps owned by other groups, so interior
-# layers of a residual stack share one `ProposalKey` for their `Recompute`
-# proposals; and `recomputable_folds` excludes non-hoisted `Relative` folds and
-# folds read by a downstream `pinned` sweeping fold.
+# `recomputable_folds` guards residual stacks, non-hoisted `Relative` folds,
+# and folds read by a downstream `pinned` sweeping fold; and `ProposalKey`
+# keeps interior layers of a residual stack in one equivalence class.
 @testset "recomputable_folds guards residual stacks, relative folds, and downstream pins" begin
     function res_stack(x, ws)
         for w in ws
@@ -110,7 +80,7 @@ end
     folds = findall(v -> v.definition isa C.Reduction && v.dims == (16, 8), graph.values)
     @test !(first(folds) in C.recomputable_folds(graph; max_consumers = 8))
     # Interior layers share one `ProposalKey` (not spanning the whole stack).
-    keys = [C.proposal_key(base, a, C.Recompute(f), places) for f in folds[2:end-2]]
+    keys = [C.proposal_key(base, a, C.Recompute(f), places) for f in folds[2:end-1]]
     @test length(unique(keys)) == 1
     # A fold read by a downstream `pinned` sweeping fold is held back.
     function chain(x, w1, w2, w3)
