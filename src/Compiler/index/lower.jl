@@ -558,7 +558,8 @@ function detect_masked_write(values, elements, iteration, key, into)
 end
 
 # Walk back from an `Update`'s value input through elementwise layout nodes to
-# the `Map(ifelse)` node that lowered to `target_val`.
+# the `Map(ifelse)` node that lowered to `target_val`. Never looks through
+# `stopgrad` or `Stated` maps, whose derivatives differ from their values'.
 function unwrap_to_ifelse(nodes::Vector{Node}, start_id::Int, target_val::Int, access::Vector{Access})
     chain = Int[]
     cur = start_id
@@ -567,8 +568,7 @@ function unwrap_to_ifelse(nodes::Vector{Node}, start_id::Int, target_val::Int, a
         if n.op isa Map && n.op.f === ifelse && isassigned(access, cur) && access[cur] isa ValueAccess && access[cur].value == target_val
             return (cur, reverse!(chain))
         elseif n.op isa Union{Reshape, Permute, Select} ||
-               (n.op isa Map && n.op.f isa Union{typeof(identity), typeof(stopgrad)} && nodes[only(n.inputs)].eltype === n.eltype) ||
-               (n.op isa Map && n.op.f isa Stated)
+               (n.op isa Map && n.op.f === identity && nodes[only(n.inputs)].eltype === n.eltype)
             push!(chain, cur)
             cur = first(n.inputs)
         else
@@ -1071,12 +1071,15 @@ function lower(p::Program; detect_masked = nothing)
             LiteralAccess(convert(n.eltype, op.f(map(a -> a.value, inputs)...)))
         elseif op isa Map && (arithmetic = index_arithmetic(op.f, inputs, input_dims, n, d)) !== nothing
             arithmetic
-        elseif op isa Map && op.f isa Union{typeof(identity), typeof(stopgrad)} && nodes[only(n.inputs)].eltype === n.eltype
+        elseif op isa Map && (op.f === identity || (detect_masked === nothing && op.f === stopgrad)) && nodes[only(n.inputs)].eltype === n.eltype
             # Filling out to a larger shape is a formula, as a layout is. A
-            # stopped gradient is its input once the program is differentiated.
+            # stopped gradient is its input once the program is differentiated,
+            # but stays opaque during masked-write recognition so derivatives
+            # are preserved.
             fill_out(only(inputs), only(input_dims), d)
-        elseif op isa Map && op.f isa Stated
-            # So is a result whose derivative was stated.
+        elseif op isa Map && op.f isa Stated && detect_masked === nothing
+            # So is a result whose derivative was stated (also opaque during
+            # masked-write recognition).
             fill_out(first(inputs), first(input_dims), d)
         elseif op isa Map
             value!(map_definition(op.f, map((a, dims) -> operand(a, dims, d), inputs, input_dims), n.eltype), n)

@@ -167,6 +167,24 @@ const WRITES_EXT = Base.get_extension(Tempest, :cuTileExt)
             @test sum(Array(gKr) .* dK_dir) ≈ fdK rtol = 1e-2 atol = 1e-2
             @test sum(Array(gxr) .* dx_pert) ≈ fdx rtol = 1e-2 atol = 1e-2
         end
+
+        # Derivative preservation on CUDA: stopgrad and NNlib.relu in place must
+        # stay unmasked and match exact gradients.
+        K_sg = Float32[1, -2, 0, 4, 0]
+        x_sg = Float32[10, 20, 30, 40]
+        w_sg = Float32[1, 2, 3, 4, 5]
+        idx_sg = Int32[2, 3, 4, 5]
+        c_sg = Bool[true, false, true, false]
+        dK_sg, dx_sg, didx_sg, dc_sg, dw_sg = CuArray(K_sg), CuArray(x_sg), CuArray(idx_sg), CuArray(c_sg), CuArray(w_sg)
+        relu_in_place(K, idx, w) = (K2 = copy(K); K2[idx] = NNlib.relu.(K2[idx]); sum(K2 .* w))
+        stopgrad_rb(K, x, idx, c, w) = (K2 = copy(K); K2[idx] = ifelse.(c, x, Tempest.stopgrad(K2[idx])); sum(K2 .* w))
+        _, (gK_relu,) = compile((K, idx, w) -> Tempest.withgradient(a -> relu_in_place(a, idx, w), K),
+            dK_sg, didx_sg, dw_sg; target)(dK_sg, didx_sg, dw_sg)
+        @test Array(gK_relu) ≈ Float32[1, 0, 0, 4, 0] rtol = 1e-5
+        _, (gK_rb, gx_rb) = compile((K, x, idx, c, w) -> Tempest.withgradient((a, b) -> stopgrad_rb(a, b, idx, c, w), K, x),
+            dK_sg, dx_sg, didx_sg, dc_sg, dw_sg; target)(dK_sg, dx_sg, didx_sg, dc_sg, dw_sg)
+        @test Array(gK_rb) ≈ Float32[1, 0, 0, 0, 0] rtol = 1e-5
+        @test Array(gx_rb) ≈ Float32[2, 0, 4, 0] rtol = 1e-5
     end
 
     @testset "guard reading an in-place updated array, cache-reading guard, and older-version fallback" begin

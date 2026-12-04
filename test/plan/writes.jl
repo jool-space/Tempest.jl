@@ -399,4 +399,57 @@ end
         @test sum(gKm .* dKm) ≈ (fwd_m(Km .+ ε .* dKm, xm, idxm, cm, wm) - fwd_m(Km .- ε .* dKm, xm, idxm, cm, wm)) / (2ε) rtol = 1e-6
         @test sum(gxm .* dxm) ≈ (fwd_m(Km, xm .+ ε .* dxm, idxm, cm, wm) - fwd_m(Km, xm .- ε .* dxm, idxm, cm, wm)) / (2ε) rtol = 1e-6
     end
+
+    # Masked-write recognition must preserve derivatives: never look through
+    # `stopgrad` or `Stated` maps (`@scalar_rule`, e.g. `NNlib.relu`).
+    @testset "recognition preserves stopgrad and stated derivatives" begin
+        floor0_test(x) = ifelse(x < 0, zero(x), x)
+        ChainRulesCore.@scalar_rule floor0_test(x) 2.0
+
+        K0 = [1.0, -2.0, 0.0, 4.0, 0.0]
+        x0 = [10.0, 20.0, 30.0, 40.0]
+        w0 = [1.0, 2.0, 3.0, 4.0, 5.0]
+        idx0 = Int32[2, 3, 4, 5]
+        c0 = Bool[true, false, true, false]
+        on = falses(5); on[idx0[c0]] .= true
+        wr = falses(5); wr[idx0] .= true
+        zero_or(g, n) = g === nothing ? zeros(n) : collect(g)
+
+        cases = (
+            ("plain masked write",
+                (K, x, idx, c, w) -> (K2 = copy(K); K2[idx] = ifelse.(c, x, K2[idx]); sum(K2 .* w)),
+                ifelse.(on, 0.0, w0), ifelse.(c0, w0[idx0], 0.0), 1),
+            ("stopgrad around new value only",
+                (K, x, idx, c, w) -> (K2 = copy(K); K2[idx] = ifelse.(c, Tempest.stopgrad(x), K2[idx]); sum(K2 .* w)),
+                ifelse.(on, 0.0, w0), zeros(4), 1),
+            ("stopgrad around whole written value",
+                (K, x, idx, c, w) -> (K2 = copy(K); K2[idx] = Tempest.stopgrad(ifelse.(c, x, K2[idx])); sum(K2 .* w)),
+                ifelse.(wr, 0.0, w0), zeros(4), 0),
+            ("stopgrad around read-back",
+                (K, x, idx, c, w) -> (K2 = copy(K); K2[idx] = ifelse.(c, x, Tempest.stopgrad(K2[idx])); sum(K2 .* w)),
+                ifelse.(wr, 0.0, w0), ifelse.(c0, w0[idx0], 0.0), 0),
+            ("relu in place (NNlib stated derivative)",
+                (K, x, idx, c, w) -> (K2 = copy(K); K2[idx] = NNlib.relu.(K2[idx]); sum(K2 .* w) + 0.0 * sum(x)),
+                [1.0, 0.0, 0.0, 4.0, 0.0], zeros(4), 0),
+            ("custom @scalar_rule in place",
+                (K, x, idx, c, w) -> (K2 = copy(K); K2[idx] = floor0_test.(K2[idx]); sum(K2 .* w) + 0.0 * sum(x)),
+                [1.0, 4.0, 6.0, 8.0, 10.0], zeros(4), 0),
+        )
+        for (name, f, wantK, wantx, want_guarded) in cases
+            prog = trace(f, K0, x0, idx0, c0, w0)
+            @test count(n -> n.op isa C.Update && n.op.guarded, prog.nodes) == want_guarded
+            # Entry point 1: differentiate(trace(...))
+            r = interpret(differentiate(prog), K0, x0, idx0, c0, w0)
+            @test r[1] == f(K0, x0, idx0, c0, w0)
+            @test zero_or(r[2], 5) == wantK
+            @test zero_or(r[3], 4) == wantx
+            # Entry point 2: compiled Tempest.withgradient
+            wg = compile((K, x, idx, c, w) -> Tempest.withgradient((a, b) -> f(a, b, idx, c, w), K, x),
+                K0, x0, idx0, c0, w0; target = T.CPUTarget())
+            l, (gK, gx) = wg(K0, x0, idx0, c0, w0)
+            @test l == f(K0, x0, idx0, c0, w0)
+            @test zero_or(gK, 5) == wantK
+            @test zero_or(gx, 4) == wantx
+        end
+    end
 end

@@ -334,10 +334,8 @@ function mask_updates(nodes::Vector{Node}, backward::BitSet, lo::Int, required)
                 emit!(Node(cn.op, (cur,), cn.dims, T, cn.scalar), in_back)
             elseif cn.op isa Select
                 emit!(Node(cn.op, (cur, map(i -> at[i], Base.tail(cn.inputs))...), cn.dims, T, cn.scalar), in_back)
-            elseif cn.op isa Map && T === Bool
-                emit!(Node(Map(identity), (cur,), cn.dims, Bool, cn.scalar), in_back)
             elseif cn.op isa Map
-                emit!(Node(cn.op, (cur, map(i -> at[i], Base.tail(cn.inputs))...), cn.dims, T, cn.scalar), in_back)
+                emit!(Node(Map(identity), (cur,), cn.dims, T, cn.scalar), in_back)
             else
                 error("unexpected node $(cn.op) in masked write layout chain")
             end
