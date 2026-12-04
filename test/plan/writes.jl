@@ -72,3 +72,19 @@ loops(p) = count(n -> n.op isa C.Loop, p.nodes)
         @test outputs(execute!(ex)) == f(K, k, p)
     end
 end
+
+@testset "opposite-order keyed writes do not fuse into a kernel cycle" begin
+    function plain!(A, B, x, y, idx, idx2)
+        A[idx] = x; A[idx2] = y
+        B[idx2] = y; B[idx] = x
+        sum(A) + sum(B)
+    end
+    fresh() = (Float64[1, 2, 3, 4, 5, 6], Float64[6, 5, 4, 3, 2, 1], Float64[10, 20, 30], Float64[40, 50, 60], Int32[2, 4, 5], Int32[4, 5, 6])
+    ref_args = fresh()
+    want = plain!(ref_args...)
+    args = fresh()
+    got = compile(plain!, args...; target = T.CPUTarget())(args...)
+    @test got == want
+    @test args[1] == ref_args[1]
+    @test args[2] == ref_args[2]
+end
