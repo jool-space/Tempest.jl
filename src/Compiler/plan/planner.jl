@@ -242,7 +242,7 @@ function formation(grounds::Grounds, cx::Forming, fixed, riders, near = nothing;
             end
         else
             tally!(:reused)
-            formed!(cx, Group(f.group.kind, f.group.domain, f.group.reductions, copy(f.group.outputs), f.group.terms, f.group.phase), f.reads)
+            formed!(cx, Group(f.group.kind, f.group.domain, f.group.reductions, copy(f.group.outputs), f.group.terms, f.group.phase, f.group.guards), f.reads)
             kept!(record, f, true)
         end
     end
@@ -306,7 +306,7 @@ function grown_fold(grounds::Grounds, cx::Forming, id)
     # reads would otherwise bring every later step to every group.
     up = grounds.up
     frontier = reach!(Int[], followers, cx, members(g), after)
-    reach!(frontier, followers, cx, [r for m in members(g) for r in term_loads(cx, g.terms[m])], after;
+    reach!(frontier, followers, cx, [r for m in members(g) for t in (haskey(g.guards, m) ? (g.terms[m], g.guards[m]) : (g.terms[m],)) for r in term_loads(cx, t)], after;
         skip = let up = up, grp = g; w -> depends_on_group(up, grp, w); end)
     # A pass visits the frontier in order; what a new member reaches above
     # the cursor is visited in this pass, the rest in the next.
@@ -323,7 +323,7 @@ function grown_fold(grounds::Grounds, cx::Forming, id)
             g = taken
             changed = true
             reach!(frontier, followers, cx, [other], after)
-            reach!(frontier, followers, cx, term_loads(cx, g.terms[other]), after;
+            reach!(frontier, followers, cx, [r for t in (haskey(g.guards, other) ? (g.terms[other], g.guards[other]) : (g.terms[other],)) for r in term_loads(cx, t)], after;
                 skip = let up = up, grp = g; w -> depends_on_group(up, grp, w); end)
             k = searchsortedfirst(frontier, other) + 1
         end
@@ -392,7 +392,9 @@ function try_add!(graph, cx::Forming, g::Group, v; fold, recomputing = true)
     index = fold ? identity_index(g.domain) : placement(graph, g, v)
     index === nothing && return false
     for m in g.reductions
-        (v in term_loads(cx, g.terms[m]) || (keyed(graph, m) && v in keyed_reads(graph, m))) && return false
+        (v in term_loads(cx, g.terms[m]) ||
+            (haskey(g.guards, m) && v in term_loads(cx, g.guards[m])) ||
+            (keyed(graph, m) && v in keyed_reads(graph, m))) && return false
     end
     for m in g.outputs
         v in term_loads(cx, g.terms[m]) && return false
@@ -402,18 +404,29 @@ function try_add!(graph, cx::Forming, g::Group, v; fold, recomputing = true)
             (kr in g.reductions || kr in g.outputs) && return false
         end
     end
-    candidate = fold ? g : Group(g.kind, g.domain, g.reductions, push!(copy(g.outputs), v), g.terms, g.phase)
+    candidate = fold ? g : Group(g.kind, g.domain, g.reductions, push!(copy(g.outputs), v), g.terms, g.phase, g.guards)
     # What the term would load, from the graph before the term is built: most
     # candidates fail here, and a term inlines every value recomputed in it.
     loads = Set{Int}()
-    fold ? operand_reads!(loads, Set{Int}(), graph, cx, candidate, val.definition.operand) :
+    if fold
+        operand_reads!(loads, Set{Int}(), graph, cx, candidate, val.definition.operand)
+        keyed(graph, v) && val.definition.guard !== nothing &&
+            operand_reads!(loads, Set{Int}(), graph, cx, candidate, val.definition.guard)
+    else
         value_reads!(loads, Set{Int}(), graph, cx, candidate, v)
+    end
     reads = keyed(graph, v) ? append!(collect(loads), keyed_reads(graph, v)) : collect(loads)
     group = members(g)
     depends(graph, cx, reads, group) && return false
+    gt = nothing
     t = try
-        fold ? operand_term(graph, cx, candidate, val.definition.operand, index, Domain(g.domain)) :
-        value_term(graph, cx, candidate, v, index)
+        if fold
+            keyed(graph, v) && val.definition.guard !== nothing &&
+                (gt = operand_term(graph, cx, candidate, val.definition.guard, index, Domain(g.domain)))
+            operand_term(graph, cx, candidate, val.definition.operand, index, Domain(g.domain))
+        else
+            value_term(graph, cx, candidate, v, index)
+        end
     catch e
         e isa OutsideGroup || rethrow()
         return false
@@ -421,11 +434,12 @@ function try_add!(graph, cx::Forming, g::Group, v; fold, recomputing = true)
     shared = Set{Int}()
     for m in g.reductions
         union!(shared, term_loads(cx, g.terms[m]))
+        haskey(g.guards, m) && union!(shared, term_loads(cx, g.guards[m]))
     end
     for m in g.outputs
         union!(shared, term_loads(cx, g.terms[m]))
     end
-    connected = !isempty(stats(t)) || any(in(shared), reads)
+    connected = !isempty(stats(t)) || (gt !== nothing && !isempty(stats(gt))) || any(in(shared), reads)
     isempty(g.reductions) || connected || return false
     fold && !mixes(graph, g, v, t; recomputing) && return false
     group_set = Set(group)
@@ -439,7 +453,9 @@ function try_add!(graph, cx::Forming, g::Group, v; fold, recomputing = true)
     depends(graph, cx, group_reads, (v,)) && return false
     push!(fold ? g.reductions : g.outputs, v)
     g.terms[v] = t
-    g.phase[v] = maximum(s -> g.phase[s], stats(t); init = 0) + (fold ? 1 : 0)
+    gt === nothing || (g.guards[v] = gt)
+    g.phase[v] = max(maximum(s -> g.phase[s], stats(t); init = 0),
+        gt === nothing ? 0 : maximum(s -> g.phase[s], stats(gt); init = 0)) + (fold ? 1 : 0)
     true
 end
 
@@ -530,7 +546,7 @@ function joint_domain(graph, g::Group, v)
 end
 
 "Group `g` over `domain`, its members as they are."
-with_domain(g::Group, domain) = Group(g.kind, domain, copy(g.reductions), copy(g.outputs), copy(g.terms), copy(g.phase))
+with_domain(g::Group, domain) = Group(g.kind, domain, copy(g.reductions), copy(g.outputs), copy(g.terms), copy(g.phase), copy(g.guards))
 
 """
 Whether fold `v`, of term `t`, may join reduction group `g`, whose domain
@@ -661,6 +677,11 @@ function trim_outputs!(grounds::Grounds, k::Kernels)
             primary(graph, g, r) && continue
             for s in stats(g.terms[r])
                 external[s] = true
+            end
+            if haskey(g.guards, r)
+                for s in stats(g.guards[r])
+                    external[s] = true
+                end
             end
         end
     end

@@ -1,0 +1,138 @@
+# Masked keyed writes on CUDA / cuTile: in-place donation, predicated scatter
+# without an initial-states copy, kernel/decision cache separation from unmasked
+# writes of the same shape, idle-sequence bit-exactness, and AD.
+
+const WRITES_EXT = Base.get_extension(Tempest, :cuTileExt)
+
+@testset "masked keyed writes on CUDA" begin
+    function masked_kv_write!(cache, x, positions; ring::Bool = true)
+        Dh, Hkv, L, B = size(cache)
+        nT = size(x, 3)
+        P = eltype(positions)
+        slot_of(p) = ring ? (mod.(p .- one(P), P(L)) .+ one(P)) : p
+        offset = 0:L:((B - 1) * L)
+        if nT == 1
+            p_last = vec(positions)
+            has_valid = p_last .> 0
+            slot_last = ifelse.(has_valid, slot_of(p_last), one(P))
+            lin = slot_last .+ offset
+            fb = reshape(reshape(cache, Dh, Hkv, L * B)[:, :, lin], Dh, Hkv, 1, B)
+            vals = ifelse.(reshape(has_valid, 1, 1, 1, B), x, fb)
+            for b in axes(positions, 2)
+                cache[:, :, slot_last[b:b], b:b] = vals[:, :, :, b:b]
+            end
+            return cache
+        end
+        n_valid = vec(sum(positions .> 0; dims = 1))
+        t_last = max.(n_valid, 1)
+        has_valid = n_valid .> 0
+        p_last = vec(positions)[t_last .+ (0:B-1) .* nT]
+        slot_last = ifelse.(has_valid, slot_of(p_last), one(P))
+        s = Dh * Hkv
+        lin_x = reshape(1:s, Dh, Hkv, 1, 1) .+ reshape((t_last .- 1) .* s .+ (0:B-1) .* (s * nT), 1, 1, 1, B)
+        x_last = reshape(vec(x)[vec(lin_x)], Dh, Hkv, 1, B)
+        keep = ring ? ((positions .> 0) .& (positions .> reshape(p_last .- P(L), 1, B))) : (positions .> 0)
+        slots = ifelse.(keep, slot_of(positions), reshape(slot_last, 1, B))
+        x_new = ifelse.(reshape(keep, 1, 1, nT, B), x, x_last)
+        lin = vec(slots .+ reshape(offset, 1, B))
+        fb = reshape(reshape(cache, Dh, Hkv, L * B)[:, :, lin], Dh, Hkv, nT, B)
+        vals = ifelse.(reshape(has_valid, 1, 1, 1, B), x_new, fb)
+        for b in axes(positions, 2)
+            cache[:, :, slots[:, b], b:b] = vals[:, :, :, b:b]
+        end
+        cache
+    end
+
+    target = T.CUDATarget(T.cuTileGenerator())
+
+    @testset "in-place donation, kernel description, and idle-sequence bit-exactness" begin
+        for ring in (true, false), (nT, B) in ((1, 1), (1, 4), (4, 1), (4, 4))
+            L = ring ? 16 : 32
+            K0 = Float32.(data(16, 4, L, B; scale = 1.0))
+            x = Float32.(data(16, 4, nT, B; scale = 0.5)) .+ 7.0f0
+            pos = zeros(Int32, nT, B)
+            for b in 1:B
+                B > 1 && b == 2 && continue
+                nv = b == 1 ? nT : max(1, nT - 1)
+                pos[1:nv, b] .= Int32.(ring ? (14 .+ (0:nv-1)) : (5 .+ (0:nv-1)))
+            end
+            f(K, x, p) = masked_kv_write!(K, x, p; ring)
+            dK, dx, dp = CuArray(copy(K0)), CuArray(x), CuArray(pos)
+            ex = prepare(trace(f, copy(K0), x, pos), dK, dx, dp; target)
+            @test length(ex.storage.donated) == 1 && isempty(ex.storage.staged) && length(ex.storage.overwrites) == 1
+            @test all(k -> !(k isa C.FloorKernels), ex.kernels)
+            kdesc = join(map(string, ex.kernels), "\n")
+            @test !occursin("initial states", kdesc)
+            @test occursin("masked write", kdesc)
+            explained = sprint(explain, ex)
+            @test occursin("masked overwrite by key", explained)
+            @test occursin("masked write", explained)
+
+            got = Array(outputs(execute!(ex)))
+            ref = f(copy(K0), x, pos)
+            @test got == ref
+            B > 1 && @test got[:, :, :, 2] == K0[:, :, :, 2]
+        end
+    end
+
+    @testset "masked and unmasked writes of the same shape share neither kernel nor decision" begin
+        K0 = Float32.(data(16, 32))
+        x = Float32.(data(16, 4; scale = 0.5)) .+ 3.0f0
+        idx = Int32[2, 5, 9, 14]
+        c_false = fill(false, 4)
+
+        unmasked!(K, x, idx, _c) = (K[:, idx] = x; K)
+        masked!(K, x, idx, c) = (K[:, idx] = ifelse.(reshape(c, 1, :), x, K[:, idx]); K)
+
+        dK1, dK2 = CuArray(copy(K0)), CuArray(copy(K0))
+        dx, didx, dc = CuArray(x), CuArray(idx), CuArray(c_false)
+
+        ex_u = prepare(trace(unmasked!, copy(K0), x, idx, c_false), dK1, dx, didx, dc; target)
+        ex_m = prepare(trace(masked!, copy(K0), x, idx, c_false), dK2, dx, didx, dc; target)
+
+        # Group structure (derived) and cover decision key (canonical) must both differ.
+        gv_u = only(C.group_views(ex_u))
+        gv_m = only(C.group_views(ex_m))
+        @test WRITES_EXT.derived(gv_u) != WRITES_EXT.derived(gv_m)
+        @test C.canonical(ex_u.plan, only(ex_u.plan.groups)) != C.canonical(ex_m.plan, only(ex_m.plan.groups))
+
+        # Compiled kernels must not be aliased: descriptions and outputs differ.
+        @test !occursin("masked write", string(only(ex_u.kernels)))
+        @test occursin("masked write", string(only(ex_m.kernels)))
+
+        got_u = Array(outputs(execute!(ex_u)))
+        got_m = Array(outputs(execute!(ex_m)))
+        @test got_u == unmasked!(copy(K0), x, idx, c_false)
+        @test got_m == K0
+        @test got_u != got_m
+
+        # Reverse order (masked prepared first, then unmasked) also stays distinct.
+        dK3, dK4 = CuArray(copy(K0)), CuArray(copy(K0))
+        ex_m2 = prepare(trace(masked!, copy(K0), x, idx, c_false), dK3, dx, didx, dc; target)
+        ex_u2 = prepare(trace(unmasked!, copy(K0), x, idx, c_false), dK4, dx, didx, dc; target)
+        @test Array(outputs(execute!(ex_m2))) == K0
+        @test Array(outputs(execute!(ex_u2))) == got_u
+    end
+
+    @testset "AD through a masked write on CUDA" begin
+        K_h = Float32.(data(16, 32))
+        x_h = Float32.(data(16, 4; scale = 0.5))
+        w_h = Float32.(data(16, 32; scale = 0.7))
+        idx_h = Int32[2, 5, 9, 14]
+        c_h = Bool[true, false, true, false]
+        function masked_loss(K, x, idx, c, w)
+            K2 = copy(K)
+            K2[:, idx] = ifelse.(reshape(c, 1, :), x, K2[:, idx])
+            sum(K2 .* w)
+        end
+        dK, dx, didx, dc, dw = CuArray(K_h), CuArray(x_h), CuArray(idx_h), CuArray(c_h), CuArray(w_h)
+        l, (gK, gx) = compile((K, x, idx, c, w) -> Tempest.withgradient((a, b) -> masked_loss(a, b, idx, c, w), K, x),
+            dK, dx, didx, dc, dw; target)(dK, dx, didx, dc, dw)
+        @test l ≈ masked_loss(K_h, x_h, idx_h, c_h, w_h) rtol = 1e-5
+        expected_gK = copy(w_h)
+        expected_gK[:, [2, 9]] .= 0.0f0
+        expected_gx = hcat(w_h[:, 2], zeros(Float32, 16), w_h[:, 9], zeros(Float32, 16))
+        @test Array(gK) ≈ expected_gK rtol = 1e-5
+        @test Array(gx) ≈ expected_gx rtol = 1e-5
+    end
+end

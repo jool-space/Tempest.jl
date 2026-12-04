@@ -83,10 +83,12 @@ evaluate_value(d::Keyed, v, arrays, graph, arguments) = evaluate_keyed(d.fold, d
 
 function evaluate_keyed(fold::F, d, v, arrays, graph) where {F}
     x = materialize(d.operand, d.iteration, arrays, graph)
+    g = d.guard === nothing ? nothing : materialize(d.guard, d.iteration, arrays, graph)
     gather = gather_from(arrays)
     states = d.into === nothing ? fill(fold_init(fold, v.eltype), v.dims) :
         map(e -> fold_lift(fold, convert(v.eltype, e)), materialize(d.into, v.dims, arrays, graph))
     for I in CartesianIndices(d.iteration)
+        g !== nothing && !g[I] && continue
         at = map(e -> evaluate_index(e, Tuple(I) .- 1, gather) + 1, d.key)
         states[at...] = fold_combine(fold, states[at...], fold_lift(fold, convert(v.eltype, x[I])))
     end

@@ -106,7 +106,7 @@ remap(d::Pointwise, ids) = Pointwise(d.f, map_elements(@nospecialize(o) -> remap
 remap(d::Reduction, ids) = Reduction(d.fold, remap(d.operand, ids), d.iteration, d.reduced)
 remap(d::Scan, ids) = Scan(d.fold, remap(d.operand, ids), d.axes, d.reverse, d.exclusive)
 remap(d::Keyed, ids) = Keyed(d.fold, remap(d.operand, ids), d.iteration, map_elements(e -> remap(e, ids), d.key),
-    d.into === nothing ? nothing : remap(d.into, ids))
+    d.into === nothing ? nothing : remap(d.into, ids), d.guard === nothing ? nothing : remap(d.guard, ids))
 remap(d::Union{Input, ConstantArray}, ids) = d
 remap(d::Crossed, ids) = Crossed(remap(d.operand, ids))
 remap(d::OneOf, ids) = OneOf(d.site, d.law, Read[remap(o, ids) for o in d.forms])

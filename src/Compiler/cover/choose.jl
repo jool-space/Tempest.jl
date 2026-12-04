@@ -296,22 +296,23 @@ struct GroupIdentity
     reductions::Vector{Int}
     outputs::Vector{Int}
     terms::Vector{Any}
+    guards::Vector{Any}
     stored::Vector{Bool}
 end
 
 Base.:(==)(a::GroupIdentity, b::GroupIdentity) =
     a.kind == b.kind && a.domain == b.domain && a.reductions == b.reductions && a.outputs == b.outputs && a.terms == b.terms &&
-    a.stored == b.stored
+    a.guards == b.guards && a.stored == b.stored
 Base.hash(i::GroupIdentity, h::UInt) =
-    hash(i.stored, hash(i.terms, hash(i.outputs, hash(i.reductions, hash(i.domain, hash(i.kind, h))))))
+    hash(i.stored, hash(i.guards, hash(i.terms, hash(i.outputs, hash(i.reductions, hash(i.domain, hash(i.kind, h)))))))
 
 group_identity(p::Plan, g::Group) = GroupIdentity(kind_name(g.kind), g.domain, copy(g.reductions), copy(g.outputs),
-    Any[get(g.terms, m, nothing) for m in members(g)], Bool[p.stored[m] for m in members(g)])
+    Any[get(g.terms, m, nothing) for m in members(g)], Any[get(g.guards, m, nothing) for m in members(g)], Bool[p.stored[m] for m in members(g)])
 
 # A fold in a group's key: its fold and axes, and a scan's direction.
 fold_key(d::Reduction) = string(fold_name(d.fold), d.reduced)
 fold_key(d::Scan) = string(fold_name(d.fold), d.axes, d.reverse ? " reversed" : "", d.exclusive ? " exclusive" : "")
-fold_key(d::Keyed) = string(fold_name(d.fold), " by key ", d.key)
+fold_key(d::Keyed) = string(d.guard === nothing ? "" : "masked ", fold_name(d.fold), " by key ", d.key)
 
 # A group as the plan numbers its values: its members in order, each with
 # its term.
@@ -321,7 +322,8 @@ function numbered_text(p::Plan, g::Group)
     for m in members(g)
         v = p.graph.values[m]
         what = m in g.reductions ? fold_key(v.definition) : "value"
-        print(io, "; %", m, " ", what, " ", v.eltype, v.dims, p.stored[m] ? " stored" : "", " = ", g.terms[m])
+        when = haskey(g.guards, m) ? string(" when ", g.guards[m]) : ""
+        print(io, "; %", m, " ", what, " ", v.eltype, v.dims, p.stored[m] ? " stored" : "", " = ", g.terms[m], when)
     end
     String(take!(io))
 end

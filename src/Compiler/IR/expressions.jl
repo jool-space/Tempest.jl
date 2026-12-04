@@ -4,7 +4,7 @@
 # built from tuples, so `==` and `hash` are structural.
 
 public Affine, Var, Div, Mod, Indirect, Domain, affine_range, coefficient, is_affine, var,
-    indirect_values, substitute, substituted, fdiv, fmod, revalued
+    indirect_values, substitute, substituted, fdiv, fmod, revalued, same_address
 
 abstract type Atom end
 
@@ -360,3 +360,28 @@ Base.show(io::IO, a::Var) = print(io, "i", a.n)
 Base.show(io::IO, a::Div) = print(io, "(", a.e, ") ÷ ", a.d)
 Base.show(io::IO, a::Mod) = print(io, "(", a.e, ") mod ", a.d)
 Base.show(io::IO, a::Indirect) = print(io, "%", a.value, "[", join(map(string, a.index), ", "), "]")
+
+"""
+    same_address(a, b) -> Bool
+
+Whether two index expressions (or index tuples) name the same runtime position.
+Unlike structural `==`, ignores the conservative static bounds `lo` and `hi` on
+`Indirect` atoms: those bounds come from the indexing context where each gather
+was formed (for example `(1, extent)` when directly indexing an axis versus
+`INDEX_RANGE` inside an arithmetic formula that simplified to the same gather)
+and do not affect the integer read at runtime.
+"""
+function same_address(a::Affine, b::Affine)
+    a == b && return true
+    a.constant == b.constant && length(a.terms) == length(b.terms) || return false
+    all(k -> a.terms[k].second == b.terms[k].second && same_atom(a.terms[k].first, b.terms[k].first), eachindex(a.terms))
+end
+
+same_address(a::Tuple{Vararg{Affine}}, b::Tuple{Vararg{Affine}}) =
+    length(a) == length(b) && all(k -> same_address(a[k], b[k]), eachindex(a))
+
+same_atom(a::Var, b::Var) = a == b
+same_atom(a::Div, b::Div) = a.d == b.d && same_address(a.e, b.e)
+same_atom(a::Mod, b::Mod) = a.d == b.d && same_address(a.e, b.e)
+same_atom(a::Indirect, b::Indirect) = a.value == b.value && same_address(a.index, b.index)
+same_atom(::Atom, ::Atom) = false

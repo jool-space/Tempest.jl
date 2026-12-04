@@ -88,3 +88,168 @@ end
     @test args[1] == ref_args[1]
     @test args[2] == ref_args[2]
 end
+
+@testset "masked writes via Keyed guard" begin
+    # Helper matching Vallmo's respelled write_kv! (pre-loop gather at written slots).
+    function masked_kv_write!(cache, x, positions; ring::Bool = true)
+        Dh, Hkv, L, B = size(cache)
+        nT = size(x, 3)
+        P = eltype(positions)
+        slot_of(p) = ring ? (mod.(p .- one(P), P(L)) .+ one(P)) : p
+        offset = 0:L:((B - 1) * L)
+        if nT == 1
+            p_last = vec(positions)
+            has_valid = p_last .> 0
+            slot_last = ifelse.(has_valid, slot_of(p_last), one(P))
+            lin = slot_last .+ offset
+            fb = reshape(reshape(cache, Dh, Hkv, L * B)[:, :, lin], Dh, Hkv, 1, B)
+            vals = ifelse.(reshape(has_valid, 1, 1, 1, B), x, fb)
+            for b in axes(positions, 2)
+                cache[:, :, slot_last[b:b], b:b] = vals[:, :, :, b:b]
+            end
+            return cache
+        end
+        n_valid = vec(sum(positions .> 0; dims = 1))
+        t_last = max.(n_valid, 1)
+        has_valid = n_valid .> 0
+        p_last = vec(positions)[t_last .+ (0:B-1) .* nT]
+        slot_last = ifelse.(has_valid, slot_of(p_last), one(P))
+        s = Dh * Hkv
+        lin_x = reshape(1:s, Dh, Hkv, 1, 1) .+ reshape((t_last .- 1) .* s .+ (0:B-1) .* (s * nT), 1, 1, 1, B)
+        x_last = reshape(vec(x)[vec(lin_x)], Dh, Hkv, 1, B)
+        keep = ring ? ((positions .> 0) .& (positions .> reshape(p_last .- P(L), 1, B))) : (positions .> 0)
+        slots = ifelse.(keep, slot_of(positions), reshape(slot_last, 1, B))
+        x_new = ifelse.(reshape(keep, 1, 1, nT, B), x, x_last)
+        lin = vec(slots .+ reshape(offset, 1, B))
+        fb = reshape(reshape(cache, Dh, Hkv, L * B)[:, :, lin], Dh, Hkv, nT, B)
+        vals = ifelse.(reshape(has_valid, 1, 1, 1, B), x_new, fb)
+        for b in axes(positions, 2)
+            cache[:, :, slots[:, b], b:b] = vals[:, :, :, b:b]
+        end
+        cache
+    end
+
+    # Address equality ignores conservative Indirect bounds (lo, hi) but compares value & index.
+    a1 = C.IR.Affine(-1, (C.IR.Indirect(8, (), 1, 16) => 1,))
+    a2 = C.IR.Affine(-1, (C.IR.Indirect(8, (), -2147483647, 2147483647) => 1,))
+    a3 = C.IR.Affine(-1, (C.IR.Indirect(9, (), 1, 16) => 1,))
+    @test a1 != a2
+    @test C.IR.same_address(a1, a2)
+    @test !C.IR.same_address(a1, a3)
+
+    # Recognition, in-place donation, explain output, and bit-for-bit parity with Eager
+    # across (T, B), ring/non-ring, and idle sequences starting from non-empty state.
+    for ring in (true, false), (nT, B) in ((1, 1), (1, 4), (4, 1), (4, 4))
+        L = ring ? 8 : 16
+        K0 = Float32.(data(3, 2, L, B; scale = 1.0))
+        x = Float32.(data(3, 2, nT, B; scale = 0.5)) .+ 10.0f0
+        pos = zeros(Int32, nT, B)
+        for b in 1:B
+            if B > 1 && b == 2
+                # Idle sequence: all zeros; must leave cache[:, :, :, 2] bit-identical.
+                continue
+            end
+            nv = b == 1 ? nT : max(1, nT - 1)
+            pos[1:nv, b] .= Int32.(ring ? (6 .+ (0:nv-1)) : (3 .+ (0:nv-1)))
+        end
+        f(K, x, p) = masked_kv_write!(K, x, p; ring)
+        prog = trace(f, copy(K0), x, pos)
+        g = C.lower(prog)
+        ks = [v.definition for v in g.values if v.definition isa C.Keyed]
+        @test length(ks) == 1 && ks[1].guard !== nothing
+        @test occursin(" when ", sprint(show, MIME("text/plain"), g))
+
+        ex = prepare(prog, copy(K0), x, pos; target = T.CPUTarget())
+        @test length(ex.storage.donated) == 1 && isempty(ex.storage.staged) && length(ex.storage.overwrites) == 1
+        explained = sprint(explain, ex)
+        @test occursin("masked overwrite by key", explained)
+        @test occursin(" when ", explained)
+
+        got = outputs(execute!(ex))
+        ref = f(copy(K0), x, pos)
+        @test got == ref
+        B > 1 && @test got[:, :, :, 2] == K0[:, :, :, 2]
+        # IndexGraph interpreter also respects Keyed.guard.
+        @test all(==(ref), C.interpret(g, copy(K0), x, pos))
+    end
+
+    # Swapped ifelse branch `ifelse(c, cache[key], x)` negates guard and donates in place.
+    function swapped_write!(cache, x, idx, keep_old)
+        cache[:, idx] = ifelse.(reshape(keep_old, 1, :), cache[:, idx], x)
+        cache
+    end
+    C0 = Float32.(data(4, 12))
+    xs = Float32.(data(4, 3; scale = 0.7)) .+ 5.0f0
+    idx = Int32[2, 5, 9]
+    keep_old = Bool[true, false, true]
+    ex_sw = prepare(trace(swapped_write!, copy(C0), xs, idx, keep_old), copy(C0), xs, idx, keep_old;
+        target = T.CPUTarget())
+    @test length(ex_sw.storage.donated) == 1 && isempty(ex_sw.storage.staged)
+    @test outputs(execute!(ex_sw)) == swapped_write!(copy(C0), xs, idx, keep_old)
+
+    # Recomputed (unstored) guard `x .> 0` is recognized, inlined, and donated in place.
+    function positive_write!(cache, x, idx)
+        cache[:, idx] = ifelse.(x .> 0.0f0, x, cache[:, idx])
+        cache
+    end
+    xs_signed = Float32[-1.0 2.0 -3.0; 4.0 -5.0 6.0; -7.0 8.0 9.0; 10.0 11.0 -12.0]
+    ex_pos = prepare(trace(positive_write!, copy(C0), xs_signed, idx), copy(C0), xs_signed, idx;
+        target = T.CPUTarget())
+    @test length(ex_pos.storage.donated) == 1 && isempty(ex_pos.storage.staged)
+    @test outputs(execute!(ex_pos)) == positive_write!(copy(C0), xs_signed, idx)
+
+    # Slot-1 read-back (not at written key) and RMW (`cache[idx] .+ 1`) are NOT recognized
+    # as masked writes and stay staged.
+    function slot1_write!(cache, x, idx, c)
+        cache[:, idx] = ifelse.(reshape(c, 1, :), x, cache[:, 1:1])
+        cache
+    end
+    function rmw_write!(cache, idx)
+        cache[:, idx] = cache[:, idx] .+ 1.0f0
+        cache
+    end
+    g_s1 = C.lower(trace(slot1_write!, copy(C0), xs, idx, Bool[true, false, true]))
+    @test all(v -> !(v.definition isa C.Keyed) || v.definition.guard === nothing, g_s1.values)
+    g_rmw = C.lower(trace(rmw_write!, copy(C0), Int32[2, 2, 5]))
+    @test all(v -> !(v.definition isa C.Keyed) || v.definition.guard === nothing, g_rmw.values)
+    ex_rmw = prepare(trace(rmw_write!, copy(C0), Int32[2, 2, 5]), copy(C0), Int32[2, 2, 5];
+        target = T.CPUTarget())
+    @test isempty(ex_rmw.storage.donated) && length(ex_rmw.storage.staged) == 1
+    @test outputs(execute!(ex_rmw)) == rmw_write!(copy(C0), Int32[2, 2, 5])
+
+    # AD through a masked write: unique keys and uniform-c repeated keys (idle + padded).
+    function masked_loss(K, x, idx, c, w)
+        K2 = copy(K)
+        K2[:, idx] = ifelse.(reshape(c, 1, :), x, K2[:, idx])
+        sum(K2 .* w)
+    end
+    K_ad = Float64.(data(4, 10))
+    x_ad = Float64.(data(4, 3; scale = 0.5))
+    w_ad = Float64.(data(4, 10; scale = 0.8))
+    c_ad = Bool[true, false, true]
+    idx_ad = Int32[2, 5, 8]
+    l_ad, (gK, gx) = compile((K, x) -> Tempest.withgradient((a, b) -> masked_loss(a, b, idx_ad, c_ad, w_ad), K, x), K_ad, x_ad)(K_ad, x_ad)
+    @test l_ad ≈ masked_loss(K_ad, x_ad, idx_ad, c_ad, w_ad) rtol = 1e-12
+    expected_gK = copy(w_ad)
+    expected_gK[:, [2, 8]] .= 0.0
+    expected_gx = hcat(w_ad[:, 2], zeros(4), w_ad[:, 8])
+    @test gK ≈ expected_gK rtol = 1e-12
+    @test gx ≈ expected_gx rtol = 1e-12
+
+    # Uniform-c repeated keys (B = 2, T = 4: seq 1 padded at tail, seq 2 idle).
+    K_kv = Float64.(data(2, 2, 8, 2))
+    x_kv = Float64.(data(2, 2, 4, 2; scale = 0.4))
+    w_kv = Float64.(data(2, 2, 8, 2; scale = 0.7))
+    pos_kv = Int32[3 0; 4 0; 0 0; 0 0]
+    kv_loss(K, x) = (K2 = copy(K); masked_kv_write!(K2, x, pos_kv; ring = true); sum(K2 .* w_kv))
+    l_kv, (gK_kv, gx_kv) = compile((K, x) -> Tempest.withgradient(kv_loss, K, x), K_kv, x_kv)(K_kv, x_kv)
+    @test l_kv ≈ kv_loss(K_kv, x_kv) rtol = 1e-12
+    dK = Float64.(data(2, 2, 8, 2; scale = 0.3))
+    dx = Float64.(data(2, 2, 4, 2; scale = 0.3))
+    ε = 1e-6
+    @test sum(gK_kv .* dK) ≈ (kv_loss(K_kv .+ ε .* dK, x_kv) - kv_loss(K_kv .- ε .* dK, x_kv)) / (2ε) rtol = 1e-6
+    @test sum(gx_kv .* dx) ≈ (kv_loss(K_kv, x_kv .+ ε .* dx) - kv_loss(K_kv, x_kv .- ε .* dx)) / (2ε) rtol = 1e-6
+    # Idle sequence (b = 2) passes full gradient through cache and zero through x.
+    @test gK_kv[:, :, :, 2] ≈ w_kv[:, :, :, 2] rtol = 1e-12
+    @test gx_kv[:, :, :, 2] == zeros(2, 2, 4)
+end

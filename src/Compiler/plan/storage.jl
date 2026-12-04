@@ -388,8 +388,9 @@ function overwritable(graph, g::Group, r)
     o isa Read && isempty(gathered_values(o)) || return nothing
     b = o.value
     graph.values[b].eltype == val.eltype && reads_storage(graph.values[b], o.index, val.dims) || return nothing
-    others = Group(g.kind, g.domain, filter(!=(r), g.reductions), g.outputs, g.terms, g.phase)
-    b in group_reads(graph, others) || b in stored_reads(g.terms[r]) || b in key_reads(graph, r) ? nothing : b
+    others = Group(g.kind, g.domain, filter(!=(r), g.reductions), g.outputs, g.terms, g.phase, g.guards)
+    b in group_reads(graph, others) || b in stored_reads(g.terms[r]) ||
+        (haskey(g.guards, r) && b in stored_reads(g.guards[r])) || b in key_reads(graph, r) ? nothing : b
 end
 
 """

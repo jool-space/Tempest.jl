@@ -163,12 +163,13 @@ struct Group
     outputs::Vector{Int}
     terms::Dict{Int, Term}
     phase::Dict{Int, Int}
+    guards::Dict{Int, Term}
     # Compiled once, whatever the rank of the domain.
-    Group(@nospecialize(kind), @nospecialize(domain), reductions, outputs, terms, phase) =
-        new(kind, int_tuple(domain), reductions, outputs, terms, phase)
+    Group(@nospecialize(kind), @nospecialize(domain), reductions, outputs, terms, phase, guards = Dict{Int, Term}()) =
+        new(kind, int_tuple(domain), reductions, outputs, terms, phase, guards)
 end
 
-Group(@nospecialize(kind), @nospecialize(domain)) = Group(kind, domain, Int[], Int[], Dict{Int, Term}(), Dict{Int, Int}())
+Group(@nospecialize(kind), @nospecialize(domain)) = Group(kind, domain, Int[], Int[], Dict{Int, Term}(), Dict{Int, Int}(), Dict{Int, Term}())
 
 members(g::Group) = [g.reductions; g.outputs]
 
@@ -342,6 +343,7 @@ function direct_reads(graph, g::Group)
     for v in members(g)
         if haskey(g.terms, v)
             union!(reads, stored_reads(g.terms[v]), keyed_reads(graph, v))
+            haskey(g.guards, v) && union!(reads, stored_reads(g.guards[v]))
         else
             for o in operands(graph.values[v].definition)
                 union!(reads, read_values(o))

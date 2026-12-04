@@ -432,7 +432,7 @@ const STEPPED_STEPS = (64, 128, 256, 512, 1024)
 
 # Whether each fold the group recomputes reaches none of its axes.
 recomputed_apart(g::GroupView) = all(m -> all(t -> !(t isa Recomputed) || !any(k -> mentions(t, k), eachindex(g.domain)),
-    subterms((g.terms[m],))), members(g))
+    subterms(member_terms(g, m))), members(g))
 
 # A sweep's variants, in two stages as a product's tiles are, which reach
 # each projection's best within 1.4% of the 28 tiles the generator expresses.
@@ -485,7 +485,7 @@ function expressible_over(c::Context)
         val.eltype <: TILE_TYPES || return false
         m in g.reductions && !tile_fold(val.fold, term_eltype(g.terms[m], g)) && return false
         m in g.outputs && val.dims == g.domain && return false
-        collect_expressible!(applies, c, (g.terms[m],), true, true) || return false
+        collect_expressible!(applies, c, member_terms(g, m), true, true) || return false
     end
     storable(c) && all_lowered(applies, g)
 end

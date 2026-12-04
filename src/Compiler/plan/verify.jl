@@ -249,7 +249,8 @@ function verify_terms(p::Plan)
         for m in members(g)
             haskey(g.terms, m) || invalid(4, value_name(p, m), " has no term in ", kernel_name(p, k))
             t = g.terms[m]
-            for x in subterms((t,); nested = true)
+            roots = haskey(g.guards, m) ? (t, g.guards[m]) : (t,)
+            for x in subterms(roots; nested = true)
                 if x isa Load
                     length(x.index) == length(graph.values[x.value].dims) ||
                         invalid(4, "the term of ", value_name(p, m), " in ", kernel_name(p, k), " loads ", value_name(p, x.value), " at ", length(x.index), " indices")

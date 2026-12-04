@@ -11,7 +11,10 @@ and its reference kernels.
 function group_view(p::Plan, g::Group)
     graph = p.graph
     ms = members(g)
-    roots = [g.terms[m] for m in ms if haskey(g.terms, m)]
+    roots = Term[g.terms[m] for m in ms if haskey(g.terms, m)]
+    for (_, gt) in g.guards
+        push!(roots, gt)
+    end
     direct = direct_reads(graph, g)
     reads = copy(direct)
     seen = Set{Int}(ms)
@@ -29,7 +32,7 @@ function group_view(p::Plan, g::Group)
     for v in seen
         mask = masked(graph, v)
         obs = observed(graph, v)
-        values[v] = value_view(p, v, mask, obs)
+        values[v] = value_view(p, v, mask, obs, get(g.guards, v, nothing))
         if mask !== nothing || obs !== nothing
             empty!(mreads)
             mask_reads_from!(mreads, graph, mask, obs)
@@ -60,12 +63,12 @@ what a package's precompile workload claims.
 group_views(p::Plan, groups = eachindex(p.groups)) = [group_view(p, p.groups[k]) for k in groups]
 group_views(ex::Executable) = group_views(ex.plan)
 
-function value_view(p::Plan, v, mask = masked(p.graph, v), obs = observed(p.graph, v))
+function value_view(p::Plan, v, mask = masked(p.graph, v), obs = observed(p.graph, v), guard = nothing)
     val = p.graph.values[v]
     d = val.definition
     fold, reduced = d isa Union{Reduction, Keyed} ? (d.fold, folded_axes(d)) : d isa Scan ? (d.fold, ()) : (nothing, ())
     scan = d isa Scan ? (; d.reverse, d.exclusive) : nothing
     into = d isa Keyed && d.into !== nothing ? stored_term(d.into) : nothing
     carried = d isa Carried ? (; d.axis, from = stored_term(d.from), d.reverse) : nothing
-    ValueView(val.eltype, val.dims, val.scalar, p.stored[v], fold, reduced, d isa Keyed, into, scan, mask, obs, carried)
+    ValueView(val.eltype, val.dims, val.scalar, p.stored[v], fold, reduced, d isa Keyed, into, guard, scan, mask, obs, carried)
 end

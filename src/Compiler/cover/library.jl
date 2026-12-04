@@ -227,7 +227,8 @@ end
 # Values computed alike: of one type, stored or not alike, and folds of one
 # kind, the numbers their observes compute with aside unless `exact`.
 same_kind(u::Unifier, x, y) = x.eltype === y.eltype && x.stored == y.stored && x.scalar == y.scalar &&
-    same_fold(x.fold, y.fold, u.exact) && x.keyed == y.keyed && x.into === nothing && y.into === nothing && x.scan == y.scan
+    same_fold(x.fold, y.fold, u.exact) && x.keyed == y.keyed && x.into === nothing && y.into === nothing &&
+    x.guard === nothing && y.guard === nothing && x.scan == y.scan
 
 # Folds alike, the numbers their observes compute with aside unless `exact`,
 # as a literal is: a mean's divisor moves into its fold's observe.

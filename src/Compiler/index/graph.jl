@@ -97,8 +97,10 @@ the iteration, one per axis of the value. The elements a position takes
 combine in any order, as a fold's do, after `into`, an operand over the
 value's own domain, where it is given: the contents a write starts from. A
 position no element reaches holds `into` there, or the fold's initial state.
-The value holds the states, in the accumulator of the operand's elements: the
-fold's state is one number, observed as itself.
+Where `guard` is given, a Bool operand over `iteration`, elements where it is
+false are not combined (leaving the position untouched when no other element
+lands there). The value holds the states, in the accumulator of the operand's
+elements: the fold's state is one number, observed as itself.
 """
 struct Keyed <: Definition
     fold::Fold
@@ -106,11 +108,13 @@ struct Keyed <: Definition
     iteration::Tuple{Vararg{Int}}
     key::Tuple{Vararg{Affine}}
     into::Union{Nothing, Operand}
-    Keyed(fold, @nospecialize(operand), @nospecialize(iteration), @nospecialize(key), @nospecialize(into)) =
-        new(fold, operand, int_tuple(iteration), key::Tuple{Vararg{Affine}}, into)
+    guard::Union{Nothing, Operand}
+    Keyed(fold, @nospecialize(operand), @nospecialize(iteration), @nospecialize(key), @nospecialize(into), @nospecialize(guard)) =
+        new(fold, operand, int_tuple(iteration), key::Tuple{Vararg{Affine}}, into, guard)
 end
 
-Keyed(fold, operand, iteration, key) = Keyed(fold, operand, iteration, key, nothing)
+Keyed(fold, operand, iteration, key) = Keyed(fold, operand, iteration, key, nothing, nothing)
+Keyed(fold, operand, iteration, key, into) = Keyed(fold, operand, iteration, key, into, nothing)
 
 """
 The state of a recurrence along `axis` of the value's domain: at the axis's
@@ -273,14 +277,15 @@ operands(d::Union{Reduction, Scan, Crossed}) = Operand[d.operand]
 operands(d::Carried) = Operand[d.init]
 operands(d::OneOf) = Operand[d.forms...]
 operands(::Unchosen) = Operand[]
-# A fold by key reads its key's positions, as a gather reads its indices, and
-# the contents it starts from.
+# A fold by key reads its key's positions, as a gather reads its indices, the
+# contents it starts from, and its guard where it has one.
 function operands(d::Keyed)
     out = Operand[d.operand]
     for e in d.key
         isempty(indirect_values(e)) || push!(out, IndexOperand{Int}(e))
     end
     d.into === nothing || push!(out, d.into)
+    d.guard === nothing || push!(out, d.guard)
     out
 end
 
@@ -293,8 +298,8 @@ function reads(d::Definition)
 end
 
 # The domain each operand of value `v` is read over, as `operands` lists them:
-# a fold's operand, and a fold by key's with its key's positions, over the
-# iteration, and every other over the value's own domain.
+# a fold's operand, and a fold by key's with its key's positions and guard, over
+# the iteration, and every other over the value's own domain.
 operand_domains(v::Value) = operand_domains(v.definition, v)
 operand_domains(d::Definition, v::Value) = Domain[domain(v) for _ in operands(d)]
 operand_domains(d::Reduction, v::Value) = Domain[Domain(d.iteration)]
@@ -305,6 +310,7 @@ function operand_domains(d::Keyed, v::Value)
         isempty(indirect_values(e)) || push!(out, over)
     end
     d.into === nothing || push!(out, domain(v))
+    d.guard === nothing || push!(out, over)
     out
 end
 
@@ -356,7 +362,8 @@ describe(d::Carried) = string("carried along ", d.axis, " from ", sprint(show_op
 describe(d::OneOf) = string("one of ", join((sprint(show_operand, o) for o in d.forms), ", "), " by ", d.law, " at site ", d.site)
 describe(::Unchosen) = "a site's value the forms chosen leave unread"
 describe(d::Keyed) = "reduce($(fold_name(d.fold)) by key [$(join(map(string, d.key), ", "))] of $(d.iteration)" *
-    (d.into === nothing ? ")" : string(" into ", sprint(show_operand, d.into), ")"))
+    (d.into === nothing ? "" : string(" into ", sprint(show_operand, d.into))) *
+    (d.guard === nothing ? "" : string(" when ", sprint(show_operand, d.guard))) * ")"
 
 show_operand(io, o::Read) = print(io, "%", o.value, "[", join(map(string, o.index), ", "), "]")
 show_operand(io, o::Literal) = print(io, repr(o.value))

@@ -62,7 +62,7 @@ end
 # the contents it starts from over them; its iteration is narrowed where it is
 # formed.
 narrow(d::Keyed, @nospecialize(dims)) = Keyed(d.fold, d.operand, d.iteration, map_elements(k -> d.key[k], wide_axes(dims)),
-    d.into === nothing ? nothing : narrow(d.into, narrowing(dims, wide_axes(dims))))
+    d.into === nothing ? nothing : narrow(d.into, narrowing(dims, wide_axes(dims))), d.guard)
 
 # A scan ranges over its node's wide axes, as a map does; along an axis of
 # extent one, each position is its own prefix.
@@ -531,11 +531,46 @@ function scattered!(value!, op::Scatter, inputs, input_dims, n, values)
     value!(Pointwise(Cast{n.eltype}(), (operand(sums, n.dims, Domain(n.dims)),)), n)
 end
 
+# A write of `ifelse(c, x, into[key])` (or the swapped branch) reads back the
+# contents it starts from at its own key only to leave that position unchanged
+# when `c` fails. Under `Keyed`'s any-order combine, dropping the read-back
+# elements is an allowed outcome (leaving `into` where all elements at a key
+# fail, or picking among the writing elements where any holds), and removes the
+# read-back from the fold's operand so the write can run in place as a guarded
+# scatter.
+function masked_write(value!, values, elements, iteration, key, into)
+    into isa Read && elements isa Read || return (elements, nothing)
+    def = values[elements.value].definition
+    def isa Pointwise && def.f === ifelse && length(def.operands) == 3 || return (elements, nothing)
+    d = Domain(iteration)
+    into_at_key = substituted(into.index, key, d)
+    through(o::Read) = Read(o.value, substituted(o.index, elements.index, d))
+    through(o::IndexOperand{T}) where {T} = IndexOperand{T}(substitute(o.expr, elements.index, d))
+    through(o::Literal) = o
+    reads_into_at_key(o) = o isa Read && o.value == into.value && same_address(o.index, into_at_key)
+    cond, yes, no = through(def.operands[1]), through(def.operands[2]), through(def.operands[3])
+    eltype_of(values, cond) === Bool || return (elements, nothing)
+    if reads_into_at_key(no)
+        return cond == Literal(true) ? (yes, nothing) : (yes, cond)
+    elseif reads_into_at_key(yes)
+        if cond == Literal(false)
+            return (no, nothing)
+        elseif cond == Literal(true)
+            return (no, Literal(false))
+        end
+        neg = value!(Pointwise(!, (cond,)), iteration, Bool)
+        return (no, Read(neg.value, neg.index))
+    end
+    (elements, nothing)
+end
+
 # A write by index arrays places each element at the position the selection
 # reads, over the contents written: an overwrite by key into them.
 function written!(value!, op::Update, inputs, input_dims, n, values)
     elements, iteration, key = keyed_elements(op.indices, 2, inputs, input_dims, n, values)
-    value!(Keyed(Overwrite(), elements, iteration, key, operand(inputs[1], n.dims, Domain(n.dims))), n)
+    into = operand(inputs[1], n.dims, Domain(n.dims))
+    elements, guard = masked_write(value!, values, elements, iteration, key, into)
+    value!(Keyed(Overwrite(), elements, iteration, key, into, guard), n)
 end
 
 # A product is a sum fold of a pointwise product: over the domain of the

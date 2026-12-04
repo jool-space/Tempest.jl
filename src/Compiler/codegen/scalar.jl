@@ -510,11 +510,13 @@ function keyed_kernels(graph, g::Group, slots, r, held)
     end
     states = ScalarKernel(slots, storage_length(val), start)
     t = stored_statistics(g.terms[r], graph, g)
+    gt = haskey(g.guards, r) ? stored_statistics(g.guards[r], graph, g) : nothing
     body = Expr(:block)
     delinearize_expr(body.args, :lin, 1:length(D), D, vars)
-    names = emit_terms!(body.args, [t], c)
+    names = emit_terms!(body.args, gt === nothing ? [t] : [t, gt], c)
     at = affine_expr(address(val, placement(graph, g, r), c.domain), c)
-    push!(body.args, :($accumulate!($fold, $(buffer(c, r)), $at + 1, convert($(val.eltype), $(names[t])))))
+    combine = :($accumulate!($fold, $(buffer(c, r)), $at + 1, convert($(val.eltype), $(names[t]))))
+    push!(body.args, gt === nothing ? combine : :(if $(names[gt]); $combine; end))
     elements = ScalarKernel(slots, prod(D; init = 1), body)
     held ? [elements] : [states, elements]
 end
