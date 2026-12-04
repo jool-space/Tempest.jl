@@ -349,7 +349,7 @@ end
 # which only widen what the extreme bounds.
 function lanes_extreme(c::Context, a::Indirect, least, axes, counts, key)
     k = TileKernel(least ? "least of a mask's integer" : "greatest of a mask's integer", (prod(counts),))
-    c = Context(c.g, c.s)
+    c = Context(c.g, c.s; approx = c.approx)
     indices = Vector{Any}(fill(:(Int32(1)), length(c.s.tiling)))
     indices[axes] = linear_indices!(k.body, counts, :tile_)
     names, t = Dict{Term, Any}(), Load(a.value, a.index)

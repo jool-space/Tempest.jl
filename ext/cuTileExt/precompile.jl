@@ -92,9 +92,10 @@ if !isdefined(PrecompileTools, :workload_enabled) || PrecompileTools.workload_en
                 explain(devnull, ex)
                 # Again, replaying the decisions the first kept.
                 Tempest.Compiler.prepare(program, args...; target, build = false)
+                approx = Tempest.Compiler.permits_rewrites(target)
                 for g in Tempest.Compiler.group_views(ex), claim in claims(cuTileGenerator(), target, g)
                     workspaces = Dict{Any, Workspace}()
-                    for k in schedule_kernels(Context(g, claim.schedule), workspaces)
+                    for k in schedule_kernels(Context(g, claim.schedule; approx), workspaces)
                         arrays = unbacked_arguments(g, k, workspaces)
                         src = Tempest.Compiler.GeneratedSource(source(k))
                         Tempest.Compiler.content_key("cuTile kernel", src, Tuple{map(Core.Typeof, arrays)...}, nothing, nothing, alias_groups(arrays), WORKLOAD_ARCH, v"1.0", v"1.0", ENTRY; checked = true)
@@ -108,7 +109,7 @@ if !isdefined(PrecompileTools, :workload_enabled) || PrecompileTools.workload_en
                     d !== nothing && d.choice.implementation isa cuTileGenerator || continue
                     workspaces = Dict{Any, Workspace}()
                     s = d.choice.claim.schedule
-                    for k in schedule_kernels(Context(g, s), workspaces)
+                    for k in schedule_kernels(Context(g, s; approx), workspaces)
                         arrays = unbacked_arguments(g, k, workspaces)
                         f = Tempest.Compiler.generated(source(k), Workload)
                         occupancy, workers = kernel_hints(k, s)

@@ -197,8 +197,9 @@ struct Context
     g::GroupView
     s::TileSchedule
     held::Dict{Int, Tuple{Symbol, Vector{Int}, Tuple}}
+    approx::Bool
 end
-Context(g, s) = Context(g, s, Dict{Int, Tuple{Symbol, Vector{Int}, Tuple}}())
+Context(g, s; approx::Bool = false) = Context(g, s, Dict{Int, Tuple{Symbol, Vector{Int}, Tuple}}(), approx)
 
 tile(c::Context) = tiles(c.s)
 groups(c::Context) = groups(c.s)
@@ -426,6 +427,23 @@ as_typed(x) = x
 Base.@nospecializeinfer apply_tiles(t::Apply, @nospecialize(args)) =
     t.f isa Cast ? converted_tile(t.eltype, only(args)) : over_tiles(t.f, args)
 
+# Float32 tile division lowers to `cuda_tile.divf`, whose `rounding<approx>`
+# modifier (Tile IR admits it on f32 alone) emits `div.approx.f32` (within 2
+# ulp) instead of IEEE division's range-checking slow path on zeros and
+# subnormals. Emitted only when the target permits rounding changes (`c.approx`).
+approx_div(c::Context, t::Apply) =
+    c.approx && t.eltype === Float32 && (t.f === (/) || t.f === (\) || t.f === inv)
+
+Base.@nospecializeinfer function emit_binding!(statements, name::Symbol, @nospecialize(expr), approx::Bool)
+    if approx
+        push!(statements, :($(ct.Intrinsics.fpmode_begin)($(ct.Rounding.Approx), nothing)))
+        push!(statements, :($name = $expr))
+        push!(statements, :($(ct.Intrinsics.fpmode_end)()))
+    else
+        push!(statements, :($name = $expr))
+    end
+end
+
 # Statements for `roots`, each subterm once, at the tile of block indices
 # `indices` (one per tile axis). `names` maps terms already in scope (loads
 # hoisted out of a loop, reductions) to their symbols.
@@ -458,7 +476,8 @@ Base.@nospecializeinfer function emit_tiles!(k::TileKernel, statements, c::Conte
         else
             error("no tile lowering for $(typeof(t))")
         end
-        push!(statements, :($name = $expr))
+        approx = t isa Apply && approx_div(c, t)
+        emit_binding!(statements, name, expr, approx)
         names[t] = name
         planar || continue
         P = plane(c, t)
@@ -469,7 +488,7 @@ Base.@nospecializeinfer function emit_tiles!(k::TileKernel, statements, c::Conte
         end
         matrix[] === nothing && continue
         m = gensym(:m)
-        push!(statements, :($m = $(matrix[])))
+        emit_binding!(statements, m, matrix[], approx)
         names[matrix_key(c, t)] = m
     end
     names
@@ -1078,7 +1097,7 @@ function fold_context(c::Context, t::Recomputed; lanes = INNER_TILE, chosen = la
     inner = [TileAxis([base + j], e, min(nextpow(2, e), lanes), true) for (j, e) in enumerate(t.extents)]
     s = c.s
     e = Context(GroupView(c.g.kind, (c.g.domain..., t.extents...), c.g.values),
-        TileSchedule(s.sketch, [s.tiling; inner], s.splits, s.occupancy, s.swizzle, s.precision), c.held)
+        TileSchedule(s.sketch, [s.tiling; inner], s.splits, s.occupancy, s.swizzle, s.precision), c.held, c.approx)
     chosen && return e
     f = c.g.values[t.value].fold
     if bilinear_over(e, f, t.body, length(s.tiling) + 1) !== nothing

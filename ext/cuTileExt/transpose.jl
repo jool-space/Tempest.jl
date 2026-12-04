@@ -58,7 +58,7 @@ function exchanged(c::Context, folds, σ, km, d)
         placement[r] = map(e -> IR.substitute(e, σ, d), g.placement[r])
         values[r] = ValueView(v.eltype, v.dims, v.scalar, v.stored, v.fold, (km,), v.keyed, v.into, v.scan, v.masked, v.observed, v.carried)
     end
-    Context(GroupView(g.kind, g.domain, g.reductions, g.outputs, terms, g.phase, g.primary_axes, values, placement, g.bytes, g.reference), c.s, c.held)
+    Context(GroupView(g.kind, g.domain, g.reductions, g.outputs, terms, g.phase, g.primary_axes, values, placement, g.bytes, g.reference), c.s, c.held, c.approx)
 end
 
 # The folds to exchange, by their terms exchanged: those of the smaller of two
