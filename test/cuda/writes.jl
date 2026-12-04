@@ -134,6 +134,39 @@ const WRITES_EXT = Base.get_extension(Tempest, :cuTileExt)
         expected_gx = hcat(w_h[:, 2], zeros(Float32, 16), w_h[:, 9], zeros(Float32, 16))
         @test Array(gK) ≈ expected_gK rtol = 1e-5
         @test Array(gx) ≈ expected_gx rtol = 1e-5
+
+        # Repeated keys on CUDA: mixed guards with at most one active writer per
+        # key, and repeated keys whose active elements are equal (e.g. a padded
+        # tail repeating the last valid token). Distinct active values colliding
+        # at one key are not tested here because `ct.scatter` has no thread
+        # ordering across colliding writes (tracked as a separate item).
+        function rep_loss_cu(K, x, idx, c, w)
+            K2 = copy(K)
+            K2[:, idx] = ifelse.(reshape(c, 1, :), x, K2[:, idx])
+            sum(K2 .* w)
+        end
+        ε = 1.0f-2
+        dK_dir = Float32.(data(16, 32; scale = 0.2))
+        dx_dir = Float32.(data(16, 4; scale = 0.2))
+        for (idx_r, c_r, x_r) in [
+            (Int32[2, 2, 9, 9], Bool[true, false, false, true], x_h),
+            (Int32[2, 2, 9, 9], Bool[false, false, false, false], x_h),
+            (Int32[2, 2, 9, 14], Bool[true, true, false, true], hcat(x_h[:, 1], x_h[:, 1], x_h[:, 3], x_h[:, 4])),
+        ]
+            dKr, dxr, didxr, dcr = CuArray(K_h), CuArray(x_r), CuArray(idx_r), CuArray(c_r)
+            fwd_r = compile(rep_loss_cu, dKr, dxr, didxr, dcr, dw; target)
+            wg_r = compile((K, x, idx, c, w) -> Tempest.withgradient((a, b) -> rep_loss_cu(a, b, idx, c, w), K, x),
+                dKr, dxr, didxr, dcr, dw; target)
+            val_r, (gKr, gxr) = wg_r(dKr, dxr, didxr, dcr, dw)
+            @test val_r ≈ fwd_r(dKr, dxr, didxr, dcr, dw) rtol = 1e-5
+            # Finite differences through the compiled CUDA forward (for equal
+            # colliding elements perturb both lanes together so they stay equal).
+            dx_pert = idx_r[1] == idx_r[2] && c_r[1] && c_r[2] ? hcat(dx_dir[:, 1], dx_dir[:, 1], dx_dir[:, 3], dx_dir[:, 4]) : dx_dir
+            fdK = (fwd_r(CuArray(K_h .+ ε .* dK_dir), dxr, didxr, dcr, dw) - fwd_r(CuArray(K_h .- ε .* dK_dir), dxr, didxr, dcr, dw)) / (2ε)
+            fdx = (fwd_r(dKr, CuArray(x_r .+ ε .* dx_pert), didxr, dcr, dw) - fwd_r(dKr, CuArray(x_r .- ε .* dx_pert), didxr, dcr, dw)) / (2ε)
+            @test sum(Array(gKr) .* dK_dir) ≈ fdK rtol = 1e-2 atol = 1e-2
+            @test sum(Array(gxr) .* dx_pert) ≈ fdx rtol = 1e-2 atol = 1e-2
+        end
     end
 
     @testset "guard reading an in-place updated array, cache-reading guard, and older-version fallback" begin

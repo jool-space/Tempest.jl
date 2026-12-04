@@ -1783,9 +1783,14 @@ function traced_on(tape, @nospecialize(f), @nospecialize(args...))
         push!(results, x.id)
         push!(writes, length(results) => k)
     end
-    # A loop `f` ran outside any gradient is rolled (see `rolled`).
+    # A loop `f` ran outside any gradient is rolled (see `rolled`), and masked
+    # writes are recognized once at the program level so lowering, both
+    # interpreters, and differentiation share them.
     nodes, backward, at = rolled(tape.nodes, tape.backward, 1, [results; arguments])
-    program = Program(nodes, map(a -> at[a], arguments), map(r -> at[r], results), input_structure, output_structure, backward, writes,
-        gradients)
+    results = map(r -> at[r], results)
+    arguments = map(a -> at[a], arguments)
+    nodes, backward, masked_at = mask_updates(nodes, backward, 1, [results; arguments])
+    program = Program(nodes, map(a -> masked_at[a], arguments), map(r -> masked_at[r], results),
+        input_structure, output_structure, backward, writes, gradients)
     prune(program), tape.met
 end

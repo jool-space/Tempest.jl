@@ -80,12 +80,38 @@ end
 """
 A write: the first input with the elements of the second at the positions
 `indices` select, a selection's indices whose index arrays are inputs from the
-third on. Where several elements land at one position, one of them does,
-unspecified which; the interpreter places them in order, the last landing,
-as Base does.
+third on. When `guarded` is true, the last input is a `Bool` array of the
+written values' shape (requiring at least one `IndexInput`): elements where
+the guard is `false` are skipped and never land, and where no element at a
+position has `guard == true` the existing contents remain. Where several
+active elements land at one position, one of them does, unspecified which;
+the interpreters place them in order, the last active element landing (as
+Base does for unguarded writes).
 """
 struct Update <: Operation
     indices::Tuple
+    guarded::Bool
+    function Update(indices::Tuple, guarded::Bool = false)
+        guarded && !any(i -> i isa IndexInput, indices) &&
+            throw(ArgumentError("a guarded Update requires at least one IndexInput"))
+        new(indices, guarded)
+    end
+end
+
+"""
+    update_inputs(op::Update, inputs) -> (; contents, values, indices, guard)
+
+The parts of an `Update` node's inputs: `contents` (the array written into),
+`values` (the elements written), `indices` (the index arrays referenced by
+`IndexInput` entries of `op.indices`), and `guard` (the `Bool` mask, or
+`nothing` when `!op.guarded`).
+"""
+function update_inputs(op::Update, inputs)
+    if op.guarded
+        (; contents = inputs[1], values = inputs[2], indices = inputs[3:(end - 1)], guard = inputs[end])
+    else
+        (; contents = inputs[1], values = inputs[2], indices = inputs[3:end], guard = nothing)
+    end
 end
 
 """
@@ -232,7 +258,8 @@ scan_summary(fold, axes, reverse, exclusive) =
     string(fold_name(fold), " along ", axes, reverse ? ", reversed" : "", exclusive ? ", exclusive" : "")
 op_detail(op::Contract) = " " * string(op.a) * "·" * string(op.b) * "→" * string(op.out)
 op_detail(op::Permute) = " " * string(op.perm)
-op_detail(op::Union{Select, Scatter, Update}) = " " * join(map(index_summary, op.indices), ", ")
+op_detail(op::Union{Select, Scatter}) = " " * join(map(index_summary, op.indices), ", ")
+op_detail(op::Update) = " " * join(map(index_summary, op.indices), ", ") * (op.guarded ? " masked" : "")
 
 index_summary(i::Integer) = string(i)
 index_summary(i::AbstractRange) = string(i)

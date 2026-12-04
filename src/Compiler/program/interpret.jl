@@ -47,11 +47,25 @@ function evaluate(op::Scatter, n, xs)
     n.eltype.(out)
 end
 
-# A write places the elements in order, as Base does: where several land at
-# one position, the last.
+# A write places active elements in order, as Base does: where several active
+# elements land at one position, the last lands; elements with a false guard
+# are skipped.
 function evaluate(op::Update, n, xs)
-    out = copy(xs[1])
-    out[indices_of(op, xs)...] = xs[2]
+    u = update_inputs(op, xs)
+    out = copy(u.contents)
+    at = indices_of(op, xs)
+    if u.guard === nothing
+        out[at...] = u.values
+        return out
+    end
+    targets = view(LinearIndices(out), at...)
+    if u.values isa Number
+        u.guard && (out[only(targets)] = u.values)
+    else
+        for (t, v, keep) in zip(targets, u.values, u.guard)
+            keep && (out[t] = v)
+        end
+    end
     out
 end
 

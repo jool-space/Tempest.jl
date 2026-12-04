@@ -479,28 +479,32 @@ function pullback(op::Select, n, id, g, tape)
 end
 pullback(op::Scatter, n, id, g, tape) = adjoint_selection(Select(op.indices), n, g, tape)
 
-# A write's cotangent reaches the old contents where nothing was written, and
-# each element written at its position. Where elements may land at one
-# position, an index array that may repeat, it reaches the one that landed, as
-# JAX finds it: the elements' positions are written the same way, and each
-# element reads back whether its own landed.
+# A write's cotangent reaches the old contents where no active element was
+# written, and each active element written at its position. Where elements may
+# land at one position (an index array that may repeat), it reaches the active
+# element that landed, as JAX finds it: the elements' positions are written the
+# same way (with the same guard), and each element reads back whether its own
+# landed.
 function pullback(op::Update, n, id, g, tape)
-    x, v, indices... = n.inputs
-    vn = tape.nodes[v]
+    u = update_inputs(op, n.inputs)
+    vn = tape.nodes[u.values]
     T = node(g).eltype
     zero_v = expand(tape, h(tape, constant!(tape, zero(T))), vn.dims; scalar = vn.scalar)
-    contents = record!(tape, Update(op.indices), (g.id, zero_v.id, indices...), n.dims, T)
+    tail = u.guard === nothing ? u.indices : (u.indices..., u.guard)
+    contents = record!(tape, Update(op.indices, op.guarded), (g.id, zero_v.id, tail...), n.dims, T)
     selection = Select(map(i -> i isa IndexInput ? IndexInput(i.input - 1) : i, op.indices))
-    written = record!(tape, selection, (g.id, indices...), vn.dims, T; scalar = vn.scalar)
-    if any(i -> may_repeat(tape.nodes[i]), indices)
+    written = record!(tape, selection, (g.id, u.indices...), vn.dims, T; scalar = vn.scalar)
+    if any(i -> may_repeat(tape.nodes[i]), u.indices)
         positions = constant!(tape, reshape(Int32(1):Int32(prod(vn.dims)), vn.dims))
         unwritten = expand(tape, h(tape, constant!(tape, Int32(0))), n.dims)
-        landed = record!(tape, Update(op.indices), (unwritten.id, positions, indices...), n.dims, Int32)
-        read_back = record!(tape, selection, (landed, indices...), vn.dims, Int32)
+        landed = record!(tape, Update(op.indices, op.guarded), (unwritten.id, positions, tail...), n.dims, Int32)
+        read_back = record!(tape, selection, (landed, u.indices...), vn.dims, Int32)
         own = record!(tape, Map(==), (read_back, positions), vn.dims, Bool)
         written = record!(tape, Map(ifelse), (own, written, zero_v.id), vn.dims, T)
+    elseif u.guard !== nothing
+        written = record!(tape, Map(ifelse), (u.guard, written, zero_v.id), vn.dims, T)
     end
-    (h(tape, contents), h(tape, written), map(_ -> nothing, indices)...)
+    (h(tape, contents), h(tape, written), map(_ -> nothing, tail)...)
 end
 
 # Whether an index array may name one position twice: one traced with more
@@ -929,12 +933,15 @@ function withgradient(@nospecialize(f), @nospecialize(args...))
     # function's as they were, so that a value the function left where it
     # outlives it, in a `Ref` say, is still what it was (see `roll!`).
     held = [y for x in traced if x isa TracedArray for y in sharing(x)]
+    arrays = [first.(entered); held]
     if isempty(tape.steps)
-        arrays = [first.(entered); held]
         place = roll!(tape, start, [value.id; map(y -> y.id, arrays)])
         value = Traced(tape, place(value.id))
         foreach(y -> y.id = place(y.id), arrays)
     end
+    mplace = mask_updates!(tape, start, [value.id; map(y -> y.id, arrays)])
+    value = Traced(tape, mplace(value.id))
+    foreach(y -> y.id = mplace(y.id), arrays)
     cotangents = reverse_pass!(tape, value.id, start:length(tape.nodes))
     gradients = tangent(stand_ins) do x
         k = findfirst(e -> e[1] === x, entered)

@@ -946,7 +946,7 @@ function claimed(generator::cuTileGenerator, target::CUDATarget, g::GroupView)
     # A fold over fewer positions than the domain (see `own_domain`) is read
     # past its own elsewhere: a view ends at what it reads (`view_limits`),
     # but an address a gather or a wrapped read computes has no such end.
-    any(r -> own_domain(g, r) != g.domain && any(addressed, subterms((g.terms[r],); nested = true)), g.reductions) &&
+    any(r -> own_domain(g, r) != g.domain && any(addressed, subterms(member_terms(g, r); nested = true)), g.reductions) &&
         return Claim[]
     products = product_claims(target, g)
     isempty(products) || return products

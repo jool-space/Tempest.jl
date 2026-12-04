@@ -314,4 +314,89 @@ end
         @test isempty(ex_old.storage.donated) && length(ex_old.storage.staged) == 1
         @test outputs(execute!(ex_old)) == older_fallback!(copy(cache0), x0, y0, idx0, jdx0, c0)
     end
+
+    # Guarded Update invariant: static indices cannot be guarded.
+    @test_throws ArgumentError C.Update((1:4,), true)
+
+    # Defect B: repeated keys with mixed guards — forward, both interpreters,
+    # and pullback follow one rule (inactive elements skipped; last active wins
+    # in order on CPU/interpreters).
+    @testset "repeated keys with mixed guards (CPU & both interpreters)" begin
+        function rep_loss(K, x, idx, c, w)
+            K2 = copy(K)
+            K2[idx] = ifelse.(c, x, K2[idx])
+            sum(K2 .* w)
+        end
+        function rep_loss_swapped(K, x, idx, c, w)
+            K2 = copy(K)
+            K2[idx] = ifelse.(c, K2[idx], x)
+            sum(K2 .* w)
+        end
+        K0 = zeros(Float64, 3)
+        x0 = [10.0, 20.0]
+        w0 = [1.0, 2.0, 3.0]
+        idx0 = Int32[2, 2]
+        cases = [
+            (Bool[true, false],  20.0, [1.0, 0.0, 3.0], [2.0, 0.0]),
+            (Bool[false, true],  40.0, [1.0, 0.0, 3.0], [0.0, 2.0]),
+            (Bool[false, false],  0.0, [1.0, 2.0, 3.0], [0.0, 0.0]),
+            (Bool[true, true],   40.0, [1.0, 0.0, 3.0], [0.0, 2.0]),
+        ]
+        ε = 1e-6
+        dK = [0.3, -0.7, 0.5]
+        dx = [0.4, -0.9]
+        for (c0, want_val, want_gK, want_gx) in cases
+            fwd = compile(rep_loss, K0, x0, idx0, c0, w0; target = T.CPUTarget())
+            prog = trace(rep_loss, K0, x0, idx0, c0, w0)
+            @test any(n -> n.op isa C.Update && n.op.guarded, prog.nodes)
+            @test interpret(prog, K0, x0, idx0, c0, w0) == want_val
+            @test only(C.interpret(C.lower(prog), K0, x0, idx0, c0, w0)) == want_val
+            @test fwd(K0, x0, idx0, c0, w0) == want_val
+
+            ival, igK, igx, _, _, _ = interpret(differentiate(prog), K0, x0, idx0, c0, w0)
+            @test ival == want_val
+            @test igK == want_gK
+            @test igx == want_gx
+
+            wg = compile((K, x, idx, c, w) -> Tempest.withgradient((a, b) -> rep_loss(a, b, idx, c, w), K, x),
+                K0, x0, idx0, c0, w0; target = T.CPUTarget())
+            val, (gK, gx) = wg(K0, x0, idx0, c0, w0)
+            @test val == want_val
+            @test gK == want_gK
+            @test gx == want_gx
+            # Central finite differences through the compiled forward.
+            @test sum(gK .* dK) ≈ (fwd(K0 .+ ε .* dK, x0, idx0, c0, w0) - fwd(K0 .- ε .* dK, x0, idx0, c0, w0)) / (2ε) rtol = 1e-6 atol = 1e-10
+            @test sum(gx .* dx) ≈ (fwd(K0, x0 .+ ε .* dx, idx0, c0, w0) - fwd(K0, x0 .- ε .* dx, idx0, c0, w0)) / (2ε) rtol = 1e-6 atol = 1e-10
+
+            # Swapped branch with negated guard matches identically.
+            c_sw = .!c0
+            fwd_sw = compile(rep_loss_swapped, K0, x0, idx0, c_sw, w0; target = T.CPUTarget())
+            wg_sw = compile((K, x, idx, c, w) -> Tempest.withgradient((a, b) -> rep_loss_swapped(a, b, idx, c, w), K, x),
+                K0, x0, idx0, c_sw, w0; target = T.CPUTarget())
+            val_sw, (gK_sw, gx_sw) = wg_sw(K0, x0, idx0, c_sw, w0)
+            @test fwd_sw(K0, x0, idx0, c_sw, w0) == want_val
+            @test val_sw == want_val
+            @test gK_sw == want_gK
+            @test gx_sw == want_gx
+        end
+
+        # Multi-slot mix of repeated-mixed, repeated-all-false, and unique keys.
+        Km = Float64[1, 2, 3, 4, 5, 6]
+        xm = Float64[10, 20, 30, 40, 50]
+        wm = Float64[0.5, 1.5, 2.5, 3.5, 4.5, 5.5]
+        idxm = Int32[2, 2, 4, 4, 5]
+        cm = Bool[true, false, false, false, true]
+        fwd_m = compile(rep_loss, Km, xm, idxm, cm, wm; target = T.CPUTarget())
+        prog_m = trace(rep_loss, Km, xm, idxm, cm, wm)
+        @test any(n -> n.op isa C.Update && n.op.guarded, prog_m.nodes)
+        @test interpret(prog_m, Km, xm, idxm, cm, wm) ≈ fwd_m(Km, xm, idxm, cm, wm) rtol = 1e-12
+        @test only(C.interpret(C.lower(prog_m), Km, xm, idxm, cm, wm)) ≈ fwd_m(Km, xm, idxm, cm, wm) rtol = 1e-12
+        val_m, (gKm, gxm) = compile((K, x, idx, c, w) -> Tempest.withgradient((a, b) -> rep_loss(a, b, idx, c, w), K, x),
+            Km, xm, idxm, cm, wm; target = T.CPUTarget())(Km, xm, idxm, cm, wm)
+        @test val_m ≈ fwd_m(Km, xm, idxm, cm, wm) rtol = 1e-12
+        dKm = Float64[0.2, -0.3, 0.4, -0.5, 0.6, -0.7]
+        dxm = Float64[-0.1, 0.8, -0.2, 0.5, -0.4]
+        @test sum(gKm .* dKm) ≈ (fwd_m(Km .+ ε .* dKm, xm, idxm, cm, wm) - fwd_m(Km .- ε .* dKm, xm, idxm, cm, wm)) / (2ε) rtol = 1e-6
+        @test sum(gxm .* dxm) ≈ (fwd_m(Km, xm .+ ε .* dxm, idxm, cm, wm) - fwd_m(Km, xm .- ε .* dxm, idxm, cm, wm)) / (2ε) rtol = 1e-6
+    end
 end

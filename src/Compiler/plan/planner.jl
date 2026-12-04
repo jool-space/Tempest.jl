@@ -436,7 +436,7 @@ function try_add!(graph, cx::Forming, g::Group, v; fold, recomputing = true)
     end
     connected = !isempty(stats(t)) || (gt !== nothing && !isempty(stats(gt))) || any(in(shared), reads)
     isempty(g.reductions) || connected || return false
-    fold && !mixes(graph, g, v, t; recomputing) && return false
+    fold && !mixes(graph, g, v, t, gt; recomputing) && return false
     group_set = Set(group)
     group_reads = filter(!in(group_set), shared)
     for m in g.reductions
@@ -561,7 +561,7 @@ MLP's weight gradients recompute its hidden layer too, at its units along
 the axis where the other covers fewer: they stay apart. Without
 `recomputing`, the group is a proposal's, which the cover prices.
 """
-function mixes(graph, g::Group, v, t; recomputing)
+function mixes(graph, g::Group, v, t, gt = nothing; recomputing)
     d = graph.values[v].definition
     narrowed = filter(r -> restricted(graph, g, r), g.reductions)
     d isa Reduction && d.iteration != g.domain && push!(narrowed, v)
@@ -571,6 +571,7 @@ function mixes(graph, g::Group, v, t; recomputing)
     axes = isempty(g.reductions) ? d.reduced : primary_axes(graph, g)
     all(r -> graph.values[r].definition.reduced == axes && isempty(stats(terms[r])), narrowed) || return false
     all(m -> isdisjoint(stats(terms[m]), narrowed) && (!haskey(g.guards, m) || isdisjoint(stats(g.guards[m]), narrowed)), keys(terms)) || return false
+    (gt === nothing || isdisjoint(stats(gt), narrowed)) || return false
     all(m -> placement(graph, g, m) !== nothing, g.outputs) || return false
     recomputing || return true
     folds = push!(copy(g.reductions), v)
