@@ -88,8 +88,11 @@ key — is recognized as a masked write: positions where `cond` is `false` are
 skipped rather than rewritten, so the kernel does not read `cache` and can
 still write into the caller's array directly. Where several elements share a
 key, elements whose condition is `false` are dropped and one of the elements
-whose condition is `true` lands (unspecified which), or the existing contents
-stay where none holds.
+whose condition is `true` lands (unspecified which; the interpreters and CPU
+target land the last element whose condition holds), or the existing contents
+stay where none holds. Base does otherwise where indices repeat: there the last
+element at an index decides and a `false` condition restores the old contents,
+whereas here the last element whose condition holds lands.
 
 Everything else the program stores lives in buffers it owns and reuses at
 every call. An array not of the target's array type, an `Array` for a

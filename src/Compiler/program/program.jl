@@ -85,8 +85,11 @@ written values' shape (requiring at least one `IndexInput`): elements where
 the guard is `false` are skipped and never land, and where no element at a
 position has `guard == true` the existing contents remain. Where several
 active elements land at one position, one of them does, unspecified which;
-the interpreters place them in order, the last active element landing (as
-Base does for unguarded writes).
+the interpreters place them in order, the last element whose condition holds
+landing (as Base does for unguarded writes). Note that Base does otherwise
+for `cache[idx] = ifelse.(c, x, cache[idx])` where indices repeat: there the
+last element at an index decides and a `false` condition restores the old
+contents, whereas here the last element whose condition holds lands.
 """
 struct Update <: Operation
     indices::Tuple

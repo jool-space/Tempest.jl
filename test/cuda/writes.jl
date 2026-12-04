@@ -185,6 +185,72 @@ const WRITES_EXT = Base.get_extension(Tempest, :cuTileExt)
             dK_sg, dx_sg, didx_sg, dc_sg, dw_sg; target)(dK_sg, dx_sg, didx_sg, dc_sg, dw_sg)
         @test Array(gK_rb) ≈ Float32[1, 0, 0, 0, 0] rtol = 1e-5
         @test Array(gx_rb) ≈ Float32[2, 0, 4, 0] rtol = 1e-5
+
+        # Multi-write and multi-array kernel-cycle shapes on CUDA (value and gradient).
+        A0 = Float32[1, 2, 3, 4, 5, 6, 7, 8]
+        B0 = Float32[8, 7, 6, 5, 4, 3, 2, 1]
+        D0 = Float32[3, 1, 4, 1, 5, 9, 2, 6]
+        x0, y0, z0 = Float32[10, 20, 30], Float32[40, 50, 60], Float32[70, 80, 90]
+        w0 = Float32[1, 2, 3, 4, 5, 6, 7, 8]
+        i1, i2, i3 = Int32[2, 4, 5], Int32[4, 5, 6], Int32[5, 6, 8]
+        c1, c2, c3 = Bool[true, false, true], Bool[false, true, true], Bool[true, true, false]
+        total(A, B, D, w) = sum(A .* w) + 2.0f0 * sum(B .* w) + 3.0f0 * sum(D .* w)
+        floats = (A0, B0, D0, x0, y0, z0)
+        fixed = (w0, i1, i2, i3, c1, c2, c3)
+        function coord_diffs(f)
+            map(eachindex(floats)) do k
+                map(eachindex(floats[k])) do j
+                    up = map(copy, floats); up[k][j] += 1.0f0
+                    dn = map(copy, floats); dn[k][j] -= 1.0f0
+                    (f(up..., fixed...) - f(dn..., fixed...)) / 2.0f0
+                end
+            end
+        end
+        shapes = (
+            (A, B, D, x, y, z, w, i1, i2, i3, c1, c2, c3) -> begin
+                A, B = copy(A), copy(B)
+                A[i1] = ifelse.(c1, x, A[i1]); A[i2] = ifelse.(c2, y, A[i2])
+                B[i2] = ifelse.(c2, y, B[i2]); B[i1] = ifelse.(c1, x, B[i1])
+                total(A, B, D, w)
+            end,
+            (A, B, D, x, y, z, w, i1, i2, i3, c1, c2, c3) -> begin
+                A = copy(A)
+                A[i1] = ifelse.(c1, x, A[i1]); A[i2] = ifelse.(c2, 2.0f0 .* x, A[i2])
+                total(A, B, D, w)
+            end,
+            (A, B, D, x, y, z, w, i1, i2, i3, c1, c2, c3) -> begin
+                A = copy(A)
+                A[i1] = ifelse.(c1, x, A[i1]); A[i2] = ifelse.(c2, y, A[i2]); A[i3] = ifelse.(c3, x, A[i3])
+                total(A, B, D, w)
+            end,
+            (A, B, D, x, y, z, w, i1, i2, i3, c1, c2, c3) -> begin
+                A, B = copy(A), copy(B)
+                A[i1] = ifelse.(c1, x, A[i1]); A[i2] = ifelse.(c2, y, A[i2])
+                B[i1] = ifelse.(c1, x, B[i1]); B[i2] = ifelse.(c2, y, B[i2])
+                total(A, B, D, w)
+            end,
+            (A, B, D, x, y, z, w, i1, i2, i3, c1, c2, c3) -> begin
+                A, B, D = copy(A), copy(B), copy(D)
+                A[i1] = x; A[i2] = y; A[i3] = z
+                B[i2] = y; B[i3] = z; B[i1] = x
+                D[i3] = z; D[i1] = x; D[i2] = y
+                total(A, B, D, w)
+            end,
+        )
+        for f in shapes
+            want = f(floats..., fixed...)
+            wantg = coord_diffs(f)
+            dargs = map(CuArray, (floats..., fixed...))
+            @test compile(f, dargs...; target)(dargs...) == want
+            wg = compile((A, B, D, x, y, z, rest...) -> Tempest.withgradient((a, b, d, u, v, t) -> f(a, b, d, u, v, t, rest...), A, B, D, x, y, z),
+                dargs...; target)
+            l, gs = wg(dargs...)
+            @test l == want
+            for k in eachindex(floats)
+                got_g = gs[k] === nothing ? zeros(Float32, length(floats[k])) : Array(gs[k])
+                @test got_g == wantg[k]
+            end
+        end
     end
 
     @testset "guard reading an in-place updated array, cache-reading guard, and older-version fallback" begin
