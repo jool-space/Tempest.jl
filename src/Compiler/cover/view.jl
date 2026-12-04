@@ -11,10 +11,7 @@ and its reference kernels.
 function group_view(p::Plan, g::Group)
     graph = p.graph
     ms = members(g)
-    roots = Term[g.terms[m] for m in ms if haskey(g.terms, m)]
-    for (_, gt) in g.guards
-        push!(roots, gt)
-    end
+    roots = group_terms(g)
     direct = direct_reads(graph, g)
     reads = copy(direct)
     seen = Set{Int}(ms)

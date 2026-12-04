@@ -252,4 +252,66 @@ end
     # Idle sequence (b = 2) passes full gradient through cache and zero through x.
     @test gK_kv[:, :, :, 2] ≈ w_kv[:, :, :, 2] rtol = 1e-12
     @test gx_kv[:, :, :, 2] == zeros(2, 2, 4)
+
+    # Guard reading an array the program then updates in place: must not overwrite
+    # `flags` before the guard reads it (both direct and gathered guard).
+    function guard_reads_updated!(cache, x, idx, flags)
+        c = flags .> 0.5f0
+        cache[idx] = ifelse.(c, x, cache[idx])
+        flags .= flags .+ 1.0f0
+        flags
+    end
+    function guard_gathers_updated!(cache, x, idx, flags, perm)
+        c = flags[perm] .> 0.5f0
+        cache[idx] = ifelse.(c, x, cache[idx])
+        flags .= flags .+ 1.0f0
+        flags
+    end
+    let cache0 = zeros(Float32, 8), x0 = ones(Float32, 4), idx0 = Int32[2, 4, 6, 8],
+        flags0 = Float32[0, 1, 0, 1], perm0 = Int32[4, 3, 2, 1]
+        c_ref, f_ref = copy(cache0), copy(flags0)
+        guard_reads_updated!(c_ref, x0, idx0, f_ref)
+        c_got, f_got = copy(cache0), copy(flags0)
+        compile(guard_reads_updated!, c_got, x0, idx0, f_got; target = T.CPUTarget())(c_got, x0, idx0, f_got)
+        @test c_got == c_ref
+        @test f_got == f_ref
+
+        c_ref2, f_ref2 = copy(cache0), copy(flags0)
+        guard_gathers_updated!(c_ref2, x0, idx0, f_ref2, perm0)
+        c_got2, f_got2 = copy(cache0), copy(flags0)
+        compile(guard_gathers_updated!, c_got2, x0, idx0, f_got2, perm0; target = T.CPUTarget())(c_got2, x0, idx0, f_got2, perm0)
+        @test c_got2 == c_ref2
+        @test f_got2 == f_ref2
+    end
+
+    # Guard reading the cache itself must stay staged (cannot overwrite in place).
+    function guard_reads_cache!(cache, x, idx)
+        c = cache[idx] .> 0.0f0
+        cache[idx] = ifelse.(c, x, cache[idx])
+        cache
+    end
+    let cache0 = Float32[-1, 2, -3, 4, -5, 6, -7, 8], x0 = Float32[10, 20, 30, 40], idx0 = Int32[2, 4, 6, 8]
+        ex_grc = prepare(trace(guard_reads_cache!, copy(cache0), x0, idx0), copy(cache0), x0, idx0;
+            target = T.CPUTarget())
+        @test isempty(ex_grc.storage.donated) && length(ex_grc.storage.staged) == 1
+        @test outputs(execute!(ex_grc)) == guard_reads_cache!(copy(cache0), x0, idx0)
+    end
+
+    # Fallback read taken from an older version of the cache (before an intervening write)
+    # must NOT be recognized as a masked write and must stay staged.
+    function older_fallback!(cache, x, y, idx, jdx, c)
+        fb = cache[idx]
+        cache[jdx] = y
+        cache[idx] = ifelse.(c, x, fb)
+        cache
+    end
+    let cache0 = Float32[1, 2, 3, 4, 5, 6, 7, 8], x0 = Float32[10, 20, 30], y0 = Float32[100, 200, 300],
+        idx0 = Int32[2, 4, 6], jdx0 = Int32[4, 5, 6], c0 = Bool[true, false, true]
+        p_old = trace(older_fallback!, copy(cache0), x0, y0, idx0, jdx0, c0)
+        g_old = C.lower(p_old)
+        @test all(v -> !(v.definition isa C.Keyed) || v.definition.guard === nothing, g_old.values)
+        ex_old = prepare(p_old, copy(cache0), x0, y0, idx0, jdx0, c0; target = T.CPUTarget())
+        @test isempty(ex_old.storage.donated) && length(ex_old.storage.staged) == 1
+        @test outputs(execute!(ex_old)) == older_fallback!(copy(cache0), x0, y0, idx0, jdx0, c0)
+    end
 end

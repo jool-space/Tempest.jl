@@ -135,4 +135,67 @@ const WRITES_EXT = Base.get_extension(Tempest, :cuTileExt)
         @test Array(gK) ≈ expected_gK rtol = 1e-5
         @test Array(gx) ≈ expected_gx rtol = 1e-5
     end
+
+    @testset "guard reading an in-place updated array, cache-reading guard, and older-version fallback" begin
+        function guard_reads_updated!(cache, x, idx, flags)
+            c = flags .> 0.5f0
+            cache[idx] = ifelse.(c, x, cache[idx])
+            flags .= flags .+ 1.0f0
+            flags
+        end
+        function guard_gathers_updated!(cache, x, idx, flags, perm)
+            c = flags[perm] .> 0.5f0
+            cache[idx] = ifelse.(c, x, cache[idx])
+            flags .= flags .+ 1.0f0
+            flags
+        end
+        cache0 = zeros(Float32, 8)
+        x0 = ones(Float32, 4)
+        idx0 = Int32[2, 4, 6, 8]
+        flags0 = Float32[0, 1, 0, 1]
+        perm0 = Int32[4, 3, 2, 1]
+
+        c_ref, f_ref = copy(cache0), copy(flags0)
+        guard_reads_updated!(c_ref, x0, idx0, f_ref)
+        dc, dx, didx, df = CuArray(copy(cache0)), CuArray(x0), CuArray(idx0), CuArray(copy(flags0))
+        compile(guard_reads_updated!, dc, dx, didx, df; target)(dc, dx, didx, df)
+        @test Array(dc) == c_ref
+        @test Array(df) == f_ref
+
+        c_ref2, f_ref2 = copy(cache0), copy(flags0)
+        guard_gathers_updated!(c_ref2, x0, idx0, f_ref2, perm0)
+        dc2, df2, dperm = CuArray(copy(cache0)), CuArray(copy(flags0)), CuArray(perm0)
+        compile(guard_gathers_updated!, dc2, dx, didx, df2, dperm; target)(dc2, dx, didx, df2, dperm)
+        @test Array(dc2) == c_ref2
+        @test Array(df2) == f_ref2
+
+        # Guard reading the cache itself stays staged.
+        function guard_reads_cache!(cache, x, idx)
+            c = cache[idx] .> 0.0f0
+            cache[idx] = ifelse.(c, x, cache[idx])
+            cache
+        end
+        cache1 = Float32[-1, 2, -3, 4, -5, 6, -7, 8]
+        x1 = Float32[10, 20, 30, 40]
+        dcache1, dx1 = CuArray(copy(cache1)), CuArray(x1)
+        ex_grc = prepare(trace(guard_reads_cache!, copy(cache1), x1, idx0), dcache1, dx1, didx; target)
+        @test isempty(ex_grc.storage.donated) && length(ex_grc.storage.staged) == 1
+        @test Array(outputs(execute!(ex_grc))) == guard_reads_cache!(copy(cache1), x1, idx0)
+
+        # Fallback taken from an older version of the cache stays staged.
+        function older_fallback!(cache, x, y, idx, jdx, c)
+            fb = cache[idx]
+            cache[jdx] = y
+            cache[idx] = ifelse.(c, x, fb)
+            cache
+        end
+        cache2 = Float32[1, 2, 3, 4, 5, 6, 7, 8]
+        x2, y2 = Float32[10, 20, 30], Float32[100, 200, 300]
+        idx2, jdx2, c2 = Int32[2, 4, 6], Int32[4, 5, 6], Bool[true, false, true]
+        dcache2 = CuArray(copy(cache2))
+        ex_old = prepare(trace(older_fallback!, copy(cache2), x2, y2, idx2, jdx2, c2),
+            dcache2, CuArray(x2), CuArray(y2), CuArray(idx2), CuArray(jdx2), CuArray(c2); target)
+        @test isempty(ex_old.storage.donated) && length(ex_old.storage.staged) == 1
+        @test Array(outputs(execute!(ex_old))) == older_fallback!(copy(cache2), x2, y2, idx2, jdx2, c2)
+    end
 end

@@ -142,7 +142,7 @@ function renamed_parts(t::Recomputed, σ, d, known)
 end
 
 # The folds whose statistics member `m` reads.
-statistics_read(g::GroupView, m) = [s.value for s in subterms((g.terms[m],); nested = true) if s isa Stat]
+statistics_read(g::GroupView, m) = [s.value for s in subterms(member_terms(g, m); nested = true) if s isa Stat]
 
 # Whether fold `r`'s value can take the additions of a sweep: what reads it in
 # the group are outputs of it alone, which a launch after the sweep computes

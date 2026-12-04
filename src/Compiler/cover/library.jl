@@ -474,7 +474,7 @@ function match_template(t::Template, k, target, g::GroupView)
     shape = probe_group(t, rewrites)
     shape === nothing || alike(shape.group, g) || return Binding[]
     ms = members(g)
-    reads = unique(l.value for m in ms if haskey(g.terms, m) for l in loads(g.terms[m]) if !(l.value in ms))
+    reads = unique(l.value for t in group_terms(g) for l in loads(t) if !(l.value in ms))
     types = unique(g.values[v].eltype for v in reads)
     !isempty(types) && all(T -> T <: Number, types) || return Binding[]
     for ts in Iterators.product(ntuple(_ -> types, length(t.inputs))...)
@@ -544,7 +544,7 @@ function bindings(l::Library, target, g)
         valued = sort!(Tuple{Int, DataType, Tuple{Vararg{Int}}, Bool}[(v, x.eltype, x.dims, x.stored) for (v, x) in g.values]; by = first)
         ms = members(g)
         key = Key(Any[objectid(t), k, rewrite_policy(target), g.kind, g.domain, ms,
-            Any[get(g.terms, m, nothing) for m in ms], Any[g.placement[m] for m in ms], valued])
+            Any[get(g.terms, m, nothing) for m in ms], Any[g.values[m].guard for m in ms], Any[g.placement[m] for m in ms], valued])
         matches = MATCHES[]
         bs = matches === nothing ? missing : @lock MATCHES_LOCK get(matches, key, missing)
         if bs === missing
@@ -647,7 +647,7 @@ function Implement.candidates(l::Library, target, p::Plan, groups)
         for ((_, stored), rs) in folds_alike
             length(rs) > 1 && propose!([sort(rs)], stored)
         end
-        roots = Term[grp.terms[m] for m in ms if haskey(grp.terms, m)]
+        roots = group_terms(grp)
         for t in subterms(roots; nested = true)
             t isa Recomputed || continue
             m = stored_for(t.value)

@@ -306,7 +306,7 @@ function grown_fold(grounds::Grounds, cx::Forming, id)
     # reads would otherwise bring every later step to every group.
     up = grounds.up
     frontier = reach!(Int[], followers, cx, members(g), after)
-    reach!(frontier, followers, cx, [r for m in members(g) for t in (haskey(g.guards, m) ? (g.terms[m], g.guards[m]) : (g.terms[m],)) for r in term_loads(cx, t)], after;
+    reach!(frontier, followers, cx, [r for t in group_terms(g) for r in term_loads(cx, t)], after;
         skip = let up = up, grp = g; w -> depends_on_group(up, grp, w); end)
     # A pass visits the frontier in order; what a new member reaches above
     # the cursor is visited in this pass, the rest in the next.
@@ -323,7 +323,7 @@ function grown_fold(grounds::Grounds, cx::Forming, id)
             g = taken
             changed = true
             reach!(frontier, followers, cx, [other], after)
-            reach!(frontier, followers, cx, [r for t in (haskey(g.guards, other) ? (g.terms[other], g.guards[other]) : (g.terms[other],)) for r in term_loads(cx, t)], after;
+            reach!(frontier, followers, cx, [r for t in member_terms(g, other) for r in term_loads(cx, t)], after;
                 skip = let up = up, grp = g; w -> depends_on_group(up, grp, w); end)
             k = searchsortedfirst(frontier, other) + 1
         end
@@ -392,12 +392,11 @@ function try_add!(graph, cx::Forming, g::Group, v; fold, recomputing = true)
     index = fold ? identity_index(g.domain) : placement(graph, g, v)
     index === nothing && return false
     for m in g.reductions
-        (v in term_loads(cx, g.terms[m]) ||
-            (haskey(g.guards, m) && v in term_loads(cx, g.guards[m])) ||
+        (any(t -> v in term_loads(cx, t), member_terms(g, m)) ||
             (keyed(graph, m) && v in keyed_reads(graph, m))) && return false
     end
     for m in g.outputs
-        v in term_loads(cx, g.terms[m]) && return false
+        any(t -> v in term_loads(cx, t), member_terms(g, m)) && return false
     end
     if keyed(graph, v)
         for kr in keyed_reads(graph, v)
@@ -432,12 +431,8 @@ function try_add!(graph, cx::Forming, g::Group, v; fold, recomputing = true)
         return false
     end
     shared = Set{Int}()
-    for m in g.reductions
-        union!(shared, term_loads(cx, g.terms[m]))
-        haskey(g.guards, m) && union!(shared, term_loads(cx, g.guards[m]))
-    end
-    for m in g.outputs
-        union!(shared, term_loads(cx, g.terms[m]))
+    for t in group_terms(g)
+        union!(shared, term_loads(cx, t))
     end
     connected = !isempty(stats(t)) || (gt !== nothing && !isempty(stats(gt))) || any(in(shared), reads)
     isempty(g.reductions) || connected || return false
@@ -575,7 +570,7 @@ function mixes(graph, g::Group, v, t; recomputing)
     terms[v] = t
     axes = isempty(g.reductions) ? d.reduced : primary_axes(graph, g)
     all(r -> graph.values[r].definition.reduced == axes && isempty(stats(terms[r])), narrowed) || return false
-    all(m -> isdisjoint(stats(terms[m]), narrowed), keys(terms)) || return false
+    all(m -> isdisjoint(stats(terms[m]), narrowed) && (!haskey(g.guards, m) || isdisjoint(stats(g.guards[m]), narrowed)), keys(terms)) || return false
     all(m -> placement(graph, g, m) !== nothing, g.outputs) || return false
     recomputing || return true
     folds = push!(copy(g.reductions), v)
@@ -675,13 +670,8 @@ function trim_outputs!(grounds::Grounds, k::Kernels)
         length(reds) == 1 && !keyed(graph, reds[1]) && continue
         for r in reds
             primary(graph, g, r) && continue
-            for s in stats(g.terms[r])
+            for t in member_terms(g, r), s in stats(t)
                 external[s] = true
-            end
-            if haskey(g.guards, r)
-                for s in stats(g.guards[r])
-                    external[s] = true
-                end
             end
         end
     end

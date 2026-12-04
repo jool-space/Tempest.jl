@@ -3,7 +3,7 @@
 # as data. The plan stays the compiler's: a view holds what claims, their
 # estimates and their builds read, and nothing an implementation could change.
 
-public GroupView, ValueView, members, own_domain, product_axes, structure, Structure, numbering, canonical_view, code
+public GroupView, ValueView, members, member_terms, group_terms, own_domain, product_axes, structure, Structure, numbering, canonical_view, code
 
 """
 What a view holds of a value: its element type and dims, whether it is a
@@ -233,6 +233,13 @@ Base.@nospecializeinfer GroupView(kind::Symbol, @nospecialize(domain), values) =
 
 "The values a group computes, its folds first."
 members(g::GroupView) = [g.reductions; g.outputs]
+
+"The terms member `m` of `g` evaluates over its domain: its own term, and its guard where `m` is a masked fold by key."
+member_terms(g::GroupView, m) = !haskey(g.terms, m) ? () :
+    g.values[m].guard === nothing ? (g.terms[m],) : (g.terms[m], g.values[m].guard)
+
+"All terms evaluated by the members of `g` (each member's term and any guard)."
+group_terms(g::GroupView) = Term[t for m in members(g) for t in member_terms(g, m)]
 
 """
     own_domain(group, m) -> extents

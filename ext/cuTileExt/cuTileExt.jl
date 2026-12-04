@@ -432,10 +432,6 @@ function copied(g::GroupView, r, t::Load)
         address(from, t.index, d) == address(val, ntuple(k -> Affine(0, (Var(k) => 1,)), length(val.dims)), d)
 end
 
-# The terms member `m` of group `g` evaluates over the domain: its own term,
-# and its guard term where `m` is a masked fold by key.
-member_terms(g::GroupView, m) = g.values[m].guard === nothing ? (g.terms[m],) : (g.terms[m], g.values[m].guard)
-
 # Whether the generator can express a group: tile-typed values, supported
 # folds, scalar functions it lowers, and positions without gathers; its loads
 # are checked with a schedule.
@@ -613,7 +609,7 @@ for a schedule that does not sweep in steps.
 function step_loads(c)
     found = Tuple{Load, Pair{Float64, Float64}}[]
     c.s.sketch in (:streamed, :split) || return found
-    for t in subterms([t for m in members(c.g) if haskey(c.g.terms, m) for t in member_terms(c.g, m)])
+    for t in subterms(group_terms(c.g))
         t isa Load && mentions_within(t, length(c.g.domain)) || continue
         v = load_view(c, t.value, t.index)
         if v === nothing && gathers(t)
@@ -1089,7 +1085,7 @@ Base.@nospecializeinfer function applied(c, @nospecialize(roots))
         # tile axis (see `add_step!`).
         sums = r in added ? SweptSum[(c.g.terms[r], bilinear_over(c, SumFold(), c.g.terms[r], only(fold_tiles(c, r))))] : fold_sums(c, r)
         if sums === nothing
-            push!(factors, c.g.terms[r])
+            append!(factors, member_terms(c.g, r))
         else
             for (term, product) in sums
                 product === nothing ? (term.f isa Weight || push!(factors, term)) :
@@ -1213,7 +1209,7 @@ function estimated(::cuTileGenerator, claim::Claim, target, g::GroupView)
     g = c.g
     workspaces = Dict{Any, Workspace}()
     kernels = schedule_kernels(plain, workspaces; held = Int[r for r in keyed_folds(c) if g.values[r].into isa Load])
-    roots = [t for m in members(g) if haskey(g.terms, m) for t in member_terms(g, m)]
+    roots = group_terms(g)
     # A fold whose mask skips steps of its sweep (`live_steps`) does its sums,
     # and the folds it recomputes, and loads what it reads along the sweep, in
     # the share of the steps it takes; folds alike in their masks share what
@@ -1228,11 +1224,11 @@ function estimated(::cuTileGenerator, claim::Claim, target, g::GroupView)
     # each buffer of each kernel, a pass over every load of the group each, a
     # group that sums many values priced in their number squared.
     loading = Dict{Int, Vector{Tuple{Int, Load}}}()
-    for m in members(g), root in (haskey(g.terms, m) ? member_terms(g, m) : ()), t in loads(root)
+    for m in members(g), root in member_terms(g, m), t in loads(root)
         push!(get!(() -> Tuple{Int, Load}[], loading, t.value), (m, t))
     end
     loads_of(v) = get(loading, v, Tuple{Int, Load}[])
-    recomputed_loads = Set{Load}(l for m in members(g) if haskey(g.terms, m) for t in subterms(member_terms(g, m); nested = true) if t isa Recomputed
+    recomputed_loads = Set{Load}(l for t in subterms(group_terms(g); nested = true) if t isa Recomputed
         for l in loads(t.body))
     function share(v)
         f = 0.0

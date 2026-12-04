@@ -367,7 +367,7 @@ elementwise(c::Context, t::Load) =
 # Whether a schedule loads some value backward element by element, which a
 # schedule binding its axis to the grid views (see `preferred`).
 reads_backward_by_element(c::Context) =
-    any(l -> !gathers(l) && backward(l) && load_view(c, l.value, l.index) === nothing, (l for m in members(c.g) for l in loads(c.g.terms[m])))
+    any(l -> !gathers(l) && backward(l) && load_view(c, l.value, l.index) === nothing, (l for t in group_terms(c.g) for l in loads(t)))
 
 # Whether the generator can load `t`: as a view, or element by element when
 # it gathers, wraps, runs backward or, as the `index` of a gather, it is no

@@ -201,8 +201,7 @@ loaded_bytes_parts(t::Term, graph, known) = 0.0
 "Bytes a group moves: what it reads from storage once, and what it writes."
 function group_bytes(p::Plan, g::Group, reads::Set{Int} = group_reads(p.graph, g))
     graph = p.graph
-    loaded(a) = any(m -> haskey(g.terms, m) && a in stored_reads(g.terms[m]) ||
-        haskey(g.guards, m) && a in stored_reads(g.guards[m]) || a in key_reads(graph, m), members(g))
+    loaded(a) = any(m -> any(t -> a in stored_reads(t), member_terms(g, m)) || a in key_reads(graph, m), members(g))
     for v in members(g)
         starts_from_storage(graph, v) || continue
         a = graph.values[v].definition.into.value
@@ -232,7 +231,7 @@ function GroupLoads(graph, g::Group)
     keys = Set{Int}(v for m in members(g) for v in key_reads(graph, m))
     gathered, loading = Set{Int}(), Dict{Int, Vector{Load}}()
     termed || return GroupLoads(termed, keys, gathered, loading)
-    terms = [g.terms[m] for m in members(g)]
+    terms = group_terms(g)
     for s in subterms(terms; nested = true)
         s isa Load && foreach(e -> union!(gathered, indirect_values(e)), s.index)
         s isa Ix && union!(gathered, indirect_values(s.expr))
@@ -278,10 +277,10 @@ floor_estimate(::RecurrenceKind, p::Plan, g::Group, split, lanes) = recurrence_f
 # link between its devices (see `floor_seconds`).
 function floor_estimate(::Union{ReductionKind, ScanKind, PointwiseKind, CrossingKind}, p::Plan, g::Group, split, lanes)
     points = prod(g.domain; init = 1)
-    loaded(m) = unique(l.value for l in loads(g.terms[m]))
+    loaded(m) = unique(l.value for t in member_terms(g, m) for l in loads(t))
     per_point = sum(m -> sum(v -> sizeof(p.graph.values[v].eltype), loaded(m); init = 0), members(g); init = 0)
     bytes = Float64(points * per_point) + group_bytes(p, g)
-    folds = unique(t for m in members(g) for t in subterms((g.terms[m],)) if t isa Recomputed)
+    folds = unique(t for t in subterms(group_terms(g)) if t isa Recomputed)
     folded = unique(l.value for t in folds for l in loads(t.body))
     held = sum(v -> Float64(value_bytes(p.graph.values[v])), folded; init = 0.0)
     # A group of maps has no primary axes: its items are its points.
