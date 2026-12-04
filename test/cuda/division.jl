@@ -157,4 +157,17 @@ end
         @test isapprox(got[4], ref[4]; rtol = 1.0f-6)
         @test all(isapprox.(got, ref; rtol = 1.0f-6, atol = 0.0f0))
     end
+
+    @testset "default target pins |b| > 2^126 behavior of approx Float32 division" begin
+        f(u, v) = u ./ v
+        t_default = T.CUDATarget()
+        xs = vcat(Float32[1.0f38, 3.0f38, -1.0f38, 2.0f0^126], a32[5:end])
+        ys = vcat(Float32[1.0f38, 2.0f38, 2.0f38, 2.0f0^126], b32[5:end])
+        ex = prepare(trace(f, xs, ys), CuArray(xs), CuArray(ys); target = t_default)
+        got = Array(outputs(execute!(ex)))
+        @test got[1] == 0.0f0
+        @test got[2] == 0.0f0
+        @test got[3] == 0.0f0
+        @test isapprox(got[4], 1.0f0; rtol = 2 * eps(Float32), atol = 0.0f0)
+    end
 end

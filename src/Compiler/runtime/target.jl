@@ -45,7 +45,8 @@ packages are loaded when it is made, cuBLAS's, cuDNN's and cuTile's.
   tensor-core products (close to Float32 accuracy).
 - `online`: permits the online softmax (a sum weighted by a softmax
   accumulates in one pass with the softmax's maximum, rescaled as it grows)
-  and other rewrites or approximate Float32 divisions that change rounding.
+  and other rewrites or approximate Float32 divisions (`div.approx.f32`:
+  within 2 ulp for `|b|` up to `2^126`; above that the quotient is 0).
 - `rounded_backward`: lets a backward read a forward's sum as the program
   rounds it to half precision, where the sums of the derivative are
   exchanged, rather than in Float32.

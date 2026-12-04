@@ -50,9 +50,9 @@ precision for speed as `cu` does, which makes arrays Float32.
 `online` permits the online softmax (see `rewrite`) and other rounding changes:
 a sum weighted by a softmax accumulates in one pass with the softmax's maximum,
 rescaled as it grows, and cuTile emits Float32 divisions with approximate
-rounding (`div.approx.f32`, within 2 ulp) rather than IEEE nearest-even's
-slow-path range checks. With `online = false`, divisions stay in IEEE
-nearest-even.
+rounding (`div.approx.f32`: within 2 ulp for `|b|` up to `2^126`; above that
+the quotient is 0) rather than IEEE nearest-even's slow-path range checks. With
+`online = false`, divisions stay in IEEE nearest-even.
 
 ## A backward that reads rounded sums
 
