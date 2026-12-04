@@ -443,7 +443,7 @@ function expressible(g::GroupView)
         val.eltype <: TILE_TYPES || return false
         m in g.reductions && !tile_fold(val.fold, term_eltype(g.terms[m], g)) && return false
         val.keyed && !keyed_expressible(g, m) && return false
-        for t in subterms((g.terms[m],))
+        for t in subterms(member_terms(g, m))
             t isa Ix && !positional(t) && return false
             t isa Apply && !tile_type(t.eltype) && return false
             t isa Lit && t.value isa Float64 && return false
@@ -504,7 +504,7 @@ function view_addresses(g::GroupView)
             end
         end
     end
-    visit([g.terms[m] for m in members(g)], g.domain)
+    visit([t for m in members(g) for t in member_terms(g, m)], g.domain)
     for m in members(g)
         g.values[m].stored && !g.values[m].keyed && push!(found, address(g.values[m], g.placement[m], Domain(g.domain)))
     end
@@ -564,7 +564,7 @@ end
 # are over the tiling it extends (`recomputing_fits`). And a sweep's step
 # holds what it loads (see `step_loads`).
 fits(c) = held_bytes(c) <= HELD_BYTES && (recomputing(c.g) ? recomputing_fits(c) :
-    all(l -> loadable(c, l), (l for m in members(c.g) for l in loads(c.g.terms[m]))) &&
+    all(l -> loadable(c, l), (l for m in members(c.g) for t in member_terms(c.g, m) for l in loads(t))) &&
     all(a -> loadable(c, Load(a.value, a.index); index = true), key_atoms(c.g)) &&
     all(r -> fold_tiles(c, r) !== nothing, partial_folds(c)) && storable(c))
 
@@ -609,7 +609,7 @@ for a schedule that does not sweep in steps.
 function step_loads(c)
     found = Tuple{Load, Pair{Float64, Float64}}[]
     c.s.sketch in (:streamed, :split) || return found
-    for t in subterms([c.g.terms[m] for m in members(c.g) if haskey(c.g.terms, m)])
+    for t in subterms(group_terms(c.g))
         t isa Load && mentions_within(t, length(c.g.domain)) || continue
         v = load_view(c, t.value, t.index)
         if v === nothing && gathers(t)
@@ -793,7 +793,7 @@ end
 # measures them.
 const RECOMPUTING_TILES = ((32, 64), (64, 64), (32, 128), (64, 128))
 
-recomputing(g::GroupView) = any(m -> any(t -> t isa Recomputed, subterms((g.terms[m],))), members(g))
+recomputing(g::GroupView) = any(m -> any(t -> t isa Recomputed, subterms(member_terms(g, m))), members(g))
 
 function recomputing_claims(target, g::GroupView, A, B, C, reduced)
     reduced in (1, 2) || return Claim[]
@@ -816,7 +816,7 @@ end
 # tile axes; and what the kernel stores it can store (`storable`).
 recomputing_fits(c) = all(a -> loadable(c, Load(a.value, a.index); index = true), key_atoms(c.g)) &&
     all(r -> fold_tiles(c, r) !== nothing, partial_folds(c)) && storable(c) &&
-    terms_expressible(c, [c.g.terms[m] for m in members(c.g)]; stats = true)
+    terms_expressible(c, [t for m in members(c.g) for t in member_terms(c.g, m)]; stats = true)
 
 # Candidates: of a kernel that is not a product's, its product folds, the
 # most that split the axes alike, apart from its other folds, and apart from
@@ -946,7 +946,7 @@ function claimed(generator::cuTileGenerator, target::CUDATarget, g::GroupView)
     # A fold over fewer positions than the domain (see `own_domain`) is read
     # past its own elsewhere: a view ends at what it reads (`view_limits`),
     # but an address a gather or a wrapped read computes has no such end.
-    any(r -> own_domain(g, r) != g.domain && any(addressed, subterms((g.terms[r],); nested = true)), g.reductions) &&
+    any(r -> own_domain(g, r) != g.domain && any(addressed, subterms(member_terms(g, r); nested = true)), g.reductions) &&
         return Claim[]
     products = product_claims(target, g)
     isempty(products) || return products
@@ -974,7 +974,7 @@ end
 
 # Whether a schedule reads some value a tile at a time (see `local_view`).
 tile_at_a_time(c) = any(l -> !gathers(l) && load_view(c, l.value, l.index) isa LocalView,
-    (l for m in members(c.g) for l in loads(c.g.terms[m])))
+    (l for m in members(c.g) for t in member_terms(c.g, m) for l in loads(t)))
 
 # A resident kernel with folds that keep the swept axis covers several kept
 # tiles per block; each such fold reduces every kept axis.
@@ -1085,7 +1085,7 @@ Base.@nospecializeinfer function applied(c, @nospecialize(roots))
         # tile axis (see `add_step!`).
         sums = r in added ? SweptSum[(c.g.terms[r], bilinear_over(c, SumFold(), c.g.terms[r], only(fold_tiles(c, r))))] : fold_sums(c, r)
         if sums === nothing
-            push!(factors, c.g.terms[r])
+            append!(factors, member_terms(c.g, r))
         else
             for (term, product) in sums
                 product === nothing ? (term.f isa Weight || push!(factors, term)) :
@@ -1209,7 +1209,7 @@ function estimated(::cuTileGenerator, claim::Claim, target, g::GroupView)
     g = c.g
     workspaces = Dict{Any, Workspace}()
     kernels = schedule_kernels(plain, workspaces; held = Int[r for r in keyed_folds(c) if g.values[r].into isa Load])
-    roots = [g.terms[m] for m in members(g) if haskey(g.terms, m)]
+    roots = group_terms(g)
     # A fold whose mask skips steps of its sweep (`live_steps`) does its sums,
     # and the folds it recomputes, and loads what it reads along the sweep, in
     # the share of the steps it takes; folds alike in their masks share what
@@ -1218,17 +1218,17 @@ function estimated(::cuTileGenerator, claim::Claim, target, g::GroupView)
     classes = Dict{String, Vector{Int}}()
     foreach(r -> push!(get!(classes, string(mask_condition(c, r)), Int[]), r), g.reductions)
     recomputed = recomputed_flops(c, [g.terms[m] for m in members(g) if haskey(g.terms, m) && !(m in g.reductions)]) +
-        sum(rs -> live[first(rs)] * recomputed_flops(c, [g.terms[r] for r in rs]), values(classes); init = 0.0)
+        sum(rs -> live[first(rs)] * recomputed_flops(c, [t for r in rs for t in member_terms(g, r)]), values(classes); init = 0.0)
     swept_axes = [a for ax in s.tiling if ax.reduced for a in ax.axes]
     # Each value's loads, with the member that loads it, found once: asked of
     # each buffer of each kernel, a pass over every load of the group each, a
     # group that sums many values priced in their number squared.
     loading = Dict{Int, Vector{Tuple{Int, Load}}}()
-    for m in members(g), t in (haskey(g.terms, m) ? loads(g.terms[m]) : Load[])
+    for m in members(g), root in member_terms(g, m), t in loads(root)
         push!(get!(() -> Tuple{Int, Load}[], loading, t.value), (m, t))
     end
     loads_of(v) = get(loading, v, Tuple{Int, Load}[])
-    recomputed_loads = Set{Load}(l for m in members(g) if haskey(g.terms, m) for t in subterms((g.terms[m],); nested = true) if t isa Recomputed
+    recomputed_loads = Set{Load}(l for t in subterms(group_terms(g); nested = true) if t isa Recomputed
         for l in loads(t.body))
     function share(v)
         f = 0.0

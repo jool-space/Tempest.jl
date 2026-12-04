@@ -28,6 +28,7 @@ next to it; for a write, an integer or a range at least a length on, so that
 the two write apart.
 """
 function slid(a::T, b::T) where {T <: Union{Select, Update}}
+    a isa Update && a.guarded != b.guarded && return nothing
     length(a.indices) == length(b.indices) || return nothing
     differ = findall(k -> !isequal(a.indices[k], b.indices[k]), eachindex(a.indices))
     length(differ) == 1 || return nothing
@@ -107,7 +108,8 @@ repeats_or_slides(nodes, id, p, periods) =
 # elements, and a selection's integers, of which one may slide.
 op_class(@nospecialize(op)) = op
 op_class(::Constant) = nothing
-op_class(op::Union{Select, Update}) = (typeof(op), map_elements(i -> i isa Integer ? nothing : i isa AbstractRange ? length(i) : i, op.indices))
+op_class(op::Select) = (Select, map_elements(i -> i isa Integer ? nothing : i isa AbstractRange ? length(i) : i, op.indices))
+op_class(op::Update) = (Update, op.guarded, map_elements(i -> i isa Integer ? nothing : i isa AbstractRange ? length(i) : i, op.indices))
 
 # Nodes alike may be: of one operation's type, shape and element type, their
 # operations of one class. Hashed as a `Key`, by code compiled once whatever
@@ -306,19 +308,22 @@ function written(nodes, reads, w0, p, periods, x, y, wanted, varies)
     u = nodes[y]
     o = y - w0 + 1
     state = StateRead(x, o)
-    u.op isa Update && first(reads[o]) == state && !(state in reads[o][2:end]) || return nothing
+    u.op isa Update || return nothing
+    u_reads = update_inputs(u.op, reads[o])
+    u_reads.contents == state && u_reads.values != state && !(state in u_reads.indices) && u_reads.guard != state || return nothing
     count(rs -> state in rs, reads) == 1 && !any(rs -> OwnRead(o) in rs, reads) || return nothing
     j = slid(u.op, nodes[y + p].op)
     j === nothing && return nothing
     i = u.op.indices[j]
     d = first((nodes[y + p].op::Update).indices[j]) - first(i)
-    all(k -> isequal((nodes[y + k * p].op::Update).indices, Base.setindex(u.op.indices, i .+ k * d, j)), 1:(periods - 1)) || return nothing
+    all(k -> (nodes[y + k * p].op::Update).guarded == u.op.guarded &&
+        isequal((nodes[y + k * p].op::Update).indices, Base.setindex(u.op.indices, i .+ k * d, j)), 1:(periods - 1)) || return nothing
     all(r -> step_offset(r, w0, p) != o || r == y + (periods - 1) * p, wanted) || return nothing
     # What it writes the step computes; each index array is the same at
     # every step, or one the step computes, as `positions[:, b]` is.
-    v = reads[o][2]
+    v = u_reads.values
     v isa OwnRead && varies[v.offset] || return nothing
-    all(r -> !(r isa StateRead), reads[o][3:end]) || return nothing
+    all(r -> !(r isa StateRead), u_reads.indices) && !(u_reads.guard isa StateRead) || return nothing
     Written((x, y), o, j, i, d)
 end
 
@@ -606,10 +611,13 @@ function rolled_window(nodes::Vector{Node}, backward, window, required)
     stacked_at(x) = x < w0 ? x : varies[x - w0 + 1] ? w0 + hoisted + findfirst(==(x - w0 + 1), offsets) - 1 : place[x]
     for w in writes
         u = nodes[w0 + w.offset - 1]
+        u_op = u.op::Update
+        u_ins = update_inputs(u_op, u.inputs)
         arrays(k) = (stacked_at(u.inputs[k]), u.inputs[k] >= w0 && varies[u.inputs[k] - w0 + 1])
         # The steps in the order the loop stacks what they write.
         positions = [w.first .+ ((d < 0 ? periods - s + 1 : s) - 1) * w.step for s in 1:periods]
-        final = joined_write(Tape(rolled), first(w.state), (u.op::Update).indices, arrays, stacked_at(u.inputs[2]), w.index, positions)
+        guard = u_ins.guard === nothing ? nothing : (stacked_at(u_ins.guard), u_ins.guard >= w0 && varies[u_ins.guard - w0 + 1])
+        final = joined_write(Tape(rolled), first(w.state), u_op.indices, arrays, stacked_at(u_ins.values), w.index, positions; guard)
         at[w0 + w.offset - 1 + (periods - 1) * p] = final
     end
     for r in sort!(collect(wanted))

@@ -56,7 +56,7 @@ function exchanged(c::Context, folds, σ, km, d)
         v = values[r]
         terms[r] = t
         placement[r] = map(e -> IR.substitute(e, σ, d), g.placement[r])
-        values[r] = ValueView(v.eltype, v.dims, v.scalar, v.stored, v.fold, (km,), v.keyed, v.into, v.scan, v.masked, v.observed, v.carried)
+        values[r] = ValueView(v.eltype, v.dims, v.scalar, v.stored, v.fold, (km,), v.keyed, v.into, v.guard, v.scan, v.masked, v.observed, v.carried)
     end
     Context(GroupView(g.kind, g.domain, g.reductions, g.outputs, terms, g.phase, g.primary_axes, values, placement, g.bytes, g.reference), c.s, c.held, c.approx)
 end
@@ -142,7 +142,7 @@ function renamed_parts(t::Recomputed, σ, d, known)
 end
 
 # The folds whose statistics member `m` reads.
-statistics_read(g::GroupView, m) = [s.value for s in subterms((g.terms[m],); nested = true) if s isa Stat]
+statistics_read(g::GroupView, m) = [s.value for s in subterms(member_terms(g, m); nested = true) if s isa Stat]
 
 # Whether fold `r`'s value can take the additions of a sweep: what reads it in
 # the group are outputs of it alone, which a launch after the sweep computes

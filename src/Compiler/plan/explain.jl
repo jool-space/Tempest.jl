@@ -9,7 +9,7 @@ end
 
 describe_fold(d::Reduction) = string(fold_name(d.fold), " over axes ", d.reduced)
 describe_fold(d::Scan) = string("cumulative ", scan_summary(d.fold, d.axes, d.reverse, d.exclusive))
-describe_fold(d::Keyed) = string(fold_name(d.fold), " by key [", join(map(string, d.key), ", "), "]",
+describe_fold(d::Keyed) = string(d.guard === nothing ? "" : "masked ", fold_name(d.fold), " by key [", join(map(string, d.key), ", "), "]",
     d.into === nothing ? "" : string(" into ", sprint(show_operand, d.into)))
 
 """
@@ -78,7 +78,8 @@ end
 function explain_members(io::IO, ::GroupKind, p::Plan, g::Group)
     graph = p.graph
     for r in sort(g.reductions; by = r -> (g.phase[r], r))
-        println(io, "  phase ", g.phase[r], ": ", describe_value(graph, r), " = ", describe_fold(graph.values[r].definition), " of ", g.terms[r])
+        when = haskey(g.guards, r) ? string(" when ", g.guards[r]) : ""
+        println(io, "  phase ", g.phase[r], ": ", describe_value(graph, r), " = ", describe_fold(graph.values[r].definition), " of ", g.terms[r], when)
     end
     for m in g.outputs
         p.stored[m] || continue

@@ -229,7 +229,7 @@ tile_axis_of(c::Context, n) = findfirst(ax -> n in ax.axes, c.s.tiling)
 
 kept_axes(c::Context) = [i for i in eachindex(c.s.tiling) if !c.s.tiling[i].reduced]
 
-terms_of(c::Context, ms) = [c.g.terms[m] for m in ms]
+terms_of(c::Context, ms) = Term[t for m in ms for t in member_terms(c.g, m)]
 
 # A tile of one lane along every tile axis.
 unit_shape(c::Context) = ntuple(_ -> 1, length(c.s.tiling))
@@ -367,7 +367,7 @@ elementwise(c::Context, t::Load) =
 # Whether a schedule loads some value backward element by element, which a
 # schedule binding its axis to the grid views (see `preferred`).
 reads_backward_by_element(c::Context) =
-    any(l -> !gathers(l) && backward(l) && load_view(c, l.value, l.index) === nothing, (l for m in members(c.g) for l in loads(c.g.terms[m])))
+    any(l -> !gathers(l) && backward(l) && load_view(c, l.value, l.index) === nothing, (l for t in group_terms(c.g) for l in loads(t)))
 
 # Whether the generator can load `t`: as a view, or element by element when
 # it gathers, wraps, runs backward or, as the `index` of a gather, it is no
@@ -696,6 +696,7 @@ Base.@nospecializeinfer function scatter_tiles!(k, st, c::Context, rs, @nospecia
     isempty(rs) && return
     emit_tiles!(k, st, c, terms_of(c, rs), names, indices...)
     valid = tile_mask!(st, c, indices)
+    any(r -> c.g.values[r].guard !== nothing, rs) && !endswith(k.name, ", masked write") && (k.name *= ", masked write")
     for r in rs
         val = c.g.values[r]
         x = as_accumulator(st, names[c.g.terms[r]], val.eltype, term_eltype(c.g.terms[r], c.g), tile(c))
@@ -704,8 +705,15 @@ Base.@nospecializeinfer function scatter_tiles!(k, st, c::Context, rs, @nospecia
         at = address(val, c.g.placement[r], Domain(c.g.domain))
         lanes = :($(ct.broadcast_to)($(index_tile(k, c, at, indices)), $(tile(c))) .+ Int32(1))
         flat = argument!(k, flat_spec(c, r))
-        push!(st, val.fold isa Overwrite ? :($(tile_scatter)($flat, $lanes, $x; mask = $valid)) :
-            :($(ct.atomic_add)($flat, $lanes, $x; mask = $valid, memory_order = $(ct.MemoryOrder.Relaxed))))
+        mask = if val.guard === nothing
+            valid
+        else
+            m = gensym(:mask)
+            push!(st, :($m = $(over_tiles(&, (valid, names[val.guard])))))
+            m
+        end
+        push!(st, val.fold isa Overwrite ? :($(tile_scatter)($flat, $lanes, $x; mask = $mask)) :
+            :($(ct.atomic_add)($flat, $lanes, $x; mask = $mask, memory_order = $(ct.MemoryOrder.Relaxed))))
     end
 end
 
@@ -719,7 +727,7 @@ const BOX_LANES = 16
 
 function box_axes(c::Context, r)
     val = c.g.values[r]
-    val.fold isa SumFold && !val.scalar && 1 <= length(val.dims) <= 5 || return nothing
+    val.fold isa SumFold && val.guard === nothing && !val.scalar && 1 <= length(val.dims) <= 5 || return nothing
     P = c.g.placement[r]
     dense = map(P) do e
         e.constant == 0 && length(e.terms) == 1 && e.terms[1].first isa Var && e.terms[1].second == 1 || return nothing

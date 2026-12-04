@@ -62,7 +62,7 @@ end
 # the contents it starts from over them; its iteration is narrowed where it is
 # formed.
 narrow(d::Keyed, @nospecialize(dims)) = Keyed(d.fold, d.operand, d.iteration, map_elements(k -> d.key[k], wide_axes(dims)),
-    d.into === nothing ? nothing : narrow(d.into, narrowing(dims, wide_axes(dims))))
+    d.into === nothing ? nothing : narrow(d.into, narrowing(dims, wide_axes(dims))), d.guard)
 
 # A scan ranges over its node's wide axes, as a map does; along an axis of
 # extent one, each position is its own prefix.
@@ -501,13 +501,14 @@ end
 # their wide axes, and the selection's formula over them, the key. Where the
 # elements are a value read in its storage order, they are taken over that
 # value's domain, so that a fold of them can join the kernel computing it.
-function keyed_elements(indices, k, inputs, input_dims, n, values)
+function keyed_elements(indices, k, inputs, input_dims, n, values; guard_input = nothing)
     dims = input_dims[k]
     d = Domain(dims)
     held = held_by_inputs(inputs, input_dims, d, values)
     index, iteration = narrowing(dims, wide_axes(dims))
     key = substituted(layout_index(Select(indices), dims, n.dims, d, held), index, iteration)
     elements = narrow(operand(inputs[k], dims, d), (index, iteration))
+    guard = guard_input === nothing ? nothing : narrow(operand(guard_input, dims, d), (index, iteration))
     in_storage_order = elements isa Read && values[elements.value].dims != iteration.extents &&
                        reads_storage(values[elements.value], elements.index, iteration.extents)
     if in_storage_order
@@ -515,27 +516,90 @@ function keyed_elements(indices, k, inputs, input_dims, n, values)
         at = delinearize(linear_index(own.extents, own), iteration.extents, own)
         key = substituted(key, at, own)
         elements = Read(elements.value, identity_index(own.extents))
+        guard === nothing || (guard = narrow(guard, (at, own)))
         iteration = own
     end
-    (elements, iteration.extents, key)
+    (elements, iteration.extents, key, guard)
 end
 
 # A scatter by index arrays adds each element at the position the selection
 # it is the adjoint of reads it from: a sum by key. Half-precision elements are
 # summed in Float32 and rounded once, after the fold.
 function scattered!(value!, op::Scatter, inputs, input_dims, n, values)
-    elements, iteration, key = keyed_elements(op.indices, 1, inputs, input_dims, n, values)
+    elements, iteration, key, _ = keyed_elements(op.indices, 1, inputs, input_dims, n, values)
     A = n.eltype <: HalfFloat ? Float32 : n.eltype
     sums = value!(Keyed(SumFold(), elements, iteration, key), n.dims, A; scalar = n.scalar)
     A === n.eltype && return sums
     value!(Pointwise(Cast{n.eltype}(), (operand(sums, n.dims, Domain(n.dims)),)), n)
 end
 
+# Detect whether an unguarded write of `ifelse(c, x, into[key])` (or the
+# swapped branch) reads back the contents it starts from at its own key.
+# Used by `mask_updates` via `lower(...; detect_masked)` so recognition runs
+# once at the program level with the exact address algebra of lowering.
+function detect_masked_write(values, elements, iteration, key, into)
+    into isa Read && elements isa Read || return nothing
+    def = values[elements.value].definition
+    def isa Pointwise && def.f === ifelse && length(def.operands) == 3 || return nothing
+    d = Domain(iteration)
+    into_at_key = substituted(into.index, key, d)
+    through(o::Read) = Read(o.value, substituted(o.index, elements.index, d))
+    through(o::IndexOperand{T}) where {T} = IndexOperand{T}(substitute(o.expr, elements.index, d))
+    through(o::Literal) = o
+    reads_into_at_key(o) = o isa Read && o.value == into.value && same_address(o.index, into_at_key)
+    cond, yes, no = through(def.operands[1]), through(def.operands[2]), through(def.operands[3])
+    eltype_of(values, cond) === Bool || return nothing
+    if reads_into_at_key(no)
+        return (elements.value, :no, cond == Literal(true))
+    elseif reads_into_at_key(yes)
+        return (elements.value, :yes, cond == Literal(false))
+    end
+    nothing
+end
+
+# Walk back from an `Update`'s value input through elementwise layout nodes to
+# the `Map(ifelse)` node that lowered to `target_val`. Never looks through
+# `stopgrad` or `Stated` maps, whose derivatives differ from their values'.
+function unwrap_to_ifelse(nodes::Vector{Node}, start_id::Int, target_val::Int, access::Vector{Access})
+    chain = Int[]
+    cur = start_id
+    while true
+        n = nodes[cur]
+        if n.op isa Map && n.op.f === ifelse && isassigned(access, cur) && access[cur] isa ValueAccess && access[cur].value == target_val
+            return (cur, reverse!(chain))
+        elseif n.op isa Union{Reshape, Permute, Select} ||
+               (n.op isa Map && n.op.f === identity && nodes[only(n.inputs)].eltype === n.eltype)
+            push!(chain, cur)
+            cur = first(n.inputs)
+        else
+            return nothing
+        end
+    end
+end
+
 # A write by index arrays places each element at the position the selection
 # reads, over the contents written: an overwrite by key into them.
-function written!(value!, op::Update, inputs, input_dims, n, values)
-    elements, iteration, key = keyed_elements(op.indices, 2, inputs, input_dims, n, values)
-    value!(Keyed(Overwrite(), elements, iteration, key, operand(inputs[1], n.dims, Domain(n.dims))), n)
+function written!(value!, op::Update, inputs, input_dims, n, values;
+        detect_masked = nothing, orig_id = nothing, node_id = 0, nodes = nothing, access = nothing)
+    u = update_inputs(op, inputs)
+    elements, iteration, key, guard = keyed_elements(op.indices, 2, inputs, input_dims, n, values; guard_input = u.guard)
+    into = operand(u.contents, n.dims, Domain(n.dims))
+    if detect_masked !== nothing && !op.guarded && orig_id[node_id] != 0
+        hit = detect_masked_write(values, elements, iteration, key, into)
+        if hit !== nothing
+            target_val, branch, always_write = hit
+            u_node = update_inputs(op, nodes[node_id].inputs)
+            unwrapped = unwrap_to_ifelse(nodes, u_node.values, target_val, access)
+            if unwrapped !== nothing
+                ifelse_id, chain = unwrapped
+                if orig_id[ifelse_id] != 0 && all(cid -> orig_id[cid] != 0, chain)
+                    detect_masked[orig_id[node_id]] = (orig_id[ifelse_id], Int[orig_id[cid] for cid in chain], branch, always_write)
+                end
+            end
+        end
+    end
+    guard == Literal(true) && (guard = nothing)
+    value!(Keyed(Overwrite(), elements, iteration, key, into, guard), n)
 end
 
 # A product is a sum fold of a pointwise product: over the domain of the
@@ -646,9 +710,10 @@ is_power_of_two(x) = abs(significand(x)) == 1
 # product takes the steps as a batch; and the state is a `Carry`, the value
 # the step computes one step back. So below the program level a recurrence
 # is values over its steps like any others, and one definition, `Carried`.
-function inline_loops(p::Program)
-    any(n -> n.op isa Loop, p.nodes) || return p
+function inline_loops_mapped(p::Program)
+    any(n -> n.op isa Loop, p.nodes) || return (p, collect(eachindex(p.nodes)))
     nodes = Node[]
+    orig_id = Int[]
     new = zeros(Int, length(p.nodes))
     spliced = IdDict{LoopBody, Vector{Int}}()
     backward = BitSet()
@@ -657,17 +722,21 @@ function inline_loops(p::Program)
             new[id] = get!(spliced, n.op.body) do
                 from = length(nodes) + 1
                 results = splice_step!(nodes, n.op.body, map(i -> new[i], n.inputs))
+                append!(orig_id, zeros(Int, length(nodes) - from + 1))
                 id in p.backward && union!(backward, from:length(nodes))
                 results
             end[n.op.result]
         else
             push!(nodes, Node(n.op, map(i -> new[i], n.inputs), n.dims, n.eltype, n.scalar))
+            push!(orig_id, id)
             new[id] = length(nodes)
             id in p.backward && push!(backward, new[id])
         end
     end
-    Program(nodes, map(i -> new[i], p.arguments), map(i -> new[i], p.results), p.input_structure, p.output_structure, backward, p.writes, p.gradients)
+    (Program(nodes, map(i -> new[i], p.arguments), map(i -> new[i], p.results), p.input_structure, p.output_structure, backward, p.writes, p.gradients), orig_id)
 end
+
+inline_loops(p::Program) = first(inline_loops_mapped(p))
 
 # The nodes of a loop's step over its steps, appended to `nodes`, the loop's
 # inputs at `inputs`; the node of each of its results.
@@ -758,7 +827,7 @@ function splice_step!(nodes, body::LoopBody, inputs)
         elseif op isa Scatter
             emit!(Scatter((op.indices..., 1:steps)), ins, over(n), n.eltype)
         elseif op isa Update
-            emit!(Update((op.indices..., 1:steps)), ins, over(n), n.eltype)
+            emit!(Update((op.indices..., 1:steps), op.guarded), ins, over(n), n.eltype)
         elseif op isa Union{Reshape, Accumulate}
             emit!(op, ins, over(n), n.eltype)
         else
@@ -907,7 +976,9 @@ function batched_indexing!(tape::Tape, n::Node, step_nodes, ins, computed, steps
         r = record(Select(indices), (merged_array(ins[1]), others..., linear.id), (dims..., nodes[linear.id].dims...), T)
         identity_order(order) ? r : record(Permute(Tuple(invperm(collect(order)))), (r,), (n.dims..., steps), T)
     elseif op isa Update
-        unmerged(record(Update(indices), (merged_array(ins[1]), reordered(ins[2]), others..., linear.id), merged, T))
+        u_ins = update_inputs(op, ins)
+        tail = u_ins.guard === nothing ? (others..., linear.id) : (others..., linear.id, reordered(u_ins.guard))
+        unmerged(record(Update(indices, op.guarded), (merged_array(u_ins.contents), reordered(u_ins.values), tail...), merged, T))
     else
         unmerged(record(Scatter(indices), (reordered(ins[1]), others..., linear.id), merged, T))
     end
@@ -943,8 +1014,8 @@ end
 
 The program at the index level.
 """
-function lower(p::Program)
-    p = inline_loops(p)
+function lower(p::Program; detect_masked = nothing)
+    p, orig_id = inline_loops_mapped(p)
     nodes = p.nodes
     keep = live(nodes, p.results)
     values = Value[]
@@ -1000,12 +1071,15 @@ function lower(p::Program)
             LiteralAccess(convert(n.eltype, op.f(map(a -> a.value, inputs)...)))
         elseif op isa Map && (arithmetic = index_arithmetic(op.f, inputs, input_dims, n, d)) !== nothing
             arithmetic
-        elseif op isa Map && op.f isa Union{typeof(identity), typeof(stopgrad)} && nodes[only(n.inputs)].eltype === n.eltype
+        elseif op isa Map && (op.f === identity || (detect_masked === nothing && op.f === stopgrad)) && nodes[only(n.inputs)].eltype === n.eltype
             # Filling out to a larger shape is a formula, as a layout is. A
-            # stopped gradient is its input once the program is differentiated.
+            # stopped gradient is its input once the program is differentiated,
+            # but stays opaque during masked-write recognition so derivatives
+            # are preserved.
             fill_out(only(inputs), only(input_dims), d)
-        elseif op isa Map && op.f isa Stated
-            # So is a result whose derivative was stated.
+        elseif op isa Map && op.f isa Stated && detect_masked === nothing
+            # So is a result whose derivative was stated (also opaque during
+            # masked-write recognition).
             fill_out(first(inputs), first(input_dims), d)
         elseif op isa Map
             value!(map_definition(op.f, map((a, dims) -> operand(a, dims, d), inputs, input_dims), n.eltype), n)
@@ -1025,9 +1099,11 @@ function lower(p::Program)
         elseif op isa Scatter && indexed_by_positions(op)
             placement!(value!, op.indices, only(inputs), Literal(zero(n.eltype)), n, d)
         elseif op isa Update && indexed_by_positions(op)
-            placement!(value!, op.indices, inputs[2], operand(inputs[1], n.dims, d), n, d)
+            @assert !op.guarded
+            u = update_inputs(op, inputs)
+            placement!(value!, op.indices, u.values, operand(u.contents, n.dims, d), n, d)
         elseif op isa Update
-            written!(value!, op, inputs, input_dims, n, values)
+            written!(value!, op, inputs, input_dims, n, values; detect_masked, orig_id, node_id = id, nodes, access)
         elseif op isa Union{Reshape, Permute, Select}
             held = held_by_inputs(inputs, input_dims, d, values)
             taken(compose(first(inputs), layout_index(op, n.dims, first(input_dims), d, held), d), values, d)

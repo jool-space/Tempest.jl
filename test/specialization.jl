@@ -35,7 +35,7 @@ end
         d = v.definition
         d isa C.Reduction && @test C.Reduction(d.fold, d.operand, narrow(d.iteration), narrow(d.reduced)) === d
         d isa C.Scan && @test C.Scan(d.fold, d.operand, narrow(d.axes), d.reverse, d.exclusive) === d
-        d isa C.Keyed && @test C.Keyed(d.fold, d.operand, narrow(d.iteration), d.key, d.into) === d
+        d isa C.Keyed && @test C.Keyed(d.fold, d.operand, narrow(d.iteration), d.key, d.into, d.guard) === d
     end
 end
 

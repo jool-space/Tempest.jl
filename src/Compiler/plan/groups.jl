@@ -163,14 +163,22 @@ struct Group
     outputs::Vector{Int}
     terms::Dict{Int, Term}
     phase::Dict{Int, Int}
+    guards::Dict{Int, Term}
     # Compiled once, whatever the rank of the domain.
-    Group(@nospecialize(kind), @nospecialize(domain), reductions, outputs, terms, phase) =
-        new(kind, int_tuple(domain), reductions, outputs, terms, phase)
+    Group(@nospecialize(kind), @nospecialize(domain), reductions, outputs, terms, phase, guards = Dict{Int, Term}()) =
+        new(kind, int_tuple(domain), reductions, outputs, terms, phase, guards)
 end
 
-Group(@nospecialize(kind), @nospecialize(domain)) = Group(kind, domain, Int[], Int[], Dict{Int, Term}(), Dict{Int, Int}())
+Group(@nospecialize(kind), @nospecialize(domain)) = Group(kind, domain, Int[], Int[], Dict{Int, Term}(), Dict{Int, Int}(), Dict{Int, Term}())
 
 members(g::Group) = [g.reductions; g.outputs]
+
+"The terms member `m` of `g` evaluates over its domain: its own term, and its guard where `m` is a masked fold by key."
+Implement.member_terms(g::Group, m) = !haskey(g.terms, m) ? () :
+    haskey(g.guards, m) ? (g.terms[m], g.guards[m]) : (g.terms[m],)
+
+"All terms evaluated by the members of `g` (each member's term and any guard)."
+Implement.group_terms(g::Group) = Term[t for m in members(g) for t in member_terms(g, m)]
 
 "The axes a fold reduces, or a scan folds along."
 fold_axes(graph, r) = folded_axes(graph.values[r].definition)
@@ -341,7 +349,10 @@ function direct_reads(graph, g::Group)
     reads = Set{Int}()
     for v in members(g)
         if haskey(g.terms, v)
-            union!(reads, stored_reads(g.terms[v]), keyed_reads(graph, v))
+            for t in member_terms(g, v)
+                union!(reads, stored_reads(t))
+            end
+            union!(reads, keyed_reads(graph, v))
         else
             for o in operands(graph.values[v].definition)
                 union!(reads, read_values(o))

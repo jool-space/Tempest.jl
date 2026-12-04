@@ -149,7 +149,7 @@ whose index differs from step to step are merged into one, which the write
 indexes by the linear index of each element's position along them (see
 `linear_index`); the other axes it indexes as each step does.
 """
-function joined_write(tape::Tape, x::Int, indices, arrays, values::Int, j, positions)
+function joined_write(tape::Tape, x::Int, indices, arrays, values::Int, j, positions; guard = nothing)
     nodes = tape.nodes
     A, T, P = nodes[x].dims, nodes[x].eltype, length(positions)
     stepwise(k) = indices[k] isa IndexInput && last(arrays(indices[k].input))
@@ -173,6 +173,18 @@ function joined_write(tape::Tape, x::Int, indices, arrays, values::Int, j, posit
     written = (V[1:outer]..., prod(inner) * P, V[(outer + length(inner) + 1):(end - 1)]...)
     nodes[values].dims == written || (values = record!(tape, Reshape(), (values,), written, nodes[values].eltype))
     nodes[values].eltype === T || (values = record!(tape, Map(Cast{T}()), (values,), written, T))
+    guard_id = if guard === nothing
+        nothing
+    else
+        gid, gvaries = guard
+        if !gvaries
+            gid = record!(tape, Reshape(), (gid,), (nodes[gid].dims..., 1), Bool)
+            gid = record!(tape, Map(identity), (gid,), V, Bool)
+        end
+        gid = issorted(perm) ? gid : record!(tape, Permute(perm), (gid,), map(d -> V[d], perm), Bool)
+        nodes[gid].dims == written || (gid = record!(tape, Reshape(), (gid,), written, Bool))
+        gid
+    end
     # The other indices as each step has them, their index arrays the write's.
     others = Int[]
     renumbered(i) = i isa IndexInput ? (push!(others, first(arrays(i.input))); IndexInput(1 + length(others))) : i
@@ -181,7 +193,7 @@ function joined_write(tape::Tape, x::Int, indices, arrays, values::Int, j, posit
     only_one_differs = a == b
     following = all(r -> r isa Integer || step(r) == 1, positions) && all(s -> first(positions[s + 1]) == last(positions[s]) + 1, 1:(P - 1))
     if only_one_differs && following
-        return update(TracedArray(tape, x), (head..., first(first(positions)):last(last(positions)), tail...), others, values)
+        return update(TracedArray(tape, x), (head..., first(first(positions)):last(last(positions)), tail...), others, values, guard_id)
     end
     # Else of the axes from `a` to `b` merged, by the linear index of each
     # element's position along them, its axes in their block, the steps last.
@@ -199,7 +211,7 @@ function joined_write(tape::Tape, x::Int, indices, arrays, values::Int, j, posit
     linear = linear_index(components, A[a:b])
     push!(others, record!(tape, Reshape(), (linear.id,), (prod(inner) * P,), node(linear).eltype))
     merged = TracedArray(tape, record!(tape, Reshape(), (x,), (A[1:(a - 1)]..., prod(A[a:b]), A[(b + 1):end]...), T))
-    w = update(merged, (head..., IndexInput(1 + length(others)), tail...), others, values)
+    w = update(merged, (head..., IndexInput(1 + length(others)), tail...), others, values, guard_id)
     record!(tape, Reshape(), (w,), A, T)
 end
 
@@ -239,13 +251,150 @@ The contents of `x` with the elements that `indices` select replaced by those
 of node `v`, an array of the selection's shape and the element type of `x`.
 `indices` are a selection's, its index arrays the nodes `inputs`.
 """
-function update(@nospecialize(x::TracedArray), indices, inputs, v::Int)
-    full = isempty(inputs) && length(indices) == ndims(x) &&
+function update(@nospecialize(x::TracedArray), indices, inputs, v::Int, guard::Union{Nothing, Int} = nothing)
+    full = guard === nothing && isempty(inputs) && length(indices) == ndims(x) &&
         all(k -> indices[k] isa AbstractRange && indices[k] == 1:size(x, k), 1:ndims(x))
     full && return v
-    # The write's index arrays follow the contents written among its inputs.
+    # The write's index arrays follow the contents written among its inputs,
+    # with any guard last.
     written = map(i -> i isa IndexInput ? IndexInput(i.input + 1) : i, Tuple(indices))
-    record!(x.tape, Update(written), (x.id, v, inputs...), x.dims, eltype(x))
+    tail = guard === nothing ? inputs : (inputs..., guard)
+    record!(x.tape, Update(written, guard !== nothing), (x.id, v, tail...), x.dims, eltype(x))
+end
+
+unguarded_keyed_update(n::Node) = n.op isa Update && !n.op.guarded && any(i -> i isa IndexInput, n.op.indices)
+
+function has_unguarded_keyed(nodes::Vector{Node}, lo::Int, seen = Base.IdSet{LoopBody}())
+    for id in lo:length(nodes)
+        n = nodes[id]
+        unguarded_keyed_update(n) && return true
+        if n.op isa Loop && !(n.op.body in seen)
+            push!(seen, n.op.body)
+            has_unguarded_keyed(n.op.body.program.nodes, 1, seen) && return true
+        end
+    end
+    false
+end
+
+"""
+    mask_updates(nodes, backward, lo, required) -> (nodes, backward, at)
+
+Recognize masked keyed writes (`cache[key] = ifelse(c, x, cache[key])` or the
+swapped branch) among `nodes[lo:end]` once at the program level, rewriting each
+matching `Update` to a guarded `Update` so lowering, both interpreters, and
+`pullback` share the same masked-write semantics. Uses `lower` directly to
+decide read-back address equality (no second address algebra). Returns `nodes`
+unchanged when nothing matches.
+"""
+function mask_updates(nodes::Vector{Node}, backward::BitSet, lo::Int, required)
+    has_unguarded_keyed(nodes, lo) || return (nodes, backward, collect(eachindex(nodes)))
+    # First rewrite any LoopBody programs referenced in `lo:end`.
+    rewritten_bodies = IdDict{LoopBody, LoopBody}()
+    body_changed = false
+    for id in lo:length(nodes)
+        n = nodes[id]
+        n.op isa Loop || continue
+        body = n.op.body
+        haskey(rewritten_bodies, body) && continue
+        bp = body.program
+        bnodes, bback, bat = mask_updates(bp.nodes, bp.backward, 1, [bp.results; bp.arguments])
+        if bnodes !== bp.nodes
+            body_changed = true
+            new_bp = prune(Program(bnodes, map(a -> bat[a], bp.arguments), map(r -> bat[r], bp.results),
+                bp.input_structure, bp.output_structure, bback, bp.writes, bp.gradients))
+            rewritten_bodies[body] = LoopBody(new_bp, body.steps, body.carried, body.sliced, body.reverse)
+        else
+            rewritten_bodies[body] = body
+        end
+    end
+    if body_changed
+        nodes = Node[id >= lo && n.op isa Loop ? Node(Loop(rewritten_bodies[n.op.body], n.op.result), n.inputs, n.dims, n.eltype, n.scalar) : n
+                     for (id, n) in enumerate(nodes)]
+    end
+    candidates = Int[id for id in lo:length(nodes) if unguarded_keyed_update(nodes[id])]
+    isempty(candidates) && return (nodes, backward, collect(eachindex(nodes)))
+    # Ask existing lowering to identify masked writes and their ifelse/branch.
+    tmp_nodes = any(n -> n.op isa Placeholder, nodes) ?
+        Node[n.op isa Placeholder ? Node(Argument(), (), n.dims, n.eltype, n.scalar) : n for n in nodes] : nodes
+    tmp_args = Int[id for (id, n) in enumerate(tmp_nodes) if n.op isa Argument]
+    tmp_results = unique(Int[required; candidates])
+    detected = Dict{Int, Tuple{Int, Vector{Int}, Symbol, Bool}}()
+    lower(Program(tmp_nodes, tmp_args, tmp_results, nothing, nothing, backward); detect_masked = detected)
+    filter!(p -> p.first >= lo, detected)
+    isempty(detected) && return (nodes, backward, collect(eachindex(nodes)))
+    out = Node[nodes[id] for id in 1:(lo - 1)]
+    out_back = BitSet(i for i in backward if i < lo)
+    at = zeros(Int, length(nodes))
+    at[1:(lo - 1)] .= 1:(lo - 1)
+    emit!(n::Node, in_back::Bool) = (push!(out, n); idx = length(out); in_back && push!(out_back, idx); idx)
+    function replay_layout(cur::Int, chain::Vector{Int}, T::DataType, in_back::Bool)
+        for cid in chain
+            cn = nodes[cid]
+            cur = if cn.op isa Union{Reshape, Permute}
+                emit!(Node(cn.op, (cur,), cn.dims, T, cn.scalar), in_back)
+            elseif cn.op isa Select
+                emit!(Node(cn.op, (cur, map(i -> at[i], Base.tail(cn.inputs))...), cn.dims, T, cn.scalar), in_back)
+            elseif cn.op isa Map
+                emit!(Node(Map(identity), (cur,), cn.dims, T, cn.scalar), in_back)
+            else
+                error("unexpected node $(cn.op) in masked write layout chain")
+            end
+        end
+        cur
+    end
+    for id in lo:length(nodes)
+        n = nodes[id]
+        in_back = id in backward
+        if !haskey(detected, id)
+            at[id] = emit!(Node(n.op, map(i -> at[i], n.inputs), n.dims, n.eltype, n.scalar), in_back)
+            continue
+        end
+        ifelse_id, chain, branch, always_write = detected[id]
+        u = update_inputs(n.op::Update, n.inputs)
+        ifn = nodes[ifelse_id]
+        cond_id, yes_id, no_id = ifn.inputs
+        kept_id = branch === :no ? yes_id : no_id
+        k = at[kept_id]
+        kn = out[k]
+        val_at_if = if kn.eltype !== ifn.eltype
+            emit!(Node(Map(Cast{ifn.eltype}()), (k,), ifn.dims, ifn.eltype, ifn.scalar), in_back)
+        elseif kn.dims != ifn.dims || kn.scalar != ifn.scalar
+            emit!(Node(Map(identity), (k,), ifn.dims, ifn.eltype, ifn.scalar), in_back)
+        else
+            k
+        end
+        new_v = replay_layout(val_at_if, chain, ifn.eltype, in_back)
+        mapped_indices = map(i -> at[i], u.indices)
+        if always_write
+            at[id] = emit!(Node(Update(n.op.indices, false), (at[u.contents], new_v, mapped_indices...), n.dims, n.eltype, n.scalar), in_back)
+        else
+            c = at[cond_id]
+            cn = out[c]
+            if branch === :yes
+                c = emit!(Node(Map(!), (c,), cn.dims, Bool, cn.scalar), in_back)
+                cn = out[c]
+            end
+            guard_at_if = (cn.dims != ifn.dims || cn.scalar != ifn.scalar) ?
+                emit!(Node(Map(identity), (c,), ifn.dims, Bool, ifn.scalar), in_back) : c
+            new_guard = replay_layout(guard_at_if, chain, Bool, in_back)
+            at[id] = emit!(Node(Update(n.op.indices, true), (at[u.contents], new_v, mapped_indices..., new_guard), n.dims, n.eltype, n.scalar), in_back)
+        end
+    end
+    (out, out_back, at)
+end
+
+function mask_updates!(tape::Tape, lo::Int, required)
+    masked_nodes, masked_backward, at = mask_updates(tape.nodes, tape.backward, lo, required)
+    masked_nodes === tape.nodes && return identity
+    place = zeros(Int, length(masked_nodes))
+    place[1:(lo - 1)] .= 1:(lo - 1)
+    for id in lo:length(masked_nodes)
+        n = masked_nodes[id]
+        push!(tape.nodes, Node(n.op, map(x -> place[x], n.inputs), n.dims, n.eltype, n.scalar))
+        place[id] = length(tape.nodes)
+        id in masked_backward && push!(tape.backward, place[id])
+    end
+    r -> place[at[r]]
 end
 
 # The node holding `v`, a number, a handle or an array, with element type `T`.

@@ -388,8 +388,8 @@ function overwritable(graph, g::Group, r)
     o isa Read && isempty(gathered_values(o)) || return nothing
     b = o.value
     graph.values[b].eltype == val.eltype && reads_storage(graph.values[b], o.index, val.dims) || return nothing
-    others = Group(g.kind, g.domain, filter(!=(r), g.reductions), g.outputs, g.terms, g.phase)
-    b in group_reads(graph, others) || b in stored_reads(g.terms[r]) || b in key_reads(graph, r) ? nothing : b
+    others = Group(g.kind, g.domain, filter(!=(r), g.reductions), g.outputs, g.terms, g.phase, g.guards)
+    b in group_reads(graph, others) || any(t -> b in stored_reads(t), member_terms(g, r)) || b in key_reads(graph, r) ? nothing : b
 end
 
 """
@@ -405,7 +405,7 @@ function writes_over(graph, g::Group, r, a)
     any(m -> a in keyed_reads(graph, m), members(g)) && return false
     D = Domain(g.domain)
     at = dense_address(graph.values[r].dims, placement(graph, g, r), D)
-    for m in members(g), t in subterms((g.terms[m],))
+    for m in members(g), t in subterms(member_terms(g, m))
         t isa Recomputed && a in stored_reads(t) && return false
         t isa Union{Load, Ix} && a in stored_reads(t) || continue
         t isa Load && t.value == a && !(a in indirect_values(t.index)) || return false

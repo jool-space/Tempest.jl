@@ -267,7 +267,7 @@ function noted(f, cx::Recording, graph, seed)
     empty!(n.stores), empty!(n.owners), empty!(n.roots), empty!(n.walks)
     g = f()
     # The group the plan holds has its outputs trimmed; the one noted is kept as formed.
-    kept = Group(g.kind, g.domain, g.reductions, copy(g.outputs), g.terms, g.phase)
+    kept = Group(g.kind, g.domain, g.reductions, copy(g.outputs), g.terms, g.phase, g.guards)
     g, Formed(seed, kept, direct_reads(graph, g), sort(n.stores), sort(n.owners), copy(n.roots), copy(n.walks))
 end
 

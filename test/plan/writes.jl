@@ -88,3 +88,435 @@ end
     @test args[1] == ref_args[1]
     @test args[2] == ref_args[2]
 end
+
+@testset "masked writes via Keyed guard" begin
+    # Helper matching Vallmo's respelled write_kv! (pre-loop gather at written slots).
+    function masked_kv_write!(cache, x, positions; ring::Bool = true)
+        Dh, Hkv, L, B = size(cache)
+        nT = size(x, 3)
+        P = eltype(positions)
+        slot_of(p) = ring ? (mod.(p .- one(P), P(L)) .+ one(P)) : p
+        offset = 0:L:((B - 1) * L)
+        if nT == 1
+            p_last = vec(positions)
+            has_valid = p_last .> 0
+            slot_last = ifelse.(has_valid, slot_of(p_last), one(P))
+            lin = slot_last .+ offset
+            fb = reshape(reshape(cache, Dh, Hkv, L * B)[:, :, lin], Dh, Hkv, 1, B)
+            vals = ifelse.(reshape(has_valid, 1, 1, 1, B), x, fb)
+            for b in axes(positions, 2)
+                cache[:, :, slot_last[b:b], b:b] = vals[:, :, :, b:b]
+            end
+            return cache
+        end
+        n_valid = vec(sum(positions .> 0; dims = 1))
+        t_last = max.(n_valid, 1)
+        has_valid = n_valid .> 0
+        p_last = vec(positions)[t_last .+ (0:B-1) .* nT]
+        slot_last = ifelse.(has_valid, slot_of(p_last), one(P))
+        s = Dh * Hkv
+        lin_x = reshape(1:s, Dh, Hkv, 1, 1) .+ reshape((t_last .- 1) .* s .+ (0:B-1) .* (s * nT), 1, 1, 1, B)
+        x_last = reshape(vec(x)[vec(lin_x)], Dh, Hkv, 1, B)
+        keep = ring ? ((positions .> 0) .& (positions .> reshape(p_last .- P(L), 1, B))) : (positions .> 0)
+        slots = ifelse.(keep, slot_of(positions), reshape(slot_last, 1, B))
+        x_new = ifelse.(reshape(keep, 1, 1, nT, B), x, x_last)
+        lin = vec(slots .+ reshape(offset, 1, B))
+        fb = reshape(reshape(cache, Dh, Hkv, L * B)[:, :, lin], Dh, Hkv, nT, B)
+        vals = ifelse.(reshape(has_valid, 1, 1, 1, B), x_new, fb)
+        for b in axes(positions, 2)
+            cache[:, :, slots[:, b], b:b] = vals[:, :, :, b:b]
+        end
+        cache
+    end
+
+    # Address equality ignores conservative Indirect bounds (lo, hi) but compares value & index.
+    a1 = C.IR.Affine(-1, (C.IR.Indirect(8, (), 1, 16) => 1,))
+    a2 = C.IR.Affine(-1, (C.IR.Indirect(8, (), -2147483647, 2147483647) => 1,))
+    a3 = C.IR.Affine(-1, (C.IR.Indirect(9, (), 1, 16) => 1,))
+    @test a1 != a2
+    @test C.IR.same_address(a1, a2)
+    @test !C.IR.same_address(a1, a3)
+
+    # Recognition, in-place donation, explain output, and bit-for-bit parity with Eager
+    # across (T, B), ring/non-ring, and idle sequences starting from non-empty state.
+    for ring in (true, false), (nT, B) in ((1, 1), (1, 4), (4, 1), (4, 4))
+        L = ring ? 8 : 16
+        K0 = Float32.(data(3, 2, L, B; scale = 1.0))
+        x = Float32.(data(3, 2, nT, B; scale = 0.5)) .+ 10.0f0
+        pos = zeros(Int32, nT, B)
+        for b in 1:B
+            if B > 1 && b == 2
+                # Idle sequence: all zeros; must leave cache[:, :, :, 2] bit-identical.
+                continue
+            end
+            nv = b == 1 ? nT : max(1, nT - 1)
+            pos[1:nv, b] .= Int32.(ring ? (6 .+ (0:nv-1)) : (3 .+ (0:nv-1)))
+        end
+        f(K, x, p) = masked_kv_write!(K, x, p; ring)
+        prog = trace(f, copy(K0), x, pos)
+        g = C.lower(prog)
+        ks = [v.definition for v in g.values if v.definition isa C.Keyed]
+        @test length(ks) == 1 && ks[1].guard !== nothing
+        @test occursin(" when ", sprint(show, MIME("text/plain"), g))
+
+        ex = prepare(prog, copy(K0), x, pos; target = T.CPUTarget())
+        @test length(ex.storage.donated) == 1 && isempty(ex.storage.staged) && length(ex.storage.overwrites) == 1
+        explained = sprint(explain, ex)
+        @test occursin("masked overwrite by key", explained)
+        @test occursin(" when ", explained)
+
+        got = outputs(execute!(ex))
+        ref = f(copy(K0), x, pos)
+        @test got == ref
+        B > 1 && @test got[:, :, :, 2] == K0[:, :, :, 2]
+        # IndexGraph interpreter also respects Keyed.guard.
+        @test all(==(ref), C.interpret(g, copy(K0), x, pos))
+    end
+
+    # Swapped ifelse branch `ifelse(c, cache[key], x)` negates guard and donates in place.
+    function swapped_write!(cache, x, idx, keep_old)
+        cache[:, idx] = ifelse.(reshape(keep_old, 1, :), cache[:, idx], x)
+        cache
+    end
+    C0 = Float32.(data(4, 12))
+    xs = Float32.(data(4, 3; scale = 0.7)) .+ 5.0f0
+    idx = Int32[2, 5, 9]
+    keep_old = Bool[true, false, true]
+    ex_sw = prepare(trace(swapped_write!, copy(C0), xs, idx, keep_old), copy(C0), xs, idx, keep_old;
+        target = T.CPUTarget())
+    @test length(ex_sw.storage.donated) == 1 && isempty(ex_sw.storage.staged)
+    @test outputs(execute!(ex_sw)) == swapped_write!(copy(C0), xs, idx, keep_old)
+
+    # Recomputed (unstored) guard `x .> 0` is recognized, inlined, and donated in place.
+    function positive_write!(cache, x, idx)
+        cache[:, idx] = ifelse.(x .> 0.0f0, x, cache[:, idx])
+        cache
+    end
+    xs_signed = Float32[-1.0 2.0 -3.0; 4.0 -5.0 6.0; -7.0 8.0 9.0; 10.0 11.0 -12.0]
+    ex_pos = prepare(trace(positive_write!, copy(C0), xs_signed, idx), copy(C0), xs_signed, idx;
+        target = T.CPUTarget())
+    @test length(ex_pos.storage.donated) == 1 && isempty(ex_pos.storage.staged)
+    @test outputs(execute!(ex_pos)) == positive_write!(copy(C0), xs_signed, idx)
+
+    # Slot-1 read-back (not at written key) and RMW (`cache[idx] .+ 1`) are NOT recognized
+    # as masked writes and stay staged.
+    function slot1_write!(cache, x, idx, c)
+        cache[:, idx] = ifelse.(reshape(c, 1, :), x, cache[:, 1:1])
+        cache
+    end
+    function rmw_write!(cache, idx)
+        cache[:, idx] = cache[:, idx] .+ 1.0f0
+        cache
+    end
+    g_s1 = C.lower(trace(slot1_write!, copy(C0), xs, idx, Bool[true, false, true]))
+    @test all(v -> !(v.definition isa C.Keyed) || v.definition.guard === nothing, g_s1.values)
+    g_rmw = C.lower(trace(rmw_write!, copy(C0), Int32[2, 2, 5]))
+    @test all(v -> !(v.definition isa C.Keyed) || v.definition.guard === nothing, g_rmw.values)
+    ex_rmw = prepare(trace(rmw_write!, copy(C0), Int32[2, 2, 5]), copy(C0), Int32[2, 2, 5];
+        target = T.CPUTarget())
+    @test isempty(ex_rmw.storage.donated) && length(ex_rmw.storage.staged) == 1
+    @test outputs(execute!(ex_rmw)) == rmw_write!(copy(C0), Int32[2, 2, 5])
+
+    # AD through a masked write: unique keys and uniform-c repeated keys (idle + padded).
+    function masked_loss(K, x, idx, c, w)
+        K2 = copy(K)
+        K2[:, idx] = ifelse.(reshape(c, 1, :), x, K2[:, idx])
+        sum(K2 .* w)
+    end
+    K_ad = Float64.(data(4, 10))
+    x_ad = Float64.(data(4, 3; scale = 0.5))
+    w_ad = Float64.(data(4, 10; scale = 0.8))
+    c_ad = Bool[true, false, true]
+    idx_ad = Int32[2, 5, 8]
+    l_ad, (gK, gx) = compile((K, x) -> Tempest.withgradient((a, b) -> masked_loss(a, b, idx_ad, c_ad, w_ad), K, x), K_ad, x_ad)(K_ad, x_ad)
+    @test l_ad ≈ masked_loss(K_ad, x_ad, idx_ad, c_ad, w_ad) rtol = 1e-12
+    expected_gK = copy(w_ad)
+    expected_gK[:, [2, 8]] .= 0.0
+    expected_gx = hcat(w_ad[:, 2], zeros(4), w_ad[:, 8])
+    @test gK ≈ expected_gK rtol = 1e-12
+    @test gx ≈ expected_gx rtol = 1e-12
+
+    # Uniform-c repeated keys (B = 2, T = 4: seq 1 padded at tail, seq 2 idle).
+    K_kv = Float64.(data(2, 2, 8, 2))
+    x_kv = Float64.(data(2, 2, 4, 2; scale = 0.4))
+    w_kv = Float64.(data(2, 2, 8, 2; scale = 0.7))
+    pos_kv = Int32[3 0; 4 0; 0 0; 0 0]
+    kv_loss(K, x) = (K2 = copy(K); masked_kv_write!(K2, x, pos_kv; ring = true); sum(K2 .* w_kv))
+    l_kv, (gK_kv, gx_kv) = compile((K, x) -> Tempest.withgradient(kv_loss, K, x), K_kv, x_kv)(K_kv, x_kv)
+    @test l_kv ≈ kv_loss(K_kv, x_kv) rtol = 1e-12
+    dK = Float64.(data(2, 2, 8, 2; scale = 0.3))
+    dx = Float64.(data(2, 2, 4, 2; scale = 0.3))
+    ε = 1e-6
+    @test sum(gK_kv .* dK) ≈ (kv_loss(K_kv .+ ε .* dK, x_kv) - kv_loss(K_kv .- ε .* dK, x_kv)) / (2ε) rtol = 1e-6
+    @test sum(gx_kv .* dx) ≈ (kv_loss(K_kv, x_kv .+ ε .* dx) - kv_loss(K_kv, x_kv .- ε .* dx)) / (2ε) rtol = 1e-6
+    # Idle sequence (b = 2) passes full gradient through cache and zero through x.
+    @test gK_kv[:, :, :, 2] ≈ w_kv[:, :, :, 2] rtol = 1e-12
+    @test gx_kv[:, :, :, 2] == zeros(2, 2, 4)
+
+    # Guard reading an array the program then updates in place: must not overwrite
+    # `flags` before the guard reads it (both direct and gathered guard).
+    function guard_reads_updated!(cache, x, idx, flags)
+        c = flags .> 0.5f0
+        cache[idx] = ifelse.(c, x, cache[idx])
+        flags .= flags .+ 1.0f0
+        flags
+    end
+    function guard_gathers_updated!(cache, x, idx, flags, perm)
+        c = flags[perm] .> 0.5f0
+        cache[idx] = ifelse.(c, x, cache[idx])
+        flags .= flags .+ 1.0f0
+        flags
+    end
+    let cache0 = zeros(Float32, 8), x0 = ones(Float32, 4), idx0 = Int32[2, 4, 6, 8],
+        flags0 = Float32[0, 1, 0, 1], perm0 = Int32[4, 3, 2, 1]
+        c_ref, f_ref = copy(cache0), copy(flags0)
+        guard_reads_updated!(c_ref, x0, idx0, f_ref)
+        c_got, f_got = copy(cache0), copy(flags0)
+        compile(guard_reads_updated!, c_got, x0, idx0, f_got; target = T.CPUTarget())(c_got, x0, idx0, f_got)
+        @test c_got == c_ref
+        @test f_got == f_ref
+
+        c_ref2, f_ref2 = copy(cache0), copy(flags0)
+        guard_gathers_updated!(c_ref2, x0, idx0, f_ref2, perm0)
+        c_got2, f_got2 = copy(cache0), copy(flags0)
+        compile(guard_gathers_updated!, c_got2, x0, idx0, f_got2, perm0; target = T.CPUTarget())(c_got2, x0, idx0, f_got2, perm0)
+        @test c_got2 == c_ref2
+        @test f_got2 == f_ref2
+    end
+
+    # Guard reading the cache itself must stay staged (cannot overwrite in place).
+    function guard_reads_cache!(cache, x, idx)
+        c = cache[idx] .> 0.0f0
+        cache[idx] = ifelse.(c, x, cache[idx])
+        cache
+    end
+    let cache0 = Float32[-1, 2, -3, 4, -5, 6, -7, 8], x0 = Float32[10, 20, 30, 40], idx0 = Int32[2, 4, 6, 8]
+        ex_grc = prepare(trace(guard_reads_cache!, copy(cache0), x0, idx0), copy(cache0), x0, idx0;
+            target = T.CPUTarget())
+        @test isempty(ex_grc.storage.donated) && length(ex_grc.storage.staged) == 1
+        @test outputs(execute!(ex_grc)) == guard_reads_cache!(copy(cache0), x0, idx0)
+    end
+
+    # Fallback read taken from an older version of the cache (before an intervening write)
+    # must NOT be recognized as a masked write and must stay staged.
+    function older_fallback!(cache, x, y, idx, jdx, c)
+        fb = cache[idx]
+        cache[jdx] = y
+        cache[idx] = ifelse.(c, x, fb)
+        cache
+    end
+    let cache0 = Float32[1, 2, 3, 4, 5, 6, 7, 8], x0 = Float32[10, 20, 30], y0 = Float32[100, 200, 300],
+        idx0 = Int32[2, 4, 6], jdx0 = Int32[4, 5, 6], c0 = Bool[true, false, true]
+        p_old = trace(older_fallback!, copy(cache0), x0, y0, idx0, jdx0, c0)
+        g_old = C.lower(p_old)
+        @test all(v -> !(v.definition isa C.Keyed) || v.definition.guard === nothing, g_old.values)
+        ex_old = prepare(p_old, copy(cache0), x0, y0, idx0, jdx0, c0; target = T.CPUTarget())
+        @test isempty(ex_old.storage.donated) && length(ex_old.storage.staged) == 1
+        @test outputs(execute!(ex_old)) == older_fallback!(copy(cache0), x0, y0, idx0, jdx0, c0)
+    end
+
+    # Guarded Update invariant: static indices cannot be guarded.
+    @test_throws ArgumentError C.Update((1:4,), true)
+
+    # Defect B: repeated keys with mixed guards — forward, both interpreters,
+    # and pullback follow one rule (inactive elements skipped; last active wins
+    # in order on CPU/interpreters).
+    @testset "repeated keys with mixed guards (CPU & both interpreters)" begin
+        function rep_loss(K, x, idx, c, w)
+            K2 = copy(K)
+            K2[idx] = ifelse.(c, x, K2[idx])
+            sum(K2 .* w)
+        end
+        function rep_loss_swapped(K, x, idx, c, w)
+            K2 = copy(K)
+            K2[idx] = ifelse.(c, K2[idx], x)
+            sum(K2 .* w)
+        end
+        K0 = zeros(Float64, 3)
+        x0 = [10.0, 20.0]
+        w0 = [1.0, 2.0, 3.0]
+        idx0 = Int32[2, 2]
+        cases = [
+            (Bool[true, false],  20.0, [1.0, 0.0, 3.0], [2.0, 0.0]),
+            (Bool[false, true],  40.0, [1.0, 0.0, 3.0], [0.0, 2.0]),
+            (Bool[false, false],  0.0, [1.0, 2.0, 3.0], [0.0, 0.0]),
+            (Bool[true, true],   40.0, [1.0, 0.0, 3.0], [0.0, 2.0]),
+        ]
+        ε = 1e-6
+        dK = [0.3, -0.7, 0.5]
+        dx = [0.4, -0.9]
+        for (c0, want_val, want_gK, want_gx) in cases
+            fwd = compile(rep_loss, K0, x0, idx0, c0, w0; target = T.CPUTarget())
+            prog = trace(rep_loss, K0, x0, idx0, c0, w0)
+            @test any(n -> n.op isa C.Update && n.op.guarded, prog.nodes)
+            @test interpret(prog, K0, x0, idx0, c0, w0) == want_val
+            @test only(C.interpret(C.lower(prog), K0, x0, idx0, c0, w0)) == want_val
+            @test fwd(K0, x0, idx0, c0, w0) == want_val
+
+            ival, igK, igx, _, _, _ = interpret(differentiate(prog), K0, x0, idx0, c0, w0)
+            @test ival == want_val
+            @test igK == want_gK
+            @test igx == want_gx
+
+            wg = compile((K, x, idx, c, w) -> Tempest.withgradient((a, b) -> rep_loss(a, b, idx, c, w), K, x),
+                K0, x0, idx0, c0, w0; target = T.CPUTarget())
+            val, (gK, gx) = wg(K0, x0, idx0, c0, w0)
+            @test val == want_val
+            @test gK == want_gK
+            @test gx == want_gx
+            # Central finite differences through the compiled forward.
+            @test sum(gK .* dK) ≈ (fwd(K0 .+ ε .* dK, x0, idx0, c0, w0) - fwd(K0 .- ε .* dK, x0, idx0, c0, w0)) / (2ε) rtol = 1e-6 atol = 1e-10
+            @test sum(gx .* dx) ≈ (fwd(K0, x0 .+ ε .* dx, idx0, c0, w0) - fwd(K0, x0 .- ε .* dx, idx0, c0, w0)) / (2ε) rtol = 1e-6 atol = 1e-10
+
+            # Swapped branch with negated guard matches identically.
+            c_sw = .!c0
+            fwd_sw = compile(rep_loss_swapped, K0, x0, idx0, c_sw, w0; target = T.CPUTarget())
+            wg_sw = compile((K, x, idx, c, w) -> Tempest.withgradient((a, b) -> rep_loss_swapped(a, b, idx, c, w), K, x),
+                K0, x0, idx0, c_sw, w0; target = T.CPUTarget())
+            val_sw, (gK_sw, gx_sw) = wg_sw(K0, x0, idx0, c_sw, w0)
+            @test fwd_sw(K0, x0, idx0, c_sw, w0) == want_val
+            @test val_sw == want_val
+            @test gK_sw == want_gK
+            @test gx_sw == want_gx
+        end
+
+        # Multi-slot mix of repeated-mixed, repeated-all-false, and unique keys.
+        Km = Float64[1, 2, 3, 4, 5, 6]
+        xm = Float64[10, 20, 30, 40, 50]
+        wm = Float64[0.5, 1.5, 2.5, 3.5, 4.5, 5.5]
+        idxm = Int32[2, 2, 4, 4, 5]
+        cm = Bool[true, false, false, false, true]
+        fwd_m = compile(rep_loss, Km, xm, idxm, cm, wm; target = T.CPUTarget())
+        prog_m = trace(rep_loss, Km, xm, idxm, cm, wm)
+        @test any(n -> n.op isa C.Update && n.op.guarded, prog_m.nodes)
+        @test interpret(prog_m, Km, xm, idxm, cm, wm) ≈ fwd_m(Km, xm, idxm, cm, wm) rtol = 1e-12
+        @test only(C.interpret(C.lower(prog_m), Km, xm, idxm, cm, wm)) ≈ fwd_m(Km, xm, idxm, cm, wm) rtol = 1e-12
+        val_m, (gKm, gxm) = compile((K, x, idx, c, w) -> Tempest.withgradient((a, b) -> rep_loss(a, b, idx, c, w), K, x),
+            Km, xm, idxm, cm, wm; target = T.CPUTarget())(Km, xm, idxm, cm, wm)
+        @test val_m ≈ fwd_m(Km, xm, idxm, cm, wm) rtol = 1e-12
+        dKm = Float64[0.2, -0.3, 0.4, -0.5, 0.6, -0.7]
+        dxm = Float64[-0.1, 0.8, -0.2, 0.5, -0.4]
+        @test sum(gKm .* dKm) ≈ (fwd_m(Km .+ ε .* dKm, xm, idxm, cm, wm) - fwd_m(Km .- ε .* dKm, xm, idxm, cm, wm)) / (2ε) rtol = 1e-6
+        @test sum(gxm .* dxm) ≈ (fwd_m(Km, xm .+ ε .* dxm, idxm, cm, wm) - fwd_m(Km, xm .- ε .* dxm, idxm, cm, wm)) / (2ε) rtol = 1e-6
+    end
+
+    # Masked-write recognition must preserve derivatives: never look through
+    # `stopgrad` or `Stated` maps (`@scalar_rule`, e.g. `NNlib.relu`).
+    @testset "recognition preserves stopgrad and stated derivatives" begin
+        floor0_test(x) = ifelse(x < 0, zero(x), x)
+        ChainRulesCore.@scalar_rule floor0_test(x) 2.0
+
+        K0 = [1.0, -2.0, 0.0, 4.0, 0.0]
+        x0 = [10.0, 20.0, 30.0, 40.0]
+        w0 = [1.0, 2.0, 3.0, 4.0, 5.0]
+        idx0 = Int32[2, 3, 4, 5]
+        c0 = Bool[true, false, true, false]
+        on = falses(5); on[idx0[c0]] .= true
+        wr = falses(5); wr[idx0] .= true
+        zero_or(g, n) = g === nothing ? zeros(n) : collect(g)
+
+        cases = (
+            ("plain masked write",
+                (K, x, idx, c, w) -> (K2 = copy(K); K2[idx] = ifelse.(c, x, K2[idx]); sum(K2 .* w)),
+                ifelse.(on, 0.0, w0), ifelse.(c0, w0[idx0], 0.0), 1),
+            ("stopgrad around new value only",
+                (K, x, idx, c, w) -> (K2 = copy(K); K2[idx] = ifelse.(c, Tempest.stopgrad(x), K2[idx]); sum(K2 .* w)),
+                ifelse.(on, 0.0, w0), zeros(4), 1),
+            ("stopgrad around whole written value",
+                (K, x, idx, c, w) -> (K2 = copy(K); K2[idx] = Tempest.stopgrad(ifelse.(c, x, K2[idx])); sum(K2 .* w)),
+                ifelse.(wr, 0.0, w0), zeros(4), 0),
+            ("stopgrad around read-back",
+                (K, x, idx, c, w) -> (K2 = copy(K); K2[idx] = ifelse.(c, x, Tempest.stopgrad(K2[idx])); sum(K2 .* w)),
+                ifelse.(wr, 0.0, w0), ifelse.(c0, w0[idx0], 0.0), 0),
+            ("relu in place (NNlib stated derivative)",
+                (K, x, idx, c, w) -> (K2 = copy(K); K2[idx] = NNlib.relu.(K2[idx]); sum(K2 .* w) + 0.0 * sum(x)),
+                [1.0, 0.0, 0.0, 4.0, 0.0], zeros(4), 0),
+            ("custom @scalar_rule in place",
+                (K, x, idx, c, w) -> (K2 = copy(K); K2[idx] = floor0_test.(K2[idx]); sum(K2 .* w) + 0.0 * sum(x)),
+                [1.0, 4.0, 6.0, 8.0, 10.0], zeros(4), 0),
+        )
+        for (name, f, wantK, wantx, want_guarded) in cases
+            prog = trace(f, K0, x0, idx0, c0, w0)
+            @test count(n -> n.op isa C.Update && n.op.guarded, prog.nodes) == want_guarded
+            # Entry point 1: differentiate(trace(...))
+            r = interpret(differentiate(prog), K0, x0, idx0, c0, w0)
+            @test r[1] == f(K0, x0, idx0, c0, w0)
+            @test zero_or(r[2], 5) == wantK
+            @test zero_or(r[3], 4) == wantx
+            # Entry point 2: compiled Tempest.withgradient
+            wg = compile((K, x, idx, c, w) -> Tempest.withgradient((a, b) -> f(a, b, idx, c, w), K, x),
+                K0, x0, idx0, c0, w0; target = T.CPUTarget())
+            l, (gK, gx) = wg(K0, x0, idx0, c0, w0)
+            @test l == f(K0, x0, idx0, c0, w0)
+            @test zero_or(gK, 5) == wantK
+            @test zero_or(gx, 4) == wantx
+        end
+    end
+
+    @testset "multi-write and multi-array kernel-cycle shapes (value and gradient)" begin
+        A0 = Float64[1, 2, 3, 4, 5, 6, 7, 8]
+        B0 = Float64[8, 7, 6, 5, 4, 3, 2, 1]
+        D0 = Float64[3, 1, 4, 1, 5, 9, 2, 6]
+        x0, y0, z0 = Float64[10, 20, 30], Float64[40, 50, 60], Float64[70, 80, 90]
+        w0 = Float64[1, 2, 3, 4, 5, 6, 7, 8]
+        i1, i2, i3 = Int32[2, 4, 5], Int32[4, 5, 6], Int32[5, 6, 8]
+        c1, c2, c3 = Bool[true, false, true], Bool[false, true, true], Bool[true, true, false]
+        total(A, B, D, w) = sum(A .* w) + 2 * sum(B .* w) + 3 * sum(D .* w)
+        floats = (A0, B0, D0, x0, y0, z0)
+        fixed = (w0, i1, i2, i3, c1, c2, c3)
+        function coord_diffs(f)
+            map(eachindex(floats)) do k
+                map(eachindex(floats[k])) do j
+                    up = map(copy, floats); up[k][j] += 1.0
+                    dn = map(copy, floats); dn[k][j] -= 1.0
+                    (f(up..., fixed...) - f(dn..., fixed...)) / 2
+                end
+            end
+        end
+        shapes = (
+            "masked, 2 arrays, opposite orders" => (A, B, D, x, y, z, w, i1, i2, i3, c1, c2, c3) -> begin
+                A, B = copy(A), copy(B)
+                A[i1] = ifelse.(c1, x, A[i1]); A[i2] = ifelse.(c2, y, A[i2])
+                B[i2] = ifelse.(c2, y, B[i2]); B[i1] = ifelse.(c1, x, B[i1])
+                total(A, B, D, w)
+            end,
+            "2 masked writes in a row, 1 array" => (A, B, D, x, y, z, w, i1, i2, i3, c1, c2, c3) -> begin
+                A = copy(A)
+                A[i1] = ifelse.(c1, x, A[i1]); A[i2] = ifelse.(c2, 2 .* x, A[i2])
+                total(A, B, D, w)
+            end,
+            "3 masked writes in a row, 1 array" => (A, B, D, x, y, z, w, i1, i2, i3, c1, c2, c3) -> begin
+                A = copy(A)
+                A[i1] = ifelse.(c1, x, A[i1]); A[i2] = ifelse.(c2, y, A[i2]); A[i3] = ifelse.(c3, x, A[i3])
+                total(A, B, D, w)
+            end,
+            "same 2 masked writes into 2 arrays, same order" => (A, B, D, x, y, z, w, i1, i2, i3, c1, c2, c3) -> begin
+                A, B = copy(A), copy(B)
+                A[i1] = ifelse.(c1, x, A[i1]); A[i2] = ifelse.(c2, y, A[i2])
+                B[i1] = ifelse.(c1, x, B[i1]); B[i2] = ifelse.(c2, y, B[i2])
+                total(A, B, D, w)
+            end,
+            "plain, 3 arrays, rotating orders" => (A, B, D, x, y, z, w, i1, i2, i3, c1, c2, c3) -> begin
+                A, B, D = copy(A), copy(B), copy(D)
+                A[i1] = x; A[i2] = y; A[i3] = z
+                B[i2] = y; B[i3] = z; B[i1] = x
+                D[i3] = z; D[i1] = x; D[i2] = y
+                total(A, B, D, w)
+            end,
+        )
+        for (name, f) in shapes
+            want = f(floats..., fixed...)
+            wantg = coord_diffs(f)
+            args = (map(copy, floats)..., fixed...)
+            @test compile(f, args...; target = T.CPUTarget())(args...) == want
+            wg = compile((A, B, D, x, y, z, rest...) -> Tempest.withgradient((a, b, d, u, v, t) -> f(a, b, d, u, v, t, rest...), A, B, D, x, y, z),
+                args...; target = T.CPUTarget())
+            l, gs = wg(args...)
+            @test l == want
+            for k in eachindex(floats)
+                got_g = gs[k] === nothing ? zeros(Float64, length(floats[k])) : collect(gs[k])
+                @test got_g == wantg[k]
+            end
+        end
+    end
+end

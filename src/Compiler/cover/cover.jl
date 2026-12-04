@@ -276,7 +276,7 @@ function shifted_maps(p::Plan, groups = eachindex(p.groups), a::Around = Around(
         readers = unique(j for m in stored for j in a.reading[m] if j != k)
         length(readers) == 1 || continue
         reader = p.groups[only(readers)]
-        positions(v) = unique(Tuple{Vararg{Affine}}[l.index for m in members(reader) if haskey(reader.terms, m) for l in loads(reader.terms[m]) if l.value == v])
+        positions(v) = unique(Tuple{Vararg{Affine}}[l.index for t in group_terms(reader) for l in loads(t) if l.value == v])
         any(v -> length(positions(v)) > 1, stored) && push!(found, RecomputeMaps(stored))
     end
     found
@@ -1130,7 +1130,7 @@ end
 function unlowered(d::Decider, p::Plan, g::Group)
     get!(d.unlowered, option_key(d, p, g)) do
         view = claim_view(p, g)
-        any(subterms(Term[view.terms[m] for m in members(view)]; nested = true)) do t
+        any(subterms(group_terms(view); nested = true)) do t
             t isa Apply && any(i -> !Base.invokelatest(lowers, i, d.target, t, view), implementations(d.target))
         end
     end
@@ -1139,7 +1139,7 @@ end
 any_recomputes_folds(target) = any(i -> Base.invokelatest(recomputes_folds, i, target), implementations(target))
 
 recomputed_in(g; nested = true) =
-    Set(t.value for m in members(g) if haskey(g.terms, m) for t in subterms((g.terms[m],); nested) if t isa Recomputed)
+    Set(t.value for t in subterms(group_terms(g); nested) if t isa Recomputed)
 
 # The starting plan: the program as written, every fold stored but those
 # the decider pins to be recomputed.

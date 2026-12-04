@@ -82,6 +82,18 @@ an append to a cache writes only its new positions; else into storage of the
 program's own and then copied into the array once, after the last kernel
 ([`explain`](@ref) says which).
 
+A conditional write of the form `cache[key] = ifelse.(cond, val, cache[key])`
+(or with the branches swapped) — reading back from the same array at the same
+key — is recognized as a masked write: positions where `cond` is `false` are
+skipped rather than rewritten, so the kernel does not read `cache` and can
+still write into the caller's array directly. Where several elements share a
+key, elements whose condition is `false` are dropped and one of the elements
+whose condition is `true` lands (unspecified which; the interpreters and CPU
+target land the last element whose condition holds), or the existing contents
+stay where none holds. Base does otherwise where indices repeat: there the last
+element at an index decides and a `false` condition restores the old contents,
+whereas here the last element whose condition holds lands.
+
 Everything else the program stores lives in buffers it owns and reuses at
 every call. An array not of the target's array type, an `Array` for a
 function compiled for the GPU say, is copied into a buffer the program makes

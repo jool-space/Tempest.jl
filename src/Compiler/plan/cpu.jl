@@ -154,8 +154,10 @@ function run_keyed(g::Group, r, buffers, stats, graph)
         fold_lift(d.fold, convert(val.eltype, evaluate_term(stored_term(d.into), Tuple(I) .- 1, nothing, buffers, stats, graph)))
     end
     gather = (v, i) -> buffers[v][(i .+ 1)...]
+    gt = get(g.guards, r, nothing)
     for I in CartesianIndices(g.domain)
         x = Tuple(I) .- 1
+        gt !== nothing && !evaluate_term(gt, x, nothing, buffers, stats, graph) && continue
         e = evaluate_term(g.terms[r], x, nothing, buffers, stats, graph)
         at = map(k -> evaluate_index(k, x, gather) + 1, d.key)
         states[at...] = fold_combine(d.fold, states[at...], fold_lift(d.fold, convert(val.eltype, e)))

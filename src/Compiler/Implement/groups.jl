@@ -3,7 +3,7 @@
 # as data. The plan stays the compiler's: a view holds what claims, their
 # estimates and their builds read, and nothing an implementation could change.
 
-public GroupView, ValueView, members, own_domain, product_axes, structure, Structure, numbering, canonical_view, code
+public GroupView, ValueView, members, member_terms, group_terms, own_domain, product_axes, structure, Structure, numbering, canonical_view, code
 
 """
 What a view holds of a value: its element type and dims, whether it is a
@@ -35,14 +35,15 @@ struct ValueView
     reduced::Tuple{Vararg{Int}}
     keyed::Bool
     into::Union{Nothing, Term}
+    guard::Union{Nothing, Term}
     scan::Union{Nothing, @NamedTuple{reverse::Bool, exclusive::Bool}}
     masked::Union{Nothing, Tuple{Vector{Affine}, Any}}
     observed::Union{Nothing, Vector{Affine}}
     carried::Union{Nothing, @NamedTuple{axis::Int, from::Term, reverse::Bool}}
     # Compiled once, whatever the rank of the value and the type of its terms.
     Base.@nospecializeinfer function ValueView(eltype, @nospecialize(dims), scalar, stored, @nospecialize(fold), @nospecialize(reduced), keyed,
-            @nospecialize(into), @nospecialize(scan), @nospecialize(masked), @nospecialize(observed), @nospecialize(carried))
-        new(eltype, dims, scalar, stored, fold, reduced, keyed, into, scan, masked, observed, carried)
+            @nospecialize(into), @nospecialize(guard), @nospecialize(scan), @nospecialize(masked), @nospecialize(observed), @nospecialize(carried))
+        new(eltype, dims, scalar, stored, fold, reduced, keyed, into, guard, scan, masked, observed, carried)
     end
 end
 
@@ -166,7 +167,7 @@ function structure_of(g::GroupView)
     function value_parts(x::ValueView)
         masked = x.masked === nothing ? nothing : Any[formulas(first(x.masked)), last(x.masked)]
         carried = x.carried === nothing ? nothing : Any[x.carried.axis, term(x.carried.from), x.carried.reverse]
-        Any[x.eltype, x.dims, x.scalar, x.stored, x.fold, x.reduced, x.keyed, term(x.into), x.scan, masked, formulas(x.observed), carried]
+        Any[x.eltype, x.dims, x.scalar, x.stored, x.fold, x.reduced, x.keyed, term(x.into), term(x.guard), x.scan, masked, formulas(x.observed), carried]
     end
     # Each value's view, in its number's order, which a view may extend; then
     # those nothing names, in the plan's order.
@@ -216,7 +217,7 @@ function canonical_view(g::GroupView)
         masked = x.masked === nothing ? nothing : (formulas(first(x.masked)), last(x.masked))
         carried = x.carried === nothing ? nothing : (; x.carried.axis, from = term(x.carried.from), x.carried.reverse)
         values[number(v)] = ValueView(x.eltype, x.dims, x.scalar, x.stored, x.fold, x.reduced, x.keyed,
-            term(x.into), x.scan, masked, formulas(x.observed), carried)
+            term(x.into), term(x.guard), x.scan, masked, formulas(x.observed), carried)
     end
     placement = Dict{Int, Union{Nothing, Tuple{Vararg{Affine}}}}(
         number(m) => g.placement[m] === nothing ? nothing : Tuple(revalued(e, number) for e in g.placement[m])
@@ -232,6 +233,13 @@ Base.@nospecializeinfer GroupView(kind::Symbol, @nospecialize(domain), values) =
 
 "The values a group computes, its folds first."
 members(g::GroupView) = [g.reductions; g.outputs]
+
+"The terms member `m` of `g` evaluates over its domain: its own term, and its guard where `m` is a masked fold by key."
+member_terms(g::GroupView, m) = !haskey(g.terms, m) ? () :
+    g.values[m].guard === nothing ? (g.terms[m],) : (g.terms[m], g.values[m].guard)
+
+"All terms evaluated by the members of `g` (each member's term and any guard)."
+group_terms(g::GroupView) = Term[t for m in members(g) for t in member_terms(g, m)]
 
 """
     own_domain(group, m) -> extents
