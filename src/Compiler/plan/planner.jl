@@ -429,7 +429,14 @@ function try_add!(graph, cx::Forming, g::Group, v; fold, recomputing = true)
     isempty(g.reductions) || connected || return false
     fold && !mixes(graph, g, v, t; recomputing) && return false
     group_set = Set(group)
-    depends(graph, cx, filter(!in(group_set), shared), (v,)) && return false
+    group_reads = filter(!in(group_set), shared)
+    for m in g.reductions
+        keyed(graph, m) || continue
+        for kr in keyed_reads(graph, m)
+            kr in group_set || push!(group_reads, kr)
+        end
+    end
+    depends(graph, cx, group_reads, (v,)) && return false
     push!(fold ? g.reductions : g.outputs, v)
     g.terms[v] = t
     g.phase[v] = maximum(s -> g.phase[s], stats(t); init = 0) + (fold ? 1 : 0)
