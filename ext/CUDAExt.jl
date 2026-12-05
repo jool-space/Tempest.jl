@@ -1086,7 +1086,10 @@ function floor_function(@nospecialize(f), @nospecialize(arguments::Tuple))
     # A kernel with relocations is the compiled kernel itself, and not an image.
     image, relocations = binary isa Vector{UInt8} ? (binary, CUDACore.GPUCompiler.Relocations()) : (binary.image, binary.relocations)
     fun = CUDACore.link_kernel(image, entry, relocations)
-    fun, CUDACore.create_exceptions!(fun.mod)
+    # The cache keeps a kernel's image without the table of its throw sites:
+    # such a kernel reports an exception without its name.
+    sites = binary isa Vector{UInt8} ? CUDACore.GPUCompiler.ExceptionSite[] : binary.exception_sites
+    fun, CUDACore.create_exceptions!(fun.mod, sites)
 end
 
 # What a floor kernel's compilation used, as a tile kernel's (see
@@ -1119,7 +1122,7 @@ struct FloorLaunch
 end
 
 function FloorLaunch(fun, exceptions, @nospecialize(args::Tuple), blocks, threads, values)
-    state = Base.RefValue(CUDACore.KernelState(exceptions, UInt32(0)))
+    state = Base.RefValue(CUDACore.KernelState(exceptions..., UInt32(0)))
     boxes = Any[state; [Base.RefValue{typeof(a)}(a) for a in args]]
     FloorLaunch(fun, exceptions, state, boxes, Ptr{Cvoid}[pointer_from_objref(b) for b in boxes], blocks,
         threads isa Integer ? (threads, 1) : threads, values)
@@ -1136,7 +1139,7 @@ function Tempest.Compiler.Implement.repoint!(l::FloorLaunch, value, buffer)
 end
 
 function (l::FloorLaunch)()
-    l.state[] = CUDACore.KernelState(l.exceptions, rand(CUDACore.launch_rng(), UInt32))
+    l.state[] = CUDACore.KernelState(l.exceptions..., rand(CUDACore.launch_rng(), UInt32))
     GC.@preserve l begin
         CUDACore.cuLaunchKernel(l.fun, l.blocks, 1, 1, l.threads..., 1, 0, CUDACore.stream(), l.pointers, C_NULL)
     end

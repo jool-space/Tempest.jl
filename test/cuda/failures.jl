@@ -115,3 +115,17 @@ end
     plus_lit_keys = filter(k -> k[1] === (+) && any(a -> a[1] === :literal, k[3]), lit_keys)
     @test length(plus_lit_keys) >= 2
 end
+
+# A write past an array's end, which throws on the device.
+past_end((a,), n) = (a[n + 1] = 0.0f0; nothing)
+
+# The floor launches its kernels itself, and passes each the kernel state
+# CUDA.jl would: the flag a kernel that throws raises, which the host reads
+# at the next synchronization.
+@testset "a floor kernel that throws tells the host" begin
+    X = Base.get_extension(Tempest, :CUDAExt)
+    a = CUDACore.zeros(Float32, 4)
+    arguments = (CUDACore.cudaconvert((a,)), length(a))
+    launch = X.FloorLaunch(X.floor_function(past_end, arguments)..., arguments, 1, 1, Int[])
+    @test_throws CUDACore.KernelException (launch(); CUDACore.synchronize())
+end

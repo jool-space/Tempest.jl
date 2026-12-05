@@ -39,7 +39,7 @@ cuTileExt = ["CUDACore", "cuTile"]
 
 [compat]
 BFloat16s = "0.6"
-CUDACore = "6.4 - 6.5"
+CUDACore = "6.6"
 ChainRulesCore = "1"
 CompilerCaching = "0.5.3, 0.6"
 Einops = "0.3"
@@ -53,7 +53,7 @@ Statistics = "1"
 Scratch = "1"
 Serialization = "1"
 SpecialFunctions = "2"
-cuBLAS = "6.4 - 6.5"
-cuDNN = "6.4 - 6.5"
+cuBLAS = "6.6"
+cuDNN = "6.6"
 cuTile = "1.1"
 julia = "1.11"
