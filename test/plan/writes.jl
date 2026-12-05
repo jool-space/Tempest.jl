@@ -668,3 +668,187 @@ end
     @test !p_after.stored[s_u]
     @test length(C.members(p_after.groups[p_after.owner[kv_u]])) > 1
 end
+
+@testset "MaxFold by key as a graph value" begin
+    function run_graph_cpu(g::C.IndexGraph, args...)
+        target = T.CPUTarget()
+        d = C.Decider(target, g)
+        dec = C.reach!(d; settle = false)
+        p = dec.plan
+        buffers = Vector{Any}(undef, length(p.graph.values))
+        for (v, val) in enumerate(p.graph.values)
+            if val.definition isa C.Input
+                buffers[v] = C.upload(target, vec(collect(args[val.definition.argument])))
+            elseif val.definition isa C.ConstantArray
+                buffers[v] = C.upload(target, vec(collect(val.definition.data)))
+            elseif p.stored[v]
+                buffers[v] = C.allocate(target, val.eltype, C.storage_length(val))
+            end
+        end
+        res = C.Resources(target)
+        for (g_k, dec_k) in zip(p.groups, dec.decisions)
+            launch, _, _ = C.build_group(d, p, g_k, dec_k, buffers, res)
+            launch()
+        end
+        [reshape(Array(buffers[o.value]), dims) for (o, dims) in zip(p.graph.results, p.graph.result_dims)]
+    end
+
+    function make_max_keyed_graph(::Type{E}, L::Int, N::Int; guarded::Bool = false, into_mode::Symbol = :literal) where {E <: Integer}
+        vals = C.Value[
+            C.Value(C.Input(1), (N,), E, false),
+            C.Value(C.Input(2), (N,), Int32, false),
+        ]
+        args = Int[1, 2]
+        guard = nothing
+        if guarded
+            push!(vals, C.Value(C.Input(length(args) + 1), (N,), Bool, false))
+            push!(args, length(vals))
+            guard = C.Read(length(vals), (C.var(1),))
+        end
+        into = if into_mode === :none
+            nothing
+        elseif into_mode === :literal
+            C.Literal(zero(E))
+        else
+            push!(vals, C.Value(C.Input(length(args) + 1), (L,), E, false))
+            push!(args, length(vals))
+            C.Read(length(vals), (C.var(1),))
+        end
+        dom = C.Domain((N,))
+        key_expr = C.add(C.normalize(0, (C.Indirect(2, (C.var(1),), 1, L) => 1,), dom), -1, dom)
+        push!(vals, C.Value(C.Keyed(C.MaxFold(), C.Read(1, (C.var(1),)), (N,), (key_expr,), into, guard), (L,), E, false))
+        out_id = length(vals)
+        C.IndexGraph(vals, args, C.Operand[C.Read(out_id, (C.var(1),))], Tuple[(L,)], Bool[false], DataType[E])
+    end
+
+    rng = Random.MersenneTwister(31)
+    L, N = 8, 25
+    idx = Int32.(rand(rng, 1:L, N))
+    c = rand(rng, Bool, N)
+    for E in (Int32, Int64), guarded in (false, true), into_mode in (:none, :literal, :read)
+        x = E.(rand(rng, -50:50, N))
+        init = E.(rand(rng, -20:20, L))
+        g = make_max_keyed_graph(E, L, N; guarded, into_mode)
+        in_args = Any[x, idx]
+        guarded && push!(in_args, c)
+        into_mode === :read && push!(in_args, init)
+        want = into_mode === :none ? fill(typemin(E), L) : into_mode === :literal ? zeros(E, L) : copy(init)
+        for j in 1:N
+            guarded && !c[j] && continue
+            want[idx[j]] = max(want[idx[j]], x[j])
+        end
+        @test only(C.interpret(g, in_args...)) == want
+        @test only(C.execute(C.verify(C.plan(g)), in_args...)) == want
+        @test only(run_graph_cpu(g, in_args...)) == want
+    end
+end
+
+@testset "order_keyed_writes" begin
+    max_keyed_values(g::C.IndexGraph) = [v for v in g.values if v.definition isa C.Keyed && v.definition.fold isa C.MaxFold]
+
+    # 1. Provably injective writes stay untouched (exact same IndexGraph returned).
+    single!(A, x, idx) = (A[idx] = x; A)
+    g_single = C.rewrite(C.lower(trace(single!, zeros(8), [1.0], Int32[3])))
+    @test C.order_keyed_writes(g_single) === g_single
+
+    const_unique!(A, x) = (A[Int32[5, 2, 7]] = x; A)
+    g_const = C.rewrite(C.lower(trace(const_unique!, zeros(8), [1.0, 2.0, 3.0])))
+    @test C.order_keyed_writes(g_const) === g_const
+
+    # Packed per-batch single-slot write (Inkling-2 (1, 8) decode shape).
+    function per_batch_decode!(K, x, slot, active)
+        Dh, Hkv, L, B = size(K)
+        fb = reshape(reshape(K, Dh, Hkv, L * B)[:, :, slot .+ (0:L:((B - 1) * L))], Dh, Hkv, 1, B)
+        vals = ifelse.(reshape(active, 1, 1, 1, B), x, fb)
+        for b in axes(slot, 1)
+            K[:, :, slot[b:b], b:b] = vals[:, :, :, b:b]
+        end
+        K
+    end
+    g_decode = C.rewrite(C.lower(trace(per_batch_decode!, zeros(Float32, 4, 2, 16, 8), ones(Float32, 4, 2, 1, 8),
+        Int32.(1:8), fill(true, 8))))
+    @test C.order_keyed_writes(g_decode) === g_decode
+
+    # 2. Non-injective writes: winner-axis closure and exact semantics.
+    rng = Random.MersenneTwister(41)
+    A2 = zeros(Float64, 4, 6)
+    x2 = randn(rng, 4, 12)
+    idx2 = Int32.(rand(rng, 1:6, 12))
+    col_write!(A, x, idx) = (A[:, idx] = x; A)
+    g_col = C.rewrite(C.lower(trace(col_write!, copy(A2), x2, idx2)))
+    g_col_ord = C.order_keyed_writes(g_col)
+    m_col = max_keyed_values(g_col_ord)
+    @test length(m_col) == 1
+    @test only(m_col).dims == (6,) # row axis dropped from winner!
+    @test first(C.interpret(g_col_ord, copy(A2), x2, idx2)) == first(C.interpret(g_col, copy(A2), x2, idx2))
+
+    # Guard varying along non-indexed row axis: closure keeps both axes in winner.
+    c2d = rand(rng, Bool, 4, 12)
+    row_guard!(A, x, idx, c) = (A[:, idx] = ifelse.(c, x, A[:, idx]); A)
+    g_rg = C.rewrite(C.lower(trace(row_guard!, copy(A2), x2, idx2, c2d)))
+    g_rg_ord = C.order_keyed_writes(g_rg)
+    m_rg = max_keyed_values(g_rg_ord)
+    @test length(m_rg) == 1
+    @test only(m_rg).dims == (4, 6) # row axis kept because guard mentions it!
+    @test first(C.interpret(g_rg_ord, copy(A2), x2, idx2, c2d)) == first(C.interpret(g_rg, copy(A2), x2, idx2, c2d))
+
+    # Per-batch repeated slots: kept key formula mentions batch axis -> batch kept in winner.
+    function batch_repeat!(A, x, slots)
+        for b in axes(slots, 2)
+            A[:, slots[:, b], b:b] = x[:, :, b:b]
+        end
+        A
+    end
+    A3 = zeros(Float64, 2, 6, 3)
+    x3 = randn(rng, 2, 10, 3)
+    s3 = Int32.(rand(rng, 1:6, 10, 3))
+    g_br = C.rewrite(C.lower(trace(batch_repeat!, copy(A3), x3, s3)))
+    g_br_ord = C.order_keyed_writes(g_br)
+    m_br = max_keyed_values(g_br_ord)
+    @test length(m_br) == 1
+    @test prod(only(m_br).dims) == 18 # 6 slots x 3 batches, row axis dropped
+    @test first(C.interpret(g_br_ord, copy(A3), x3, s3)) == batch_repeat!(copy(A3), x3, s3)
+
+    # Constant key (empty kept_dest): winner uses (1,) and still lands last active element.
+    const_collide!(A, x, c) = (A[Int32[2, 2, 2, 2]] = ifelse.(c, x, A[Int32[2, 2, 2, 2]]); A)
+    g_cc = C.rewrite(C.lower(trace(const_collide!, zeros(4), [1.0, 2.0, 3.0, 4.0], [true, false, true, false])))
+    g_cc_ord = C.order_keyed_writes(g_cc)
+    @test length(max_keyed_values(g_cc_ord)) == 1
+    @test only(max_keyed_values(g_cc_ord)).dims == (1,)
+    @test first(C.interpret(g_cc_ord, zeros(4), [1.0, 2.0, 3.0, 4.0], [true, false, true, false])) == [0.0, 3.0, 0.0, 0.0]
+
+    # 3. Identical winners computed once (CSE), both direct and structurally equivalent (K & V).
+    function kv_pair!(K, V, x, y, pos)
+        L = size(K, 2)
+        c1 = pos .> Int32(0)
+        s1 = ifelse.(c1, mod.(pos .- Int32(1), Int32(L)) .+ Int32(1), Int32(1))
+        K[:, s1] = ifelse.(reshape(c1, 1, :), x, K[:, s1])
+        c2 = pos .> Int32(0)
+        s2 = ifelse.(c2, mod.(pos .- Int32(1), Int32(L)) .+ Int32(1), Int32(1))
+        V[:, s2] = ifelse.(reshape(c2, 1, :), y, V[:, s2])
+        (K, V)
+    end
+    pos_kv = Int32[1, 0, 3, 1, 0, 3]
+    g_kv = C.rewrite(C.lower(trace(kv_pair!, zeros(4, 6), zeros(4, 6), randn(rng, 4, 6), randn(rng, 4, 6), pos_kv)))
+    g_kv_ord = C.order_keyed_writes(g_kv)
+    @test length(max_keyed_values(g_kv_ord)) == 1
+    @test C.interpret(g_kv_ord, zeros(4, 6), zeros(4, 6), x2[:, 1:6], x2[:, 7:12], pos_kv) ==
+          C.interpret(g_kv, zeros(4, 6), zeros(4, 6), x2[:, 1:6], x2[:, 7:12], pos_kv)
+
+    # 4. `landed` in `pullback(op::Update)` becomes a single MaxFold directly.
+    function rep_loss(K, x, idx, c, w)
+        K2 = copy(K)
+        K2[:, idx] = ifelse.(reshape(c, 1, :), x, K2[:, idx])
+        sum(K2 .* w)
+    end
+    c12 = rand(rng, Bool, 12)
+    w2 = randn(rng, 4, 6)
+    g_ad = C.rewrite(C.lower(C.differentiate(trace(rep_loss, copy(A2), x2, idx2, c12, w2))))
+    g_ad_ord = C.order_keyed_writes(g_ad)
+    # 1 MaxFold for forward winner (shape (6,)), 1 MaxFold for backward `landed` (shape (4, 6)) — no extra winner for `landed`.
+    # Plus backward zeroing write of contents shares the exact same (key, iter, guard) as forward!
+    ms_ad = max_keyed_values(g_ad_ord)
+    @test length(ms_ad) == 2
+    @test sort([m.dims for m in ms_ad]; by = length) == [(6,), (4, 6)]
+    @test C.interpret(g_ad_ord, copy(A2), x2, idx2, c12, w2) == C.interpret(g_ad, copy(A2), x2, idx2, c12, w2)
+end

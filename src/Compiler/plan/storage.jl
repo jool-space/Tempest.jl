@@ -102,8 +102,7 @@ function kernel_order_state(graph::IndexGraph, groups::Vector{Group}, owner::Vec
         d0 = isempty(graph.devices) ? 1 : first(graph.devices)
         fill((d0, d0), n)
     else
-        [isempty(members(g)) ? (0, 0) : (g.kind isa CrossingKind ? graph.devices[crossed_from(graph, only(g.outputs))] : graph.devices[first(members(g))],
-            graph.devices[first(members(g))]) for g in groups]
+        [isempty(members(g)) ? (0, 0) : group_stream(graph, g) for g in groups]
     end
     (; needs, after, readers, streams)
 end

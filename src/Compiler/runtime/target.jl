@@ -9,7 +9,7 @@
 
 public Target, CPUTarget, CUDATarget, target_for, device_of, default_device, home_device, at_home, on_device, Step, crosses, taken, crossing, stream, lane, link, on_stream, task_stream, event, record!, wait!, Scheduled, allocate, upload, upload!, download!, bindable, pointable, retarget!, task_state, device_name,
     toolchain, measurable, time_launch, time_crossing, quiesce, device_rates, capture, recapture, replay, replay_segment, release, floor_launch, floor_split, floor_lanes, ScalarKernel, Split,
-    accumulate!, merge_lanes, implementations, numerics, permits_rewrites, form_laws, rounded_backward, deterministic, product_class
+    accumulate!, merge_lanes, implementations, numerics, permits_rewrites, form_laws, rounded_backward, deterministic, ordered_keyed_writes, product_class
 
 "Where a program runs: `CPUTarget`, `CUDATarget`, or a type a package adds, defining the protocol of this file for it."
 abstract type Target end
@@ -240,6 +240,16 @@ rounded_backward(target::CUDATarget) = permits_rewrites(target) && target.rounde
 "Whether a target keeps a sum's rounding from depending on the order its blocks run in (see `CUDATarget`)."
 deterministic(::Target) = true
 deterministic(target::CUDATarget) = target.deterministic
+
+"""
+Whether a target executes a fold by key's elements sequentially in iteration
+order: true on the CPU (whose floor loop runs in column-major order), false on
+CUDA (whose parallel scatter lets colliding elements race). Where false,
+`order_keyed_writes` rewrites any non-injective `Overwrite` so the last active
+element in iteration order lands deterministically.
+"""
+ordered_keyed_writes(::Target) = true
+ordered_keyed_writes(::CUDATarget) = false
 
 ## Storage.
 

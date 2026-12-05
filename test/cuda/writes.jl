@@ -62,7 +62,9 @@ const WRITES_EXT = Base.get_extension(Tempest, :cuTileExt)
             @test length(ex.storage.donated) == 1 && isempty(ex.storage.staged) && length(ex.storage.overwrites) == 1
             @test all(k -> !(k isa C.FloorKernels), ex.kernels)
             kdesc = join(map(string, ex.kernels), "\n")
-            @test !occursin("initial states", kdesc)
+            write_k = ex.plan.owner[first(only(ex.storage.donated))]
+            @test !occursin("initial states", string(ex.kernels[write_k]))
+            nT == 1 && @test !occursin("initial states", kdesc)
             @test occursin("masked write", kdesc)
             explained = sprint(explain, ex)
             @test occursin("masked overwrite by key", explained)
@@ -77,10 +79,11 @@ const WRITES_EXT = Base.get_extension(Tempest, :cuTileExt)
 
     @testset "masked and unmasked writes of the same shape share neither kernel nor decision" begin
         K0 = Float32.(data(16, 32))
-        x = Float32.(data(16, 4; scale = 0.5)) .+ 3.0f0
-        idx = Int32[2, 5, 9, 14]
-        c_false = fill(false, 4)
+        x = Float32.(data(16, 1; scale = 0.5)) .+ 3.0f0
+        idx = Int32[5]
+        c_false = fill(false, 1)
 
+        # Length-1 index is provably unique so `order_keyed_writes` leaves `unmasked!` genuinely unmasked.
         unmasked!(K, x, idx, _c) = (K[:, idx] = x; K)
         masked!(K, x, idx, c) = (K[:, idx] = ifelse.(reshape(c, 1, :), x, K[:, idx]); K)
 
@@ -286,7 +289,15 @@ const WRITES_EXT = Base.get_extension(Tempest, :cuTileExt)
         @test Array(dc2) == c_ref2
         @test Array(df2) == f_ref2
 
-        # Guard reading the cache itself stays staged.
+        # Guard reading the cache itself stays staged when the guard stays in the write kernel
+        # (unique constant index), and produces the exact right result when `order_keyed_writes`
+        # moves the guard into the preceding `winner` kernel (allowing safe in-place donation).
+        const_idx0 = Int32[2, 4, 6, 8]
+        function guard_reads_cache_unique!(cache, x)
+            c = cache[const_idx0] .> 0.0f0
+            cache[const_idx0] = ifelse.(c, x, cache[const_idx0])
+            cache
+        end
         function guard_reads_cache!(cache, x, idx)
             c = cache[idx] .> 0.0f0
             cache[idx] = ifelse.(c, x, cache[idx])
@@ -294,9 +305,12 @@ const WRITES_EXT = Base.get_extension(Tempest, :cuTileExt)
         end
         cache1 = Float32[-1, 2, -3, 4, -5, 6, -7, 8]
         x1 = Float32[10, 20, 30, 40]
-        dcache1, dx1 = CuArray(copy(cache1)), CuArray(x1)
+        dcache1u, dx1 = CuArray(copy(cache1)), CuArray(x1)
+        ex_grcu = prepare(trace(guard_reads_cache_unique!, copy(cache1), x1), dcache1u, dx1; target)
+        @test isempty(ex_grcu.storage.donated) && length(ex_grcu.storage.staged) == 1
+        @test Array(outputs(execute!(ex_grcu))) == guard_reads_cache_unique!(copy(cache1), x1)
+        dcache1 = CuArray(copy(cache1))
         ex_grc = prepare(trace(guard_reads_cache!, copy(cache1), x1, idx0), dcache1, dx1, didx; target)
-        @test isempty(ex_grc.storage.donated) && length(ex_grc.storage.staged) == 1
         @test Array(outputs(execute!(ex_grc))) == guard_reads_cache!(copy(cache1), x1, idx0)
 
         # Fallback taken from an older version of the cache stays staged.
@@ -347,5 +361,174 @@ const WRITES_EXT = Base.get_extension(Tempest, :cuTileExt)
             @test isapprox(only(Array(outputs(execute!(ex)))), want; rtol = 1f-5)
             @test isapprox(Array(dargs[1]), ref[1]; rtol = 1f-5)
         end
+    end
+
+    @testset "MaxFold by key on CUDA" begin
+        function run_graph_gpu(tgt, g::C.IndexGraph, args...)
+            d = C.Decider(tgt, g)
+            dec = C.reach!(d; settle = false)
+            p = dec.plan
+            buffers = Vector{Any}(undef, length(p.graph.values))
+            for (v, val) in enumerate(p.graph.values)
+                if val.definition isa C.Input
+                    buffers[v] = C.upload(tgt, vec(collect(args[val.definition.argument])))
+                elseif val.definition isa C.ConstantArray
+                    buffers[v] = C.upload(tgt, vec(collect(val.definition.data)))
+                elseif p.stored[v]
+                    buffers[v] = C.allocate(tgt, val.eltype, C.storage_length(val))
+                end
+            end
+            res = C.Resources(tgt)
+            for (g_k, dec_k) in zip(p.groups, dec.decisions)
+                launch, _, _ = C.build_group(d, p, g_k, dec_k, buffers, res)
+                launch()
+            end
+            CUDACore.synchronize()
+            [reshape(Array(buffers[o.value]), dims) for (o, dims) in zip(p.graph.results, p.graph.result_dims)]
+        end
+
+        function make_max_keyed(::Type{E}, L::Int, N::Int; guarded::Bool = false, literal_zero::Bool = true) where {E <: Integer}
+            vals = C.Value[
+                C.Value(C.Input(1), (N,), E, false),
+                C.Value(C.Input(2), (N,), Int32, false),
+            ]
+            args = Int[1, 2]
+            guard = nothing
+            if guarded
+                push!(vals, C.Value(C.Input(3), (N,), Bool, false))
+                push!(args, 3)
+                guard = C.Read(3, (C.var(1),))
+            end
+            dom = C.Domain((N,))
+            key_expr = C.add(C.normalize(0, (C.Indirect(2, (C.var(1),), 1, L) => 1,), dom), -1, dom)
+            into = literal_zero ? C.Literal(zero(E)) : nothing
+            push!(vals, C.Value(C.Keyed(C.MaxFold(), C.Read(1, (C.var(1),)), (N,), (key_expr,), into, guard), (L,), E, false))
+            out_id = length(vals)
+            C.IndexGraph(vals, args, C.Operand[C.Read(out_id, (C.var(1),))], Tuple[(L,)], Bool[false], DataType[E])
+        end
+
+        rng = Random.MersenneTwister(51)
+        floor_target = T.CUDATarget(:full, true, ())
+        L, N = 16, 128
+        idx = Int32.(rand(rng, 1:L, N))
+        c = rand(rng, Bool, N)
+        for E in (Int32, Int64), guarded in (false, true), literal_zero in (true, false)
+            x = E.(rand(rng, -50:50, N))
+            g = make_max_keyed(E, L, N; guarded, literal_zero)
+            in_args = guarded ? (x, idx, c) : (x, idx)
+            want = only(C.interpret(g, in_args...))
+            @test only(run_graph_gpu(target, g, in_args...)) == want
+            @test only(run_graph_gpu(floor_target, g, in_args...)) == want
+        end
+    end
+
+    @testset "deterministic landing on CUDA" begin
+        rng = Random.MersenneTwister(61)
+
+        # 1. Repeated keys: Float32, Float64, BFloat16, partial last tiles, 1024 -> 64.
+        col_write!(A, x, idx) = (A[:, idx] = x; A)
+        for (E, D, L, N) in ((Float32, 4, 64, 1024), (Float64, 4, 64, 1024),
+                             (BFloat16, 5, 11, 37), (Float32, 5, 11, 37))
+            A0 = zeros(E, D, L)
+            x0 = E.(randn(rng, D, N))
+            idx0 = Int32.(rand(rng, 1:L, N))
+            f_gpu = compile(col_write!, CuArray(copy(A0)), CuArray(x0), CuArray(idx0); target)
+            f_cpu = compile(col_write!, copy(A0), x0, idx0; target = T.CPUTarget())
+            for _ in 1:5
+                x = E.(randn(rng, D, N))
+                idx = Int32.(rand(rng, 1:L, N))
+                want = col_write!(copy(A0), x, idx)
+                @test f_cpu(copy(A0), x, idx) == want
+                g1 = Array(f_gpu(CuArray(copy(A0)), CuArray(x), CuArray(idx)))
+                g2 = Array(f_gpu(CuArray(copy(A0)), CuArray(x), CuArray(idx)))
+                @test g1 == want
+                @test g2 == want
+            end
+        end
+
+        # 2. Rolled loops with colliding steps (all unguarded shapes from landing_premise).
+        loop_cases = (
+            ((A, x, slots) -> (for b in axes(slots, 2); A[:, slots[:, b], b:b] = x[:, :, b:b]; end; A),
+             () -> (zeros(Float32, 2, 6, 3), Float32.(reshape(1:60, 2, 10, 3)), Int32.(rand(rng, 1:6, 10, 3)))),
+            ((A, x, idx) -> (for i in axes(idx, 1); A[idx[i, :]] = x[i, :]; end; A),
+             () -> (zeros(Float32, 8), Float32.(reshape(1:20, 4, 5)), Int32.(rand(rng, 1:8, 4, 5)))),
+            ((A, x, idx) -> (for i in axes(idx, 1); A[:, idx[i, :]] = x[:, i, :]; end; A),
+             () -> (zeros(Float32, 2, 8), Float32.(reshape(1:40, 2, 4, 5)), Int32.(rand(rng, 1:8, 4, 5)))),
+            ((A, x, idx) -> (for j in axes(idx, 2); A[idx[:, j]] = x[:, j]; end; A),
+             () -> (zeros(Float32, 8), Float32.(reshape(1:20, 4, 5)), Int32.(rand(rng, 1:8, 4, 5)))),
+        )
+        for (f!, fresh) in loop_cases
+            a0 = fresh()
+            cg = compile(f!, map(CuArray, a0)...; target)
+            for _ in 1:5
+                a = fresh()
+                want = f!(map(copy, a)...)
+                @test Array(cg(map(CuArray, a)...)) == want
+            end
+        end
+
+        # 3. Masked writes with mixed guards, including guard varying along non-indexed rows.
+        masked_row!(A, x, idx, c) = (A[:, idx] = ifelse.(c, x, A[:, idx]); A)
+        A_m = zeros(Float32, 5, 11)
+        x_m = Float32.(randn(rng, 5, 37))
+        idx_m = Int32.(rand(rng, 1:11, 37))
+        c_m = rand(rng, Bool, 5, 37)
+        c_m_gpu = compile(masked_row!, CuArray(copy(A_m)), CuArray(x_m), CuArray(idx_m), CuArray(c_m); target)
+        c_m_cpu = compile(masked_row!, copy(A_m), x_m, idx_m, c_m; target = T.CPUTarget())
+        p_m = trace(masked_row!, copy(A_m), x_m, idx_m, c_m)
+        want_m = c_m_cpu(copy(A_m), x_m, idx_m, c_m)
+        @test Array(c_m_gpu(CuArray(copy(A_m)), CuArray(x_m), CuArray(idx_m), CuArray(c_m))) == want_m
+        @test C.interpret(p_m, copy(A_m), x_m, idx_m, c_m) == want_m
+        @test first(C.interpret(C.lower(p_m), copy(A_m), x_m, idx_m, c_m)) == want_m
+
+        # 4. Gradient credits the exact element that landed (value + gradient consistent).
+        function both!(cache, x, idx, c, w)
+            l, (gx,) = T.withgradient(x) do x
+                cache[:, idx] = ifelse.(reshape(c, 1, :), x, cache[:, idx])
+                sum(cache .* w)
+            end
+            (l, gx)
+        end
+        for (D, L, N) in ((4, 6, 10), (8, 16, 64))
+            draw() = (zeros(Float64, D, L), randn(rng, D, N), Int32.(rand(rng, 1:L, N)), rand(rng, Bool, N), randn(rng, D, L))
+            a0 = draw()
+            cb = compile(both!, map(CuArray, a0)...; target)
+            for _ in 1:6
+                c0, x, idx, c, w = draw()
+                cache = CuArray(copy(c0))
+                l, gx = cb(cache, CuArray(x), CuArray(idx), CuArray(c), CuArray(w))
+                out, gx_h = Array(cache), Array(gx)
+                want_gx = [out[d, idx[j]] == x[d, j] && c[j] ? w[d, idx[j]] : 0.0 for d in 1:D, j in 1:N]
+                @test gx_h == want_gx
+                @test l ≈ sum(out .* w)
+            end
+        end
+
+        # 5. SumFold by key (adjoint of Select) unchanged.
+        gather_sum(A, idx) = sum(A[:, idx])
+        A_s = randn(rng, Float32, 4, 8)
+        idx_s = Int32[2, 2, 5, 2, 7, 5]
+        _, (gA_gpu, _) = compile((a, ix) -> T.withgradient(gather_sum, a, ix), CuArray(A_s), CuArray(idx_s); target)(CuArray(A_s), CuArray(idx_s))
+        _, (gA_cpu, _) = compile((a, ix) -> T.withgradient(gather_sum, a, ix), A_s, idx_s; target = T.CPUTarget())(A_s, idx_s)
+        @test Array(gA_gpu) ≈ gA_cpu
+
+        # 6. Provably injective packed per-batch write keeps zero MaxFold values.
+        function per_batch_decode!(K, x, slot, active)
+            Dh, Hkv, L, B = size(K)
+            fb = reshape(reshape(K, Dh, Hkv, L * B)[:, :, slot .+ (0:L:((B - 1) * L))], Dh, Hkv, 1, B)
+            vals = ifelse.(reshape(active, 1, 1, 1, B), x, fb)
+            for b in axes(slot, 1)
+                K[:, :, slot[b:b], b:b] = vals[:, :, :, b:b]
+            end
+            K
+        end
+        K_d = zeros(Float32, 4, 2, 16, 8)
+        x_d = randn(rng, Float32, 4, 2, 1, 8)
+        sl_d = Int32[3, 1, 5, 2, 8, 4, 7, 6]
+        ac_d = Bool[true, false, true, true, false, true, true, true]
+        ex_d = prepare(trace(per_batch_decode!, copy(K_d), x_d, sl_d, ac_d),
+            CuArray(copy(K_d)), CuArray(x_d), CuArray(sl_d), CuArray(ac_d); target, point = true)
+        @test !any(v -> v.definition isa C.Keyed && v.definition.fold isa C.MaxFold, ex_d.plan.graph.values)
+        @test length(ex_d.storage.donated) == 1 && isempty(ex_d.storage.staged)
     end
 end

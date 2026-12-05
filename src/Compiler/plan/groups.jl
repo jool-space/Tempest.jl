@@ -224,13 +224,15 @@ struct Plan
     owner::Vector{Int}
 end
 
-"The device group `g` of `p` runs on: its members', which are on one (see `with_devices`)."
-group_device(p::Plan, g::Group) = p.graph.devices[first(members(g))]
+"The device group `g` runs on: its members', which are on one (see `with_devices`)."
+group_device(graph::IndexGraph, g::Group) = graph.devices[first(members(g))]
+group_device(p::Plan, g::Group) = group_device(p.graph, g)
 
-"The device group `g` of `p` reads from: its own, but for a crossing's, which copies its source from another."
-source_device(p::Plan, g::Group) = source_device(g.kind, p, g)
-source_device(::GroupKind, p::Plan, g::Group) = group_device(p, g)
-source_device(::CrossingKind, p::Plan, g::Group) = p.graph.devices[crossed_from(p.graph, only(g.outputs))]
+"The device group `g` reads from: its own, but for a crossing's, which copies its source from another."
+source_device(graph::IndexGraph, g::Group) = source_device(g.kind, graph, g)
+source_device(::GroupKind, graph::IndexGraph, g::Group) = group_device(graph, g)
+source_device(::CrossingKind, graph::IndexGraph, g::Group) = graph.devices[crossed_from(graph, only(g.outputs))]
+source_device(p::Plan, g::Group) = source_device(p.graph, g)
 
 # The value crossing `c` copies.
 crossed_from(graph, c) = (graph.values[c].definition::Crossed).operand.value

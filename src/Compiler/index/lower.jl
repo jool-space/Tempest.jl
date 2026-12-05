@@ -165,10 +165,32 @@ function formula(a::ValueAccess, values, d)
     v = values[a.value]
     def = v.definition
     def isa Pointwise && v.eltype <: Integer || return nothing
+    if def.f isa BoundedIndex
+        return bounded_formula(access(only(def.operands), a.index, d), values, d, def.f.lo, def.f.hi)
+    end
     terms = map_elements(@nospecialize(o) -> formula_term(access(o, a.index, d), values, d), def.operands)
     any_element(isnothing, terms) && return nothing
     combined(def.f, terms, d)
 end
+
+function bounded_formula(a::ValueAccess, values, d, blo::Int, bhi::Int)
+    computed = formula(a, values, d)
+    if computed !== nothing
+        if length(computed.terms) == 1 && computed.terms[1].first isa Indirect && abs(computed.terms[1].second) == 1
+            ind, s = computed.terms[1]
+            nlo = s == 1 ? max(ind.lo, blo - computed.constant) : max(ind.lo, computed.constant - bhi)
+            nhi = s == 1 ? min(ind.hi, bhi - computed.constant) : min(ind.hi, computed.constant - blo)
+            nlo <= nhi && return Affine(computed.constant, (Indirect(ind.value, ind.index, nlo, nhi) => s,))
+        end
+        return computed
+    end
+    v = values[a.value]
+    v.eltype <: Integer || return nothing
+    lo, hi = v.definition isa ConstantArray && !isempty(v.definition.data) ? extrema(v.definition.data) : (blo, bhi)
+    normalize(0, (Indirect(a.value, a.index, max(Int(lo), blo), min(Int(hi), bhi)) => 1,), d)
+end
+bounded_formula(a::IndexAccess, values, d, blo::Int, bhi::Int) = a.expr
+bounded_formula(a::LiteralAccess, values, d, blo::Int, bhi::Int) = a.value isa Integer ? constant(Int(a.value)) : nothing
 
 # A read of a value no map of sums computes is an indirect term: an integer
 # that indexes an array once added to others, within an index's range, so
@@ -937,7 +959,8 @@ function batched_indexing!(tape::Tape, n::Node, step_nodes, ins, computed, steps
         shape = (ntuple(_ -> 1, offset)..., b..., ntuple(_ -> 1, R - 1 - offset - length(b))..., steps)
         offset += length(b)
         j = ins[op.indices[k].input]
-        Traced(tape, record(Reshape(), (j,), shape, nodes[j].eltype))
+        r = record(Reshape(), (j,), shape, nodes[j].eltype)
+        Traced(tape, record(Map(BoundedIndex(1, A[k])), (r,), shape, nodes[j].eltype))
     end
     # The steps' positions are in `Int` whatever integer type the arrays
     # hold, each component a traced number of its own type.
@@ -1071,7 +1094,8 @@ function lower(p::Program; detect_masked = nothing)
             LiteralAccess(convert(n.eltype, op.f(map(a -> a.value, inputs)...)))
         elseif op isa Map && (arithmetic = index_arithmetic(op.f, inputs, input_dims, n, d)) !== nothing
             arithmetic
-        elseif op isa Map && (op.f === identity || (detect_masked === nothing && op.f === stopgrad)) && nodes[only(n.inputs)].eltype === n.eltype
+        elseif op isa Map && (op.f === identity || (detect_masked === nothing && op.f === stopgrad) ||
+                (detect_masked !== nothing && op.f isa BoundedIndex)) && nodes[only(n.inputs)].eltype === n.eltype
             # Filling out to a larger shape is a formula, as a layout is. A
             # stopped gradient is its input once the program is differentiated,
             # but stays opaque during masked-write recognition so derivatives
