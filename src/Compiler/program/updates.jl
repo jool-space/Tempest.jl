@@ -206,7 +206,8 @@ function joined_write(tape::Tape, x::Int, indices, arrays, values::Int, j, posit
         i isa Integer && return i
         i isa IndexInput || return Traced(tape, constant!(tape, reshape(collect(i), shape..., 1)))
         id = first(arrays(i.input))
-        Traced(tape, record!(tape, Reshape(), (id,), (shape..., stepwise(k) ? P : 1), nodes[id].eltype))
+        r = record!(tape, Reshape(), (id,), (shape..., stepwise(k) ? P : 1), nodes[id].eltype)
+        Traced(tape, record!(tape, Map(BoundedIndex(1, A[k])), (r,), nodes[r].dims, nodes[r].eltype))
     end
     linear = linear_index(components, A[a:b])
     push!(others, record!(tape, Reshape(), (linear.id,), (prod(inner) * P,), node(linear).eltype))

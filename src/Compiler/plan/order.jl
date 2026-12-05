@@ -97,8 +97,9 @@ function stream_order(streams::AbstractVector, touches::Vector{Touches})
     StreamOrder(numbers, on, waits, after)
 end
 
-"The stream kernel `g` of `p` runs on: its device's own, or for a crossing the lane from its source's."
-group_stream(p::Plan, g::Group) = (source_device(p, g), group_device(p, g))
+"The stream kernel `g` runs on: its device's own, or for a crossing the lane from its source's."
+group_stream(graph::IndexGraph, g::Group) = (source_device(graph, g), group_device(graph, g))
+group_stream(p::Plan, g::Group) = group_stream(p.graph, g)
 
 """
     plan_order(p) -> StreamOrder

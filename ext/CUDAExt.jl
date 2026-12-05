@@ -964,8 +964,9 @@ function Tempest.Compiler.device_rates(target::CUDATarget)
      blocks = attribute(CUDACore.DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT))
 end
 
-# A fold by key's items run at once: a sum's add atomically.
+# A fold by key's items run at once: a sum's add atomically, a max's takes the atomic max.
 Tempest.Compiler.accumulate!(::Tempest.Compiler.IR.SumFold, buffer::CUDACore.CuDeviceArray, i, v) = (CUDACore.@atomic buffer[i] += v; nothing)
+Tempest.Compiler.accumulate!(::Tempest.Compiler.IR.MaxFold, buffer::CUDACore.CuDeviceArray, i, v) = (CUDACore.@atomic buffer[i] = max(buffer[i], v); nothing)
 
 function Tempest.Compiler.floor_launch(::CUDATarget, k::Tempest.Compiler.ScalarKernel, args)
     k.split === nothing || return split_launch(k, args)

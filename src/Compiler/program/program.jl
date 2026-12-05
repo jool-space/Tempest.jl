@@ -83,13 +83,12 @@ A write: the first input with the elements of the second at the positions
 third on. When `guarded` is true, the last input is a `Bool` array of the
 written values' shape (requiring at least one `IndexInput`): elements where
 the guard is `false` are skipped and never land, and where no element at a
-position has `guard == true` the existing contents remain. Where several
-active elements land at one position, one of them does, unspecified which;
-the interpreters place them in order, the last element whose condition holds
-landing (as Base does for unguarded writes). Note that Base does otherwise
-for `cache[idx] = ifelse.(c, x, cache[idx])` where indices repeat: there the
-last element at an index decides and a `false` condition restores the old
-contents, whereas here the last element whose condition holds lands.
+position has `guard == true` the existing contents remain. Where several active elements land at one position, the last element in
+column-major iteration order whose condition holds lands on every target (CPU,
+CUDA, and both interpreters), matching Base for unguarded writes. Note that Base
+does otherwise for `cache[idx] = ifelse.(c, x, cache[idx])` where indices repeat:
+there the last element at an index decides and a `false` condition restores the
+old contents, whereas here the last element whose condition holds lands.
 """
 struct Update <: Operation
     indices::Tuple
@@ -126,6 +125,14 @@ and undefined in a prepared program, as under `@inbounds`.
 struct IndexInput
     input::Int
 end
+
+# Identity on an integer array known to lie in `lo:hi` (an `IndexInput`'s axis
+# extent, preserved across axis merging in `joined_write` and `batched_indexing!`).
+struct BoundedIndex
+    lo::Int
+    hi::Int
+end
+(b::BoundedIndex)(x) = x
 
 struct Node
     op::Operation

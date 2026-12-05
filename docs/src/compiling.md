@@ -86,13 +86,16 @@ A conditional write of the form `cache[key] = ifelse.(cond, val, cache[key])`
 (or with the branches swapped) — reading back from the same array at the same
 key — is recognized as a masked write: positions where `cond` is `false` are
 skipped rather than rewritten, so the kernel does not read `cache` and can
-still write into the caller's array directly. Where several elements share a
-key, elements whose condition is `false` are dropped and one of the elements
-whose condition is `true` lands (unspecified which; the interpreters and CPU
-target land the last element whose condition holds), or the existing contents
-stay where none holds. Base does otherwise where indices repeat: there the last
+still write into the caller's array directly. Where several elements share a key, elements whose condition is `false` are
+dropped and the last element in iteration order whose condition holds lands on
+every target (CPU, CUDA, and both interpreters), or the existing contents stay
+where none holds. Base does otherwise where indices repeat: there the last
 element at an index decides and a `false` condition restores the old contents,
-whereas here the last element whose condition holds lands.
+whereas here the last element whose condition holds lands. On parallel targets
+such as CUDA, when the write's indices are not provably unique, preserving this
+order allocates an integer winner array sized to the indexed destination axes
+(`O(key range)` memory and initialization) and runs one `atomic_max` launch per
+distinct non-injective write key; provably unique writes pay no extra cost.
 
 Everything else the program stores lives in buffers it owns and reuses at
 every call. An array not of the target's array type, an `Array` for a

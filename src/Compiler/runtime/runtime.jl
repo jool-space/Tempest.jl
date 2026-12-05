@@ -273,11 +273,12 @@ function setup(program::Program; target, placement = Placement(target, program),
         phase(() -> refuse_mutable_state(program), :state)
         lowered = phase(() -> lower(program), :lower)
         rewritten = permits_rewrites(target) ? phase(() -> rewrite(lowered; rounded = rounded_backward(target)), :rewrite) : lowered
+        ordered = ordered_keyed_writes(target) ? rewritten : phase(() -> order_keyed_writes(rewritten), :order_writes)
         pairs = replacements(program, replaces)
         # A result that replaces an argument is written where the argument
         # lives, and a gradient of one returned there.
         pins = [k => placement.labels[a] for (k, a) in [pairs; program.gradients]]
-        placed = phase(() -> with_devices(rewritten, placement.labels; pins), :place)
+        placed = phase(() -> with_devices(ordered, placement.labels; pins), :place)
         # Every id setup computes and every id a caller gives names a value
         # of the graph holding every form, which the decider plans.
         graph = phase(() -> with_forms(placed, form_laws(target)), :forms)

@@ -712,8 +712,15 @@ Base.@nospecializeinfer function scatter_tiles!(k, st, c::Context, rs, @nospecia
             push!(st, :($m = $(over_tiles(&, (valid, names[val.guard])))))
             m
         end
-        push!(st, val.fold isa Overwrite ? :($(tile_scatter)($flat, $lanes, $x; mask = $mask)) :
-            :($(ct.atomic_add)($flat, $lanes, $x; mask = $mask, memory_order = $(ct.MemoryOrder.Relaxed))))
+        push!(st, if val.fold isa Overwrite
+            :($(tile_scatter)($flat, $lanes, $x; mask = $mask))
+        elseif val.fold isa SumFold
+            :($(ct.atomic_add)($flat, $lanes, $x; mask = $mask, memory_order = $(ct.MemoryOrder.Relaxed)))
+        elseif val.fold isa MaxFold
+            :($(ct.atomic_max)($flat, $lanes, $x; mask = $mask, memory_order = $(ct.MemoryOrder.Relaxed)))
+        else
+            error("unsupported keyed fold $(val.fold)")
+        end)
     end
 end
 
