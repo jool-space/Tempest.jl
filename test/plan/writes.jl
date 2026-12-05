@@ -520,3 +520,151 @@ end
         end
     end
 end
+
+@testset "splitting keyed writes out of ordering cycles" begin
+    # 1. Read-first reproducer (plain and masked): a reduction kernel computes
+    # the written value `y` (like Inkling-2's `clip(k)`), a reader consumes
+    # both the old cache `K` and `y` before the write, and the write joins `y`'s
+    # reduction group during grouping. `split_keyed_cycles` separates the write
+    # into its own kernel so `K` is written in place.
+    function read_first_plain!(K, x, idx)
+        s = sum(abs2, x; dims = 1)
+        y = x .* (1.0 ./ (sqrt.(s) .+ 1.0))
+        out = sum(K) + sum(y)
+        K[:, idx] = y
+        out
+    end
+    function read_first_masked!(K, x, idx, flag)
+        s = sum(abs2, x; dims = 1)
+        y = x .* (1.0 ./ (sqrt.(s) .+ 1.0))
+        out = sum(K) + sum(y)
+        c = flag .> 0.0
+        K[:, idx] = ifelse.(reshape(c, 1, :), y, K[:, idx])
+        out
+    end
+    K0 = reshape(collect(1.0:48.0), 4, 12)
+    x0 = reshape(collect(0.5:0.5:6.0), 4, 3)
+    idx0 = Int32[2, 5, 9]
+    flag0 = [1.0, 0.0, 1.0]
+
+    for (f!, args) in ((read_first_plain!, (copy(K0), x0, idx0)),
+                       (read_first_masked!, (copy(K0), x0, idx0, flag0)))
+        ref = map(copy, args)
+        want = f!(ref...)
+        got_args = map(copy, args)
+        ex = prepare(trace(f!, map(copy, args)...), got_args...; target = T.CPUTarget(), point = true)
+        @test length(ex.storage.donated) == 1 && isempty(ex.storage.staged)
+        @test length(ex.storage.overwrites) == 1
+        @test only(outputs(execute!(ex))) == want
+        @test got_args[1] == ref[1]
+    end
+
+    # 2. Two-device programs (as `test/plan/devices.jl` places them) where a
+    # reader of the contents is on the other stream (a crossing `(1, 2)`).
+    # 2a. Cross-stream reader of `K` (device 1 -> device 2) does not run before
+    # the split write kernel (even when it feeds another member of `k` via a
+    # return crossing): splitting is rejected by `can_run_after_readers` on the
+    # split kernel, so `K` stays staged and the write stays in its group.
+    function cross_stream_blocks!(K, x, idx, w2)
+        # `w2` is large on device 2 so min-cut crosses `K` (4×12) to device 2
+        # on stream `(1, 2)` rather than `w2` (4×12×8) to device 1.
+        c2 = sum(reshape(K, 4, 12, 1) .* w2)
+        s = sum(abs2, x; dims = 1)
+        y = x .* (1.0 ./ (sqrt.(s) .+ 1.0))
+        # Another output in `s`'s kernel depends on `c2` (so `c2` precedes the
+        # fused kernel `k`, but NOT the split kernel for `K[:, idx] = y`!).
+        z = y .+ c2
+        r1 = sum(K) + sum(z) + sum(abs2, z)
+        K[:, idx] = y
+        r1
+    end
+    w2 = reshape(collect(0.25:0.25:(4 * 12 * 8 * 0.25)), 4, 12, 8)
+    prog_cs = trace(cross_stream_blocks!, copy(K0), x0, idx0, w2)
+    g_cs = C.with_devices(C.rewrite(C.lower(prog_cs)), [1, 1, 1, 2])
+    p_cs = C.verify(C.plan(g_cs))
+    kv_cs = only(v for (v, val) in enumerate(p_cs.graph.values) if val.definition isa C.Keyed)
+    in_arg = findfirst(v -> v.definition isa C.Input && v.definition.argument == 1, p_cs.graph.values)
+    # Confirm `K` actually crosses to device 2 (reader on stream `(1, 2)`).
+    @test any(c -> C.crossing(p_cs.graph, c) && p_cs.graph.values[c].definition.operand.value == in_arg, eachindex(p_cs.graph.values))
+    k_cs = p_cs.owner[kv_cs]
+    # Because the cross-stream reader does not precede the split kernel, the
+    # write is NOT split out of its multi-member group and `K` stays staged.
+    @test length(C.members(p_cs.groups[k_cs])) > 1
+    q_cs, _, st_cs = C.storage(p_cs, [kv_cs => in_arg])
+    @test C.verify(q_cs, st_cs) === q_cs
+    @test isempty(st_cs.donated) && st_cs.staged == [kv_cs => in_arg]
+    ref_cs = copy(K0)
+    want_cs = cross_stream_blocks!(ref_cs, x0, idx0, w2)
+    @test only(C.execute(q_cs, copy(K0), x0, idx0, w2)[1]) ≈ want_cs
+
+    # 2b. Cross-stream reader of `K` DOES precede the write through the write's
+    # own reads (`K` crosses to device 2 -> feeds `u` -> `y` -> `K[:, idx] = y`),
+    # while a same-stream reader causes a cycle with `y`'s kernel: splitting
+    # succeeds and `K` goes in place.
+    function cross_stream_precedes!(K, x, idx, w2)
+        c2 = sum(reshape(K, 4, 12, 1) .* w2)
+        u = x .+ c2
+        s = sum(abs2, u; dims = 1)
+        y = u .* (1.0 ./ (sqrt.(s) .+ 1.0))
+        r1 = sum(K) + sum(y) + sum(abs2, y)
+        K[:, idx] = y
+        r1
+    end
+    prog_cp = trace(cross_stream_precedes!, copy(K0), x0, idx0, w2)
+    g_cp = C.with_devices(C.rewrite(C.lower(prog_cp)), [1, 1, 1, 2])
+    p_cp = C.verify(C.plan(g_cp))
+    kv_cp = only(v for (v, val) in enumerate(p_cp.graph.values) if val.definition isa C.Keyed)
+    in_arg_cp = findfirst(v -> v.definition isa C.Input && v.definition.argument == 1, p_cp.graph.values)
+    @test any(c -> C.crossing(p_cp.graph, c) && p_cp.graph.values[c].definition.operand.value == in_arg_cp, eachindex(p_cp.graph.values))
+    q_cp, _, st_cp = C.storage(p_cp, [kv_cp => in_arg_cp])
+    @test C.verify(q_cp, st_cp) === q_cp
+    @test st_cp.donated == [kv_cp => in_arg_cp] && isempty(st_cp.staged)
+    ref_cp = copy(K0)
+    want_cp = cross_stream_precedes!(ref_cp, x0, idx0, w2)
+    @test only(C.execute(q_cp, copy(K0), x0, idx0, w2)[1]) ≈ want_cp
+
+    # 3. `split_keyed_cycles` never mutates `p.stored`: a fold whose term
+    # reaches an unstored fold of its kernel without passing a stored value
+    # stays where it is. In `passes`, `trim_outputs!` already keeps every
+    # primary fold read by a `Keyed` fold stored (for `keyed_kernels` to load),
+    # so we test both: (a) a program where `K[:, idx] = x .+ s` reads `s`
+    # directly (confirming `trim_outputs!` kept `s` stored and `K` goes in
+    # place without changing `stored`), and (b) calling `split_keyed_cycles`
+    # when `s` is marked unstored (confirming the fold stays in its kernel and
+    # `stored` stays false).
+    function reads_primary_fold!(K, x, idx)
+        s = sum(abs2, x; dims = 1)
+        y = x .* s
+        out = sum(K' * y) + sum(K' * (2.0 .* y))
+        K[:, idx] = x .+ s
+        out
+    end
+    ref_u = copy(K0)
+    want_u = reads_primary_fold!(ref_u, x0, idx0)
+    got_u = copy(K0)
+    ex_u = prepare(trace(reads_primary_fold!, copy(K0), x0, idx0), got_u, x0, idx0; target = T.CPUTarget(), point = true)
+    @test length(ex_u.storage.donated) == 1 && isempty(ex_u.storage.staged)
+    @test only(outputs(execute!(ex_u))) ≈ want_u
+    @test got_u == ref_u
+
+    # Build the pre-split grouped plan and mark the primary fold `s` unstored to
+    # exercise the rule-3 guard directly.
+    g_u = C.with_stored_results(C.rewrite(C.lower(trace(reads_primary_fold!, copy(K0), x0, idx0))))
+    up_u = C.ancestors(g_u)
+    st_u = C.storing(C.Resolution(g_u, Dict{Int, Int}(), g_u, up_u))
+    gr_u = C.Grounds(g_u, st_u, up_u)
+    grp_u = C.formation(gr_u, C.Plain(C.Kernels(copy(st_u.stored), up_u)), Vector{Int}[], st_u.riders)
+    C.trim_outputs!(gr_u, grp_u.kernels)
+    p_pre = C.order_plan(gr_u, grp_u.kernels)
+    kv_u = only(v for (v, val) in enumerate(p_pre.graph.values) if val.definition isa C.Keyed)
+    k_u = p_pre.owner[kv_u]
+    s_u = only(r for r in p_pre.groups[k_u].reductions if r != kv_u)
+    stored_unstored = copy(p_pre.stored)
+    stored_unstored[s_u] = false
+    p_unstored = C.Plan(p_pre.graph, stored_unstored, p_pre.groups, p_pre.owner)
+    @test C.reaches_unstored_fold(p_unstored.graph, p_unstored.stored, p_unstored.groups[k_u], kv_u)
+    p_after = C.split_keyed_cycles(gr_u, p_unstored)
+    @test p_after === p_unstored
+    @test !p_after.stored[s_u]
+    @test length(C.members(p_after.groups[p_after.owner[kv_u]])) > 1
+end

@@ -315,4 +315,37 @@ const WRITES_EXT = Base.get_extension(Tempest, :cuTileExt)
         @test isempty(ex_old.storage.donated) && length(ex_old.storage.staged) == 1
         @test Array(outputs(execute!(ex_old))) == older_fallback!(copy(cache2), x2, y2, idx2, jdx2, c2)
     end
+
+    @testset "read-first keyed write split goes in place on CUDA" begin
+        function read_first_plain!(K, x, idx)
+            s = sum(abs2, x; dims = 1)
+            y = x .* (1.0f0 ./ (sqrt.(s) .+ 1.0f0))
+            out = sum(K) + sum(y)
+            K[:, idx] = y
+            out
+        end
+        function read_first_masked!(K, x, idx, flag)
+            s = sum(abs2, x; dims = 1)
+            y = x .* (1.0f0 ./ (sqrt.(s) .+ 1.0f0))
+            out = sum(K) + sum(y)
+            c = flag .> 0.0f0
+            K[:, idx] = ifelse.(reshape(c, 1, :), y, K[:, idx])
+            out
+        end
+        K0 = Float32.(reshape(collect(1:48), 4, 12))
+        x0 = Float32.(reshape(collect(0.5:0.5:6.0), 4, 3))
+        idx0 = Int32[2, 5, 9]
+        flag0 = Float32[1, 0, 1]
+        for (f!, args) in ((read_first_plain!, (copy(K0), x0, idx0)),
+                           (read_first_masked!, (copy(K0), x0, idx0, flag0)))
+            ref = map(copy, args)
+            want = f!(ref...)
+            dargs = map(CuArray, args)
+            ex = prepare(trace(f!, map(copy, args)...), dargs...; target, point = true)
+            @test length(ex.storage.donated) == 1 && isempty(ex.storage.staged)
+            @test length(ex.storage.overwrites) == 1
+            @test isapprox(only(Array(outputs(execute!(ex)))), want; rtol = 1f-5)
+            @test isapprox(Array(dargs[1]), ref[1]; rtol = 1f-5)
+        end
+    end
 end

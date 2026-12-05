@@ -73,6 +73,80 @@ Base.@nospecializeinfer function storage(p::Plan, replaces = Pair{Int, Int}[], @
         writes.overwrites, placed.reused)
 end
 
+# The kernel-level dependency state `overwriting` and `split_keyed_cycles!`
+# share: the kernels each kernel needs (`needs`), those that need each
+# (`after`), the kernels that read each value (`readers`), and each kernel's
+# stream (`streams`). When `only_readers` is a `Set{Int}`, `readers` is
+# populated only for values in that set.
+function kernel_order_state(graph::IndexGraph, groups::Vector{Group}, owner::Vector{Int}, reads; only_readers::Union{Nothing, Set{Int}} = nothing)
+    n = length(groups)
+    needs = Vector{Set{Int}}(undef, n)
+    readers = Dict{Int, Vector{Int}}()
+    after = [Int[] for _ in 1:n]
+    for k in 1:n
+        rs = reads[k]
+        nk = Set{Int}()
+        for r in rs
+            d = owner[r]
+            if d > 0 && d != k && !(d in nk)
+                push!(nk, d)
+                push!(after[d], k)
+            end
+            if only_readers === nothing || r in only_readers
+                push!(get!(() -> Int[], readers, r), k)
+            end
+        end
+        needs[k] = nk
+    end
+    streams = if isempty(graph.devices) || allequal(graph.devices)
+        d0 = isempty(graph.devices) ? 1 : first(graph.devices)
+        fill((d0, d0), n)
+    else
+        [isempty(members(g)) ? (0, 0) : (g.kind isa CrossingKind ? graph.devices[crossed_from(graph, only(g.outputs))] : graph.devices[first(members(g))],
+            graph.devices[first(members(g))]) for g in groups]
+    end
+    (; needs, after, readers, streams)
+end
+
+kernel_order_state(p::Plan, reads = [group_reads(p.graph, g) for g in p.groups]; only_readers = nothing) =
+    kernel_order_state(p.graph, p.groups, p.owner, reads; only_readers)
+
+# The kernels on kernel `k`'s stream that read value `a` and are not yet
+# ordered before `k`, where `k` can run after every other kernel that reads
+# `a`; nothing where one on its stream runs after `k` already (which would make
+# kernels need each other in a cycle), or one on another stream does not run
+# before `k` already (which would hold one stream for another by storage
+# alone). The needs are acyclic, so a cycle would pass through `k`, and only
+# what runs after `k` is walked.
+function readers_to_precede(state, k, a)
+    (; needs, after, readers, streams) = state
+    readers_on_other_streams = Int[]
+    readers_on_stream = Int[]
+    for j in get(readers, a, Int[])
+        j == k || j in needs[k] || push!(streams[j] == streams[k] ? readers_on_stream : readers_on_other_streams, j)
+    end
+    all(j -> runs_after(after, j, [k]), readers_on_other_streams) || return nothing
+    isempty(readers_on_stream) && return readers_on_stream
+    runs_after(after, k, readers_on_stream) && return nothing
+    readers_on_stream
+end
+
+can_run_after_readers(state, k, a) = readers_to_precede(state, k, a) !== nothing
+
+# Kernel `k` made to run after every other kernel that reads value `a`, when
+# `readers_to_precede` allows it: whether it was. Each kernel `k` now needs is
+# recorded in `added`, for `undo!`.
+function run_after_readers!(state, added, k, a)
+    readers_on_stream = readers_to_precede(state, k, a)
+    readers_on_stream === nothing && return false
+    for j in readers_on_stream
+        push!(state.needs[k], j)
+        push!(state.after[j], k)
+        push!(added, k => j)
+    end
+    true
+end
+
 # What kernels of `p` write over storage they or others read, kernel `k`
 # reading the values `reads[k]`, and the needs that order them so: each
 # kernel's stream, the kernels each needs, the results written into the
@@ -81,39 +155,11 @@ end
 # start from (`overwrites`).
 Base.@nospecializeinfer function overwriting(p::Plan, reads, replaces, @nospecialize(in_place))
     graph = p.graph
-    needs = [Set(p.owner[r] for r in rs if p.owner[r] > 0 && p.owner[r] != k) for (k, rs) in enumerate(reads)]
-    # The kernels that read each value, and those that need each kernel.
-    readers = Dict{Int, Vector{Int}}()
-    for (j, rs) in enumerate(reads), r in rs
-        push!(get!(() -> Int[], readers, r), j)
-    end
-    after = [Int[] for _ in p.groups]
-    foreach(k -> foreach(j -> push!(after[j], k), needs[k]), eachindex(needs))
+    state = kernel_order_state(p, reads)
+    (; needs, after, streams) = state
     results = result_value_set(graph)
-    streams = [group_stream(p, g) for g in p.groups]
     base(v) = p.owner[v] > 0 ? overwritable(graph, p.groups[p.owner[v]], v) : nothing
     overwrites, overwritten, bases = Pair{Int, Int}[], Set{Int}(), Set{Int}()
-    # Kernel `k` made to run after every other kernel that reads value `a`,
-    # unless one of them runs after it already, which would make kernels need
-    # each other in a cycle: whether it was. Each kernel it now needs is in
-    # `added`, for `undo!`. The needs are acyclic, so a cycle would pass
-    # through `k`, and only what runs after `k` is walked, once per result
-    # an argument's storage takes, where ordering every kernel again took
-    # each a pass over every kernel for each kernel. A kernel on another
-    # stream it is not made to run after, which would hold one stream for
-    # another by storage alone: it must run before `k` already.
-    function run_after_readers!(added, k, a)
-        readers_on_other_streams = Int[]
-        readers_on_stream = Int[]
-        for j in get(readers, a, Int[])
-            j == k || j in needs[k] || push!(streams[j] == streams[k] ? readers_on_stream : readers_on_other_streams, j)
-        end
-        all(j -> runs_after(after, j, [k]), readers_on_other_streams) || return false
-        isempty(readers_on_stream) && return true
-        runs_after(after, k, readers_on_stream) && return false
-        foreach(j -> (push!(needs[k], j); push!(after[j], k); push!(added, k => j)), readers_on_stream)
-        true
-    end
     undo!(added) = foreach(((k, j),) -> (delete!(needs[k], j); pop!(after[j])), Iterators.reverse(added))
     # Each fold by key of `pairs` writes over its value, if the kernels can run
     # in an order where it does so after every other kernel reading the value.
@@ -121,7 +167,7 @@ Base.@nospecializeinfer function overwriting(p::Plan, reads, replaces, @nospecia
         any(((v, b),) -> v in overwritten || b in bases, pairs) && return false
         added = Pair{Int, Int}[]
         for (v, b) in pairs
-            run_after_readers!(added, p.owner[v], b) && continue
+            run_after_readers!(state, added, p.owner[v], b) && continue
             undo!(added)
             return false
         end
@@ -144,7 +190,7 @@ Base.@nospecializeinfer function overwriting(p::Plan, reads, replaces, @nospecia
             continue
         end
         k = p.owner[r]
-        if k > 0 && !(r in taking) && in_place(k) && writes_over(graph, p.groups[k], r, a) && run_after_readers!(Pair{Int, Int}[], k, a)
+        if k > 0 && !(r in taking) && in_place(k) && writes_over(graph, p.groups[k], r, a) && run_after_readers!(state, Pair{Int, Int}[], k, a)
             push!(donated, r => a)
             push!(taking, r)
             continue
@@ -156,6 +202,278 @@ Base.@nospecializeinfer function overwriting(p::Plan, reads, replaces, @nospecia
         b === nothing || v in results || b in results || p.owner[b] == 0 || overwrite!([v => b])
     end
     (; needs, streams, donated, staged, overwrites)
+end
+
+# Folds by key that `overwriting` considers for in-place overwrite, in
+# deterministic order: chains from a result through `overwritable` folds to an
+# argument (`Input`), and internal folds over a value the plan owns (neither a
+# result). Because the planner has no `result => argument` pairs, a result chain
+# ending at an argument is a candidate whether or not that result replaces it.
+function keyed_overwrite_candidates(graph::IndexGraph, groups::Vector{Group}, owner::Vector{Int})
+    results = result_value_set(graph)
+    base(v) = owner[v] > 0 ? overwritable(graph, groups[owner[v]], v) : nothing
+    candidates = Pair{Int, Int}[]
+    seen = Set{Int}()
+    function add!(v, b)
+        v in seen && return
+        push!(seen, v)
+        push!(candidates, v => b)
+    end
+    for o in graph.results
+        o isa Read || continue
+        r = o.value
+        chain, v, b = Pair{Int, Int}[], r, base(r)
+        while b !== nothing
+            push!(chain, v => b)
+            if graph.values[b].definition isa Input
+                for pair in chain
+                    add!(pair.first, pair.second)
+                end
+                break
+            end
+            b in results && break
+            v, b = b, base(b)
+        end
+    end
+    for g in groups, v in g.reductions
+        keyed(graph, v) || continue
+        v in results && continue
+        b = overwritable(graph, g, v)
+        (b === nothing || b in results || owner[b] == 0) && continue
+        add!(v, b)
+    end
+    candidates
+end
+
+# Whether fold by key `v`'s operand or guard reaches an unstored fold of its
+# group `g` without passing a stored value.
+function reaches_unstored_fold(graph::IndexGraph, stored::Vector{Bool}, g::Group, v::Int)
+    unstored_folds = Set(r for r in g.reductions if r != v && !stored[r])
+    isempty(unstored_folds) && return false
+    d = graph.values[v].definition::Keyed
+    seen = Set{Int}()
+    pending = Int[]
+    function enqueue!(o)
+        for r in gathered_values(o)
+            r in unstored_folds && return true
+        end
+        if o isa Read
+            r = o.value
+            r in unstored_folds && return true
+            if !stored[r] && !(r in seen)
+                push!(seen, r)
+                push!(pending, r)
+            end
+        end
+        false
+    end
+    enqueue!(d.operand) && return true
+    d.guard !== nothing && enqueue!(d.guard) && return true
+    while !isempty(pending)
+        for o in operands(graph.values[pop!(pending)].definition)
+            enqueue!(o) && return true
+        end
+    end
+    false
+end
+
+# Group `g` with fold by key `v` removed; becomes `PointwiseKind` if no folds remain.
+function without_keyed(g::Group, v::Int)
+    reds = filter(!=(v), g.reductions)
+    outs = copy(g.outputs)
+    terms = Dict{Int, Term}(m => t for (m, t) in g.terms if m != v)
+    phase = Dict{Int, Int}(m => ph for (m, ph) in g.phase if m != v)
+    guards = Dict{Int, Term}(m => t for (m, t) in g.guards if m != v)
+    kind = isempty(reds) ? PointwiseKind() : g.kind
+    Group(kind, g.domain, reds, outs, terms, phase, guards)
+end
+
+# A singleton reduction group computing fold by key `v` against `cx`'s storage.
+function singleton_keyed_group(graph::IndexGraph, cx::Forming, v::Int)
+    d = graph.values[v].definition::Keyed
+    g = Group(ReductionKind(), d.iteration)
+    index = identity_index(g.domain)
+    dom = Domain(g.domain)
+    t = operand_term(graph, cx, g, d.operand, index, dom)
+    gt = d.guard === nothing ? nothing : operand_term(graph, cx, g, d.guard, index, dom)
+    push!(g.reductions, v)
+    g.terms[v] = t
+    gt === nothing || (g.guards[v] = gt)
+    g.phase[v] = 1
+    g
+end
+
+# Split fold by key `v` (overwriting `b`) out of its multi-member group `k`
+# into a singleton group `k_v`, keeping the split only if `can_run_after_readers`
+# accepts `(k_v, b)` on the split kernel graph.
+function try_split_keyed!(graph::IndexGraph, stored::Vector{Bool}, cx::Forming, groups::Vector{Group}, owner::Vector{Int},
+        reads::Vector{Set{Int}}, state, relevant::Set{Int}, use_direct::Bool, v::Int, b::Int)
+    k = owner[v]
+    g = groups[k]
+    length(members(g)) > 1 || return false
+    reaches_unstored_fold(graph, stored, g, v) && return false
+    can_run_after_readers(state, k, b) && return false
+    g_rem = without_keyed(g, v)
+    g_v = singleton_keyed_group(graph, cx, v)
+    r_old = reads[k]
+    r_rem = use_direct ? direct_reads(graph, g_rem) : group_reads(graph, g_rem)
+    r_v = use_direct ? direct_reads(graph, g_v) : group_reads(graph, g_v)
+    k_v = length(groups) + 1
+    old_needs_k = copy(state.needs[k])
+    v_users = copy(get(state.readers, v, Int[]))
+    dropped_k_from = Int[]
+
+    groups[k] = g_rem
+    push!(groups, g_v)
+    owner[v] = k_v
+    reads[k] = r_rem
+    push!(reads, r_v)
+    push!(state.streams, state.streams[k])
+    for x in r_old
+        x in relevant && !(x in r_rem) && filter!(!=(k), state.readers[x])
+    end
+    for x in r_rem
+        x in relevant && !(x in r_old) && push!(get!(() -> Int[], state.readers, x), k)
+    end
+    for x in r_v
+        x in relevant && push!(get!(() -> Int[], state.readers, x), k_v)
+    end
+    for d in old_needs_k
+        filter!(!=(k), state.after[d])
+    end
+    new_needs_k = Set(owner[r] for r in r_rem if owner[r] > 0 && owner[r] != k)
+    state.needs[k] = new_needs_k
+    for d in new_needs_k
+        push!(state.after[d], k)
+    end
+    needs_v = Set(owner[r] for r in r_v if owner[r] > 0 && owner[r] != k_v)
+    push!(state.needs, needs_v)
+    push!(state.after, Int[])
+    for d in needs_v
+        push!(state.after[d], k_v)
+    end
+    for j in v_users
+        push!(state.needs[j], k_v)
+        push!(state.after[k_v], j)
+        if !any(r -> owner[r] == k, reads[j])
+            delete!(state.needs[j], k)
+            filter!(!=(j), state.after[k])
+            push!(dropped_k_from, j)
+        end
+    end
+
+    can_run_after_readers(state, k_v, b) && return true
+
+    # The split kernel still cannot run after every reader of `b`: roll back.
+    for j in dropped_k_from
+        push!(state.needs[j], k)
+        push!(state.after[k], j)
+    end
+    for j in v_users
+        delete!(state.needs[j], k_v)
+    end
+    for d in state.needs[k_v]
+        filter!(!=(k_v), state.after[d])
+    end
+    pop!(state.needs)
+    pop!(state.after)
+    for d in state.needs[k]
+        filter!(!=(k), state.after[d])
+    end
+    state.needs[k] = old_needs_k
+    for d in old_needs_k
+        push!(state.after[d], k)
+    end
+    for x in r_v
+        x in relevant && filter!(!=(k_v), state.readers[x])
+    end
+    for x in r_rem
+        x in relevant && !(x in r_old) && filter!(!=(k), state.readers[x])
+    end
+    for x in r_old
+        x in relevant && !(x in r_rem) && push!(state.readers[x], k)
+    end
+    pop!(state.streams)
+    pop!(reads)
+    reads[k] = r_old
+    owner[v] = k
+    pop!(groups)
+    groups[k] = g
+    false
+end
+
+"""
+    split_keyed_cycles!(grounds, k::Kernels) -> Bool
+
+Split any overwritable fold by key out of a multi-member kernel in `k` when
+fusing it there prevents it from running after every other reader of the
+contents it starts from, and splitting it into its own kernel allows
+`overwriting`'s order rule (`can_run_after_readers`) to accept it. Storage
+(`k.stored`) is unchanged: a fold whose term reaches an unstored fold of its
+kernel without passing a stored value stays where it is.
+"""
+function split_keyed_cycles!(grounds::Grounds, k::Kernels)
+    graph, stored, groups, owner = grounds.graph, k.stored, k.groups, k.owner
+    has_multi_keyed(gs) = any(g -> length(members(g)) > 1 && any(r -> keyed(graph, r), g.reductions), gs)
+    has_multi_keyed(groups) || return false
+    candidates = keyed_overwrite_candidates(graph, groups, owner)
+    splittable = filter(((v, _),) -> (g = groups[owner[v]]; length(members(g)) > 1 && !reaches_unstored_fold(graph, stored, g, v)), candidates)
+    isempty(splittable) && return false
+
+    has_crossings = any(v -> v.definition isa Crossed, graph.values)
+    relevant = Set{Int}()
+    any_int_base = false
+    for g in groups, r in g.reductions
+        keyed(graph, r) || continue
+        push!(relevant, r)
+        into = graph.values[r].definition.into
+        if into isa Read
+            push!(relevant, into.value)
+            graph.values[into.value].eltype <: Integer && (any_int_base = true)
+        end
+    end
+    # Mask reads are always Integer inputs, constants, or Crossed copies of them.
+    # Without crossings or Integer bases, `direct_reads` (already cached in
+    # `k.reads`) gives the exact same `needs`, `after`, and `readers[b]` as
+    # `group_reads`, avoiding `masked`/`observed` analysis during cover trials.
+    use_direct = !has_crossings && !any_int_base
+    reads = use_direct ?
+        Set{Int}[get!(() -> direct_reads(graph, groups[j]), k.reads, j) for j in eachindex(groups)] :
+        Set{Int}[group_reads(graph, g) for g in groups]
+    state = kernel_order_state(graph, groups, owner, reads; only_readers = relevant)
+    cx = Plain(Kernels(stored, grounds.up))
+    changed = false
+    while true
+        split_any = false
+        for (v, b) in splittable
+            k_old = owner[v]
+            if try_split_keyed!(graph, stored, cx, groups, owner, reads, state, relevant, use_direct, v, b)
+                split_any = true
+                changed = true
+                k_new = owner[v]
+                if use_direct
+                    k.reads[k_old] = reads[k_old]
+                    k.reads[k_new] = reads[k_new]
+                else
+                    delete!(k.reads, k_old)
+                end
+            end
+        end
+        split_any || break
+        has_multi_keyed(groups) || break
+        candidates = keyed_overwrite_candidates(graph, groups, owner)
+        splittable = filter(((v, _),) -> (g = groups[owner[v]]; length(members(g)) > 1 && !reaches_unstored_fold(graph, stored, g, v)), candidates)
+        isempty(splittable) && break
+    end
+    changed
+end
+
+# Plan-level entry point (used by tests): split cycles and return an ordered `Plan`.
+function split_keyed_cycles(grounds::Grounds, p::Plan)
+    k = Kernels(p.stored, copy(p.owner), copy(p.groups), grounds.up, Dict{Int, Set{Int}}(), Dict{Term, Vector{Int}}(),
+        DependsWalk(length(p.stored)))
+    split_keyed_cycles!(grounds, k) || return p
+    order_plan(grounds, k)
 end
 
 # The slots of the stored values of `p`, its kernels in the order they run,
@@ -389,7 +707,8 @@ function overwritable(graph, g::Group, r)
     b = o.value
     graph.values[b].eltype == val.eltype && reads_storage(graph.values[b], o.index, val.dims) || return nothing
     others = Group(g.kind, g.domain, filter(!=(r), g.reductions), g.outputs, g.terms, g.phase, g.guards)
-    b in group_reads(graph, others) || any(t -> b in stored_reads(t), member_terms(g, r)) || b in key_reads(graph, r) ? nothing : b
+    other_reads = graph.values[b].eltype <: Integer ? group_reads(graph, others) : direct_reads(graph, others)
+    b in other_reads || any(t -> b in stored_reads(t), member_terms(g, r)) || b in key_reads(graph, r) ? nothing : b
 end
 
 """

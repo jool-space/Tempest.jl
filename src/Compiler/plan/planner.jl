@@ -161,11 +161,13 @@ function passes(grounds::Grounds, s, i::Inputs, context, before = nothing; rejec
     end
     regrouped = grouped
     if isempty(recomputed_by_reader)
+        split_keyed_cycles!(grounds, grouped.kernels)
         p = order_plan(grounds, grouped.kernels)
     else
         stored[recomputed_by_reader] .= false
         regrouped = formation(grounds, context(Kernels(stored, grounds.up)), i.fixed, s.riders, replay(before, grounds, 2, stored, i.fixed, s.riders); reject)
         trim_outputs!(grounds, regrouped.kernels)
+        split_keyed_cycles!(grounds, regrouped.kernels)
         p = order_plan(grounds, regrouped.kernels)
     end
     # Within a preparation that verifies, every plan the cover tries.

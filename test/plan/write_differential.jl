@@ -9,7 +9,7 @@ include(joinpath(@__DIR__, "..", "fixtures", "write_differential.jl"))
     arrs0, vals0, w0, idxs0, flags0 = make_write_inputs(Float64, 42)
     specs = generate_write_programs(32; seed = 2026)
 
-    for spec in specs
+    @testset "$(spec.name)" for spec in specs
         n = spec.n_arr
         f_flat(args...) = run_write_program(spec, args[1:n], args[(n + 1):(n + 3)], args[n + 4],
             args[(n + 5):(n + 7)], args[(n + 8):(n + 10)])
