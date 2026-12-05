@@ -22,7 +22,7 @@ Tempest = {path = ".."}
 
 [compat]
 BFloat16s = "0.6"
-CUDACore = "6.4"
+CUDACore = "6.4 - 6.5"
 ChainRulesCore = "1"
 Einops = "0.3.1"
 LMDB = "3"
@@ -33,6 +33,6 @@ Random = "1"
 SpecialFunctions = "2"
 Statistics = "1"
 Test = "1"
-cuBLAS = "6.4"
-cuDNN = "6.4"
+cuBLAS = "6.4 - 6.5"
+cuDNN = "6.4 - 6.5"
 cuTile = "1.1"
