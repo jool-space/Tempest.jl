@@ -182,26 +182,49 @@ function collapse_axes(g::GroupView)
 end
 
 """
-A load or store: a value's buffer as a strided view over collapsed groups of
-axes. A load may add an offset computed per block (`dynamic`): any formula of
-the axes the grid binds, below `reach`. A group the grid binds may run
-backward through the buffer: the view counts its positions from the end
-(`reversed`, their number, zero for a group read forward). A view may end
-before its group does (`limits`, the positions it has along each group, zero
-for all of them; see `view_limits`).
+One factor of a view along a tile axis: `extent` lanes inside the tile stepping
+by `stride` buffer elements (zero where broadcast along this factor). For a
+whole-group factor (`bound > 0`), the factor covers the whole tile along its
+axis (`extent == 0`) and steps across blocks up to `bound` elements (the
+group's extent, or its limit when the view ends early); for a tile-at-a-time
+factor (`bound == 0`), the factor has `extent` lanes indexed at `1` and the
+block's offset is carried by the view's `dynamic` formula.
+"""
+struct Factor
+    extent::Int
+    stride::Int
+    bound::Int
+end
+
+"""
+A load or store: a value's buffer as a strided view over tile axes, each tile
+axis a chain of `Factor`s (innermost first) with strides, plus an optional
+offset computed per block (`dynamic`, below `reach`, aligned to `align`). A
+whole-group view has one factor per tile axis (`bound > 0`), where a group the
+grid binds may run backward through the buffer (`reversed`, their number, zero
+for a group read forward) and a view may end before its group does (clamped
+into `bound`; see `view_limits`). A tile-at-a-time view has tile-local factors
+(`bound == 0`), with `dynamic` over the groups' block numbers counted from zero.
 """
 struct View
     value::Int
     offset::Int
-    strides::Tuple{Vararg{Int}}
-    spans::Tuple{Vararg{Bool}} # whether the view extends along each group
+    axes::Tuple{Vararg{Tuple{Vararg{Factor}}}}
+    spans::Tuple{Vararg{Bool}} # whether the view extends along each tile axis
     dynamic::Union{Nothing, Affine}
     reach::Int
+    align::Int
     reversed::Tuple{Vararg{Int}}
-    limits::Tuple{Vararg{Int}}
 end
 
-View(value, offset, strides, spans) = View(value, offset, strides, spans, nothing, 0, map(_ -> 0, strides), map(_ -> 0, strides))
+function View(value::Int, offset::Int, @nospecialize(axes), @nospecialize(dynamic), reach::Int, @nospecialize(reversed))
+    spans = map(ax -> any(f -> f.stride != 0, ax), axes)
+    align = dynamic === nothing ? 1 : offset_align(dynamic)
+    View(value, offset, axes, spans, dynamic, reach, align, reversed)
+end
+
+# Whether `v` loads a tile at a time (factors indexed at 1, block offset in `dynamic`).
+is_local(v::View) = any(ax -> any(f -> f.bound == 0, ax), v.axes)
 
 """
     view_limits(g, v, index, groups) -> limits or nothing
@@ -290,7 +313,12 @@ Base.@nospecializeinfer function view_of(g::GroupView, v, @nospecialize(index), 
     e.constant >= 0 || return nothing
     # A group the view ends early along is read forward, at a stride.
     all(i -> limits[i] == 0 || reversed[i] == 0 && strides[i] > 0, eachindex(limits)) || return nothing
-    View(v, e.constant, Tuple(strides), Tuple(map(!=(0), strides)), dynamic, reach, Tuple(reversed), Tuple(limits))
+    axes = ntuple(length(groups)) do i
+        n = prod(k -> g.domain[k], groups[i]; init = 1)
+        bound = limits[i] == 0 ? n : min(n, limits[i])
+        (Factor(0, strides[i], bound),)
+    end
+    View(v, e.constant, axes, dynamic, reach, Tuple(reversed))
 end
 
 # The step an offset per block moves in: every offset is a multiple of it,
@@ -307,102 +335,140 @@ read_per_block(g::GroupView, a::Indirect) =
     g.values[a.value].stored && g.values[a.value].eltype <: Integer && storage_length(g.values[a.value]) < typemax(Int32) &&
     typemin(Int32) <= a.lo && a.hi <= typemax(Int32) && all(b -> read_per_block(g, b), indirect_atoms(a.index))
 
-"""
-A load's view of one tile at a time, where no view of whole groups reads it
-(see `view_of`): each group's position the first of its block's tile plus a
-lane, the address is a stride per lane and an offset per block (`dynamic`,
-over the groups' blocks counted from zero, variable `i` group `i`'s). A read
-of a position's remainder and quotient by a divisor of the tile, a reshape's
-of the chunks of a sequence say, splits the lane into two: the tile is
-loaded as a matrix and reshaped. Each lane axis is `(group, extent, stride)`,
-a group's innermost first; `spans` whether the view extends along each group.
-The offset is a multiple of `align`, which the view states, so that the
-compiler knows each tile's alignment, as a view of whole groups lets it know.
-"""
-struct LocalView
-    value::Int
-    lanes::Vector{Tuple{Int, Int, Int}}
-    spans::Tuple{Vararg{Bool}}
-    dynamic::Affine
-    reach::Int
-    align::Int
+# Walk a `Div`/`Mod` atom mentioning raw lane variables `(G + 1):(2G)`
+# bottom-up, collecting cumulative interior breakpoints `1 < r < tiling[i].tile`
+# into `breaks[i]`. Returns `(i, radix)` where `i` is the unique tile axis
+# whose lane variable appears in `atom` and `radix` is the step in lanes of
+# axis `i` at which `atom` advances, or `nothing` if the atom mixes lane axes,
+# uses an unsupported operation, or does not divide `tiling[i].tile`.
+function lane_breakpoints!(breaks, atom, G, tiling)
+    lane_vars = (G + 1):(2G)
+    if atom isa Var
+        atom.n in lane_vars || return nothing
+        return (atom.n - G, 1)
+    elseif atom isa Union{Div, Mod}
+        found = nothing
+        for (sub, k) in atom.e.terms
+            any(j -> mentions(sub, j), lane_vars) || continue
+            found === nothing || return nothing
+            got = lane_breakpoints!(breaks, sub, G, tiling)
+            got === nothing && return nothing
+            found = (got[1], got[2], k)
+        end
+        found === nothing && return nothing
+        i, r0, k = found
+        step = atom.d ÷ gcd(abs(k), atom.d)
+        r = r0 * step
+        t = tiling[i].tile
+        r <= t && t % r == 0 || return nothing
+        1 < r < t && push!(breaks[i], r)
+        return (i, atom isa Div ? r : r0)
+    end
+    nothing
 end
 
-# The view of value `v` read at `index` a tile at a time; nothing when some
-# group's tiles do not cover it exactly, as a lane past its extent would read
-# outside the buffer, or the address is no stride per lane.
+# The view of value `v` read at `index` a tile at a time, as a `View` whose
+# factors have `bound == 0`; nothing when some group's tiles do not cover it
+# exactly, as a lane past its extent would read outside the buffer, or the
+# address is no chain of strided factors per lane plus an offset per block.
+#
+# Single-pass divisor-chain rule (no fixpoint):
+# 1. Substitute `position_i = Var(i) * T_i + Var(G + i)` once into the address.
+# 2. Walk every `Div`/`Mod` atom mentioning a lane variable bottom-up once to
+#    collect cumulative breakpoints `1 < r_1 < ... < r_k < T_i` per tile axis.
+# 3. Verify the divisibility chain `r_1 | r_2 | ... | r_k | T_i` so factor
+#    extents are consecutive ratios `(r_1, r_2 ÷ r_1, ..., T_i ÷ r_k)`.
+# 4. Substitute `Var(G + i) = Σ r_{q-1} l_{i,q}` once via `IR.substitute` and
+#    verify no `Div`/`Mod` remains on any lane variable.
 function local_view(g::GroupView, v, index, tiling)
     all(ax -> ax.extent % ax.tile == 0, tiling) || return nothing
     # Nor one that would read past the value's extent (see `view_limits`).
     limits = view_limits(g, v, index, [ax.axes for ax in tiling])
     limits !== nothing && all(==(0), limits) || return nothing
-    e = address(g.values[v], index, Domain(g.domain))
-    isempty(indirect_values(e)) || return nothing
-    view = lane_view(g, v, e, tiling, Dict{Int, Int}())
-    view isa Vector || return view
-    # A lane read through a remainder or quotient by a divisor of its tile is
-    # two lanes, that divisor's and the rest.
-    splits = Dict{Int, Int}()
-    for (i, m) in view
-        t = tiling[i].tile
-        m < t && t % m == 0 && get(splits, i, m) == m || return nothing
-        splits[i] = m
-    end
-    view = lane_view(g, v, e, tiling, splits)
-    view isa LocalView ? view : nothing
-end
+    e0 = address(g.values[v], index, Domain(g.domain))
+    isempty(indirect_values(e0)) || return nothing
 
-# The address `e` over each group's block and lanes, the lanes of group `i`
-# split by `splits[i]`: a `LocalView`; or, when an atom reads a lane, the
-# divisors of the atoms that do, by group, to split by; nothing otherwise.
-function lane_view(g::GroupView, v, e, tiling, splits)
     G = length(tiling)
-    extents = Int[ax.extent ÷ ax.tile for ax in tiling]
-    lanes = Tuple{Int, Int, Int}[]
-    # Each group's position: the first of its block's tile, plus the lane.
+    block_extents = Int[ax.extent ÷ ax.tile for ax in tiling]
+    d0 = Domain(Tuple([block_extents; Int[ax.tile for ax in tiling]]))
     positions = map(enumerate(tiling)) do (i, ax)
-        m = get(splits, i, 0)
-        parts = m == 0 ? [ax.tile] : [m, ax.tile ÷ m]
-        terms = Pair{Any, Int}[Var(i) => ax.tile]
-        for (p, scale) in zip(parts, cumprod([1; parts[1:(end - 1)]]))
-            push!(extents, p)
-            push!(lanes, (i, p, 0))
-            push!(terms, Var(length(extents)) => scale)
-        end
-        terms
+        Affine(0, (Var(i) => ax.tile, Var(G + i) => 1))
     end
-    d = Domain(Tuple(extents))
-    lane_vars = (G + 1):length(extents)
     at = map(eachindex(g.domain)) do k
         i = findfirst(ax -> k in ax.axes, tiling)
         i === nothing && return Affine(0, ())
         ax = tiling[i]
         q = findfirst(==(k), ax.axes)
         below = prod(j -> g.domain[j], ax.axes[1:(q - 1)]; init = 1)
-        y = IR.fdiv(Affine(0, Tuple(positions[i])), below, d)
-        q < length(ax.axes) ? IR.fmod(y, g.domain[k], d) : y
+        y = IR.fdiv(positions[i], below, d0)
+        q < length(ax.axes) ? IR.fmod(y, g.domain[k], d0) : y
     end
-    e = IR.substitute(e, Tuple(at), d)
-    divisors = Pair{Int, Int}[]
-    strides = zeros(Int, length(lanes))
+    e = IR.substitute(e0, Tuple(at), d0)
+
+    lane_vars0 = (G + 1):(2G)
+    breaks = [Int[] for _ in 1:G]
+    for (atom, _) in e.terms
+        atom isa Var && atom.n in lane_vars0 && continue
+        any(j -> mentions(atom, j), lane_vars0) || continue
+        atom isa Union{Div, Mod} || return nothing
+        lane_breakpoints!(breaks, atom, G, tiling) === nothing && return nothing
+    end
+
+    parts = Vector{Vector{Int}}(undef, G)
+    for i in 1:G
+        rs = sort!(unique!(breaks[i]))
+        prev = 1
+        for r in rs
+            r % prev == 0 || return nothing
+            prev = r
+        end
+        tiling[i].tile % prev == 0 || return nothing
+        bounds = [1; rs; tiling[i].tile]
+        parts[i] = [bounds[q + 1] ÷ bounds[q] for q in 1:(length(bounds) - 1)]
+    end
+
+    if any(p -> length(p) > 1, parts)
+        extents = copy(block_extents)
+        lane_specs = Tuple{Int, Int}[]
+        sub = Affine[var(i) for i in 1:G]
+        for i in 1:G
+            terms = Pair{Any, Int}[]
+            scale = 1
+            for p in parts[i]
+                push!(extents, p)
+                push!(lane_specs, (i, p))
+                push!(terms, Var(length(extents)) => scale)
+                scale *= p
+            end
+            push!(sub, Affine(0, Tuple(terms)))
+        end
+        d = Domain(Tuple(extents))
+        e = IR.substitute(e, Tuple(sub), d)
+    else
+        d = d0
+        lane_specs = [(i, tiling[i].tile) for i in 1:G]
+    end
+
+    lane_vars = (G + 1):(G + length(lane_specs))
+    strides = zeros(Int, length(lane_specs))
     rest = Pair{Any, Int}[]
     for (atom, c) in e.terms
         if atom isa Var && atom.n in lane_vars
             strides[atom.n - G] += c
         elseif any(j -> mentions(atom, j), lane_vars)
-            atom isa Union{Div, Mod} || return nothing
-            push!(divisors, lanes[findfirst(j -> mentions(atom, j), lane_vars)][1] => atom.d)
+            return nothing
         else
             push!(rest, atom => c)
         end
     end
-    isempty(divisors) || return divisors
     any(<(0), strides) && return nothing
     dynamic = Affine(e.constant, Tuple(rest))
     lo, hi = affine_range(dynamic, d)
     lo >= 0 && hi < typemax(Int32) || return nothing
-    lanes = [(i, n, s) for ((i, n, _), s) in zip(lanes, strides)]
-    LocalView(v, lanes, ntuple(i -> any(l -> l[1] == i && l[3] != 0, lanes), G), dynamic, hi + 1, offset_align(dynamic))
+    axes = ntuple(G) do i
+        Tuple(Factor(p, strides[idx], 0) for (idx, (grp, p)) in enumerate(lane_specs) if grp == i)
+    end
+    View(v, 0, axes, dynamic, hi + 1, ntuple(_ -> 0, G))
 end
 
 const TILE_TYPES = Union{Float32, Float16, BFloat16, Bool, Int32, Int64}
@@ -619,8 +685,9 @@ function step_loads(c)
             push!(found, (t, gathered_run_bytes(c, t) => Float64(lanes * sizeof(c.g.values[t.value].eltype))))
             continue
         end
-        lanes = v isa View ? prod(i -> v.spans[i] ? spanned_lanes(c, v, i) : 1, eachindex(v.spans); init = 1) :
-            v isa LocalView ? prod(l -> l[3] != 0 ? l[2] : 1, v.lanes; init = 1) : 0
+        lanes = v === nothing ? 0 :
+            is_local(v) ? prod(f -> f.stride != 0 ? f.extent : 1, (f for ax in v.axes for f in ax); init = 1) :
+            prod(i -> v.spans[i] ? spanned_lanes(c, v, i) : 1, eachindex(v.spans); init = 1)
         push!(found, (t, run_bytes(c, t, v) => Float64(lanes * sizeof(c.g.values[t.value].eltype))))
     end
     found
@@ -629,8 +696,8 @@ end
 # The bytes a block holds of a step's loads (see `step_loads`).
 held_bytes(c) = sum(((_, p),) -> last(p), step_loads(c); init = 0.0)
 
-# The lanes of a view's tile along tile axis `i` it spans.
-spanned_lanes(c, v::View, i) = v.limits[i] == 0 ? min(c.s.tiling[i].tile, c.s.tiling[i].extent) : min(c.s.tiling[i].tile, v.limits[i])
+# The lanes of a whole-group view's tile along tile axis `i` it spans.
+spanned_lanes(c, v::View, i) = min(c.s.tiling[i].tile, only(v.axes[i]).bound)
 
 # The bytes a load of view `v` reads at a time, contiguous: along the tile
 # axis it steps one element at a time, its lanes, and where they cover that
@@ -640,17 +707,19 @@ spanned_lanes(c, v::View, i) = v.limits[i] == 0 ? min(c.s.tiling[i].tile, c.s.ti
 # value's elements side by side, bound by the grid, a position per block,
 # whose neighbours the blocks beside it read, and for a view of other kinds.
 function run_bytes(c, t::Load, v)
-    v isa View || return Inf
-    unit = findfirst(i -> v.spans[i] && v.strides[i] == 1, eachindex(v.spans))
+    v isa View && !is_local(v) || return Inf
+    unit = findfirst(i -> v.spans[i] && only(v.axes[i]).stride == 1, eachindex(v.spans))
     unit === nothing && return Inf
     run, grown = 1, true
     while grown
         grown = false
         for i in eachindex(v.spans)
-            v.spans[i] && v.strides[i] == run || continue
+            v.spans[i] || continue
+            f = only(v.axes[i])
+            f.stride == run || continue
             n = spanned_lanes(c, v, i)
             run *= n
-            grown = n == (v.limits[i] == 0 ? c.s.tiling[i].extent : min(c.s.tiling[i].extent, v.limits[i])) && n > 1
+            grown = n == f.bound && n > 1
             break
         end
     end
@@ -975,7 +1044,7 @@ function claimed(generator::cuTileGenerator, target::CUDATarget, g::GroupView)
 end
 
 # Whether a schedule reads some value a tile at a time (see `local_view`).
-tile_at_a_time(c) = any(l -> !gathers(l) && load_view(c, l.value, l.index) isa LocalView,
+tile_at_a_time(c) = any(l -> !gathers(l) && (v = load_view(c, l.value, l.index); v isa View && is_local(v)),
     (l for m in members(c.g) for t in member_terms(c.g, m) for l in loads(t)))
 
 # A resident kernel with folds that keep the swept axis covers several kept

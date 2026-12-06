@@ -34,7 +34,7 @@ end
 # order, then permuted).
 # Compiled once, whatever the view's rank and the kinds of what it compacts.
 Base.@nospecializeinfer compact(@nospecialize(spans), @nospecialize(xs)) = Tuple(x for (s, x) in zip(spans, xs) if s)
-storage_order(v) = sortperm(Int[x for (s, x) in zip(v.spans, v.strides) if s])
+storage_order(v::View) = sortperm(Int[only(ax).stride for (s, ax) in zip(v.spans, v.axes) if s])
 
 # Kernels read and write memory through these. A Bool buffer reaches a kernel
 # as bytes (`tile_array`), a 0 or 1 each as Julia stores a Bool, compared with
@@ -59,54 +59,55 @@ kernel_eltype(T) = T === Bool ? UInt8 : T
 # The tile of each axis a view spans, one where it does not.
 spanned_tiles(v, tiles) = map((s, t) -> s ? t : 1, v.spans, tiles)
 
-# A view's offset per block, if it has one, is one more axis after the others,
-# at the step the offset moves in (see `offset_align`), loaded at that offset
-# with extent one. A view that ends before its group does (see `view_limits`)
-# has the positions it has.
-function spec(v, extents)
-    sizes, strides = v.dynamic === nothing ? ((), ()) : ((cld(v.reach, offset_align(v.dynamic)),), (offset_align(v.dynamic),))
-    any(v.spans) || return ArgSpec(v.value, v.offset, (1, sizes...), (1, strides...))
-    extents = map((n, l) -> l == 0 ? n : min(n, l), extents, v.limits)
-    order = storage_order(v)
-    ArgSpec(v.value, v.offset, (compact(v.spans, extents)[order]..., sizes...), (compact(v.spans, v.strides)[order]..., strides...))
+factor_size(f::Factor) = f.bound > 0 ? f.bound : f.extent
+
+# A view's spanned factors in storage order, plus its per-block offset axis
+# (if any) at the step the offset moves in (see `offset_align`).
+function spec(v::View)
+    tail_sizes, tail_strides = v.dynamic === nothing ? ((), ()) : ((cld(v.reach, v.align),), (v.align,))
+    spanned = Factor[f for ax in v.axes for f in ax if f.stride != 0]
+    isempty(spanned) && return ArgSpec(v.value, v.offset, (1, tail_sizes...), (1, tail_strides...))
+    order = sortperm(Int[f.stride for f in spanned])
+    ArgSpec(v.value, v.offset, (Tuple(factor_size(spanned[k]) for k in order)..., tail_sizes...),
+        (Tuple(spanned[k].stride for k in order)..., tail_strides...))
 end
 
 # The block indices of a view's groups, those it counts from the end counted so.
 counted(v, @nospecialize(indices)) = map_elements((n, i) -> n == 0 ? i : :(Int32($(n + 1)) - $i), v.reversed, Tuple(indices))
 
 # `at` is the one-based offset per block of a view that has one.
-Base.@nospecializeinfer function load_nd(sym, v, @nospecialize(tiles), @nospecialize(indices), @nospecialize(at = nothing))
+Base.@nospecializeinfer function load_nd(sym, v::View, @nospecialize(tiles), @nospecialize(indices), @nospecialize(at = nothing))
     indices = counted(v, indices)
     full = spanned_tiles(v, tiles)
     extra, one = v.dynamic === nothing ? ((), ()) : ((at,), (1,))
     any(v.spans) || return :(reshape($(tile_load)($sym; index = (Int32(1), $(extra...)), shape = (1, $(one...))), $full))
-    order = storage_order(v)
-    shape, index = compact(v.spans, tiles), compact(v.spans, indices)
+    strides = Int[]
+    extents = Int[]
+    factor_indices = Any[]
+    for (i, ax) in enumerate(v.axes)
+        for f in ax
+            f.stride == 0 && continue
+            push!(strides, f.stride)
+            push!(extents, f.extent == 0 ? tiles[i] : f.extent)
+            push!(factor_indices, f.bound > 0 ? indices[i] : :(Int32(1)))
+        end
+    end
+    order = sortperm(strides)
+    shape = Tuple(extents)
+    index = Tuple(factor_indices)
     loaded = :($(tile_load)($sym; index = ($(index[order]...), $(extra...)), shape = $((shape[order]..., one...)),
         padding_mode = $(ct.PaddingMode.Zero)))
     isempty(one) || (loaded = :(reshape($loaded, $(shape[order]))))
     order == 1:length(order) || (loaded = :(permutedims($loaded, $(Tuple(invperm(order))))))
-    shape == full ? loaded : :(reshape($loaded, $full))
-end
-
-# A tile-at-a-time view's tile: its lanes loaded in storage order at the
-# block's offset, put back in the groups' order, each group's lanes merged
-# into its tile axis, those of a group it extends along filled out first.
-function load_nd(sym, v::LocalView, tiles, @nospecialize(indices), at)
-    full = spanned_tiles(v, tiles)
-    spanned = [l for l in v.lanes if l[3] != 0]
-    isempty(spanned) && return :(reshape($(tile_load)($sym; index = (Int32(1), $at), shape = (1, 1)), $full))
-    order = sortperm([l[3] for l in spanned])
-    shape = Tuple(l[2] for l in spanned)
-    ones = ntuple(_ -> :(Int32(1)), length(spanned))
-    loaded = :(reshape($(tile_load)($sym; index = ($(ones...), $at), shape = $((shape[order]..., 1)),
-        padding_mode = $(ct.PaddingMode.Zero)), $(shape[order])))
-    order == 1:length(order) || (loaded = :(permutedims($loaded, $(Tuple(invperm(order))))))
-    lanes = Tuple(l[3] != 0 ? l[2] : 1 for l in v.lanes)
-    filled = Tuple(v.spans[l[1]] ? l[2] : 1 for l in v.lanes)
-    loaded = :(reshape($loaded, $lanes))
-    lanes == filled || (loaded = :($(ct.broadcast_to)($loaded, $filled)))
-    :(reshape($loaded, $full))
+    if is_local(v)
+        lanes = Tuple(f.stride != 0 ? f.extent : 1 for ax in v.axes for f in ax)
+        filled = Tuple(v.spans[i] ? f.extent : 1 for (i, ax) in enumerate(v.axes) for f in ax)
+        loaded = :(reshape($loaded, $lanes))
+        lanes == filled || (loaded = :($(ct.broadcast_to)($loaded, $filled)))
+        :(reshape($loaded, $full))
+    else
+        shape == full ? loaded : :(reshape($loaded, $full))
+    end
 end
 
 # A value as a tile: a constant term is a number when the kernel is generated.
@@ -204,17 +205,7 @@ Context(g, s; approx::Bool = false) = Context(g, s, Dict{Int, Tuple{Symbol, Vect
 tile(c::Context) = tiles(c.s)
 groups(c::Context) = groups(c.s)
 
-value_spec(c::Context, v::View) = spec(v, extent(c.s))
-
-# A tile-at-a-time view: its lanes in the order of their strides, then its
-# offset per block.
-function value_spec(c::Context, v::LocalView)
-    spanned = [l for l in v.lanes if l[3] != 0]
-    blocks = cld(v.reach, v.align)
-    isempty(spanned) && return ArgSpec(v.value, 0, (1, blocks), (1, v.align))
-    sort!(spanned; by = l -> l[3])
-    ArgSpec(v.value, 0, (map(l -> l[2], spanned)..., blocks), (map(l -> l[3], spanned)..., v.align))
-end
+value_spec(c::Context, v::View) = spec(v)
 
 # Tile axes of extent one per tile are bound by the grid (or a loop): one index
 # per block, so a load may depend on them through any formula.
@@ -399,9 +390,11 @@ function block_scalar(k, c::Context, a::Indirect, @nospecialize(indices))
     :(Int32($flat[Int32(1) + $at]))
 end
 
-offset_at(k, c::Context, v::View, @nospecialize(indices)) =
-    v.dynamic === nothing ? nothing : :(Int32(1) + $(block_scalar(k, c, in_steps(v.dynamic, offset_align(v.dynamic)), indices)))
-offset_at(k, c::Context, v::LocalView, @nospecialize(indices)) = :(Int32(1) + $(block_number(in_steps(v.dynamic, v.align), indices)))
+function offset_at(k, c::Context, v::View, @nospecialize(indices))
+    v.dynamic === nothing && return nothing
+    stepped = in_steps(v.dynamic, v.align)
+    :(Int32(1) + $(is_local(v) ? block_number(stepped, indices) : block_scalar(k, c, stepped, indices)))
+end
 
 # An offset counted in steps of `align`, which divides it.
 in_steps(e::Affine, align) = IR.Affine(e.constant ÷ align, Tuple(a => k ÷ align for (a, k) in e.terms))
@@ -851,7 +844,8 @@ function fold_view(c::Context, r)
         strides_list[q] = s
         s *= c.s.tiling[q].extent
     end
-    v = View(r, 0, Tuple(strides_list), ntuple(q -> q in kept, n))
+    axes = ntuple(q -> (Factor(0, strides_list[q], c.s.tiling[q].extent),), n)
+    v = View(r, 0, axes, nothing, 0, ntuple(_ -> 0, n))
     spec = value_spec(c, v)
     (v, ArgSpec(fold_key(r), spec.offset, spec.sizes, spec.strides))
 end
