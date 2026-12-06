@@ -8,7 +8,8 @@
 include("../fixtures/programs.jl")
 
 product(A, B) = C.contract(A, B, (1, 3, 4), (3, 2, 4), (1, 2, 4))
-const PRODUCT = C.Template(product; inputs = (A = (:m, :k, :b), B = (:k, :n, :b)), outputs = (:C,))
+const PRODUCT = C.Template(product; inputs = (A = (:m, :k, :b), B = (:k, :n, :b)), outputs = (:C,),
+    eltypes = (Float64, Float32, Float16, BFloat16, Bool))
 
 # Each group's first binding, or nothing.
 bound(t, f, args...) = [get(C.match_template(t, 1, T.CPUTarget(), g), 1, nothing) for g in C.group_views(C.plan(C.rewrite(C.lower(trace(f, args...)))))]
@@ -47,7 +48,7 @@ layout(s) = (s.size, s.strides, s.offset)
     @test all(isnothing, bound(PRODUCT, (a, b) -> sum(abs2, accumulate(RECURRENCE, tuple.(a, b))), 0.9 .+ 0.1 .* data(30; scale = 0.3), data(30)))
     # A mean divides by its extent: bound at the group's extents, its literal
     # is the group's, and a sum divided by another number is not a mean.
-    mean = C.Template(x -> sum(x; dims = 1) ./ size(x, 1); inputs = (X = (:r, :c),), outputs = (:Y,))
+    mean = C.Template(x -> sum(x; dims = 1) ./ size(x, 1); inputs = (X = (:r, :c),), outputs = (:Y,), eltypes = (Float64, Float32))
     @test only(bound(mean, x -> sum(x; dims = 1) ./ 6, a)).extents == (r = 6, c = 4)
     @test all(isnothing, bound(mean, x -> sum(x; dims = 1) ./ 5, a))
     # Over eight rows the divisor is a product by an eighth, as Tempest writes
@@ -59,7 +60,7 @@ layout(s) = (s.size, s.strides, s.offset)
     @test all(isnothing, bound(f32_product, (a, b) -> a * b, a, b))
     @test only(bound(f32_product, (a, b) -> a * b, single(a), single(b))).extents == (m = 6, k = 4, b = 1, n = 5)
     only_strings(::String, ::String) = ""
-    broken = C.Template(only_strings; inputs = (A = (:m, :k, :b), B = (:k, :n, :b)), outputs = (:C,))
+    broken = C.Template(only_strings; inputs = (A = (:m, :k, :b), B = (:k, :n, :b)), outputs = (:C,), eltypes = (Float64,))
     @test_throws MethodError bound(broken, (a, b) -> a * b, a, b)
 end
 
@@ -79,7 +80,8 @@ function sdpa(q, k, v; causal)
     eltype(q).(C.contract(v, exp.(s .- T.logsumexp(s; dims = 1)), (d, h, n, b), (n, g, h, m, b), (d, g, h, m, b)))
 end
 attention_template(causal) = C.Template((q, k, v) -> sdpa(q, k, v; causal);
-    inputs = (q = (:d, :g, :h, :m, :b), k = (:d, :h, :n, :b), v = (:e, :h, :n, :b)), outputs = (:o,))
+    inputs = (q = (:d, :g, :h, :m, :b), k = (:d, :h, :n, :b), v = (:e, :h, :n, :b)), outputs = (:o,),
+    eltypes = (Float16, BFloat16))
 const SDPA, CAUSAL = attention_template(false), attention_template(true)
 # As a model writes it: (features, heads, positions, batch).
 function spelled(q, k, v; causal, widen = true, round = true, scale = Float32(inv(sqrt(size(q, 1)))))

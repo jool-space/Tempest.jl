@@ -28,8 +28,7 @@ end
 shaped(x, v::Value) = v.scalar ? x : (is_packed(v) ? reshape(collect(x), v.dims) : reshape(x, v.dims))
 
 evaluate_value(d::Input, v, arrays, graph, arguments) = shaped(arguments[d.argument], v)
-evaluate_value(d::ConstantArray, v, arrays, graph, arguments) =
-    is_packed(v) && eltype(d.data) === UInt8 ? unpack_host(v.eltype, v.bits, d.data, v.dims) : d.data
+evaluate_value(d::ConstantArray, v, arrays, graph, arguments) = d.data
 evaluate_value(d::OneOf, v, arrays, graph, arguments) = arrays[first(d.forms).value]
 evaluate_value(d::Unchosen, v, arrays, graph, arguments) = nothing
 evaluate_value(d::Crossed, v, arrays, graph, arguments) = copy(materialize(d.operand, v.dims, arrays, graph; scalar = v.scalar))

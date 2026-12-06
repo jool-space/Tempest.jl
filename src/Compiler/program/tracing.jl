@@ -140,13 +140,7 @@ end
 
 # Zero-length prototype for a bit-packed input array, used to query the array
 # package's own broadcast rules without restating them.
-function empty_prototype(x::AbstractArray)
-    try
-        similar(x, ntuple(_ -> 0, ndims(x)))
-    catch
-        similar(x, (0,))
-    end
-end
+empty_prototype(x::AbstractArray) = similar(x, (0,))
 
 struct YieldEltype{R} end
 (::YieldEltype{R})(xs...) where {R} = Base.inferencebarrier(nothing)::R
@@ -156,7 +150,7 @@ function collect_broadcast_prototypes!(protos, @nospecialize(bc::Broadcast.Broad
         if arg isa Broadcast.Broadcasted
             collect_broadcast_prototypes!(protos, arg, tape)
         elseif arg isa TracedArray
-            p = get(tape.prototypes, arg.id, nothing)
+            p = node(arg).prototype
             p === nothing || push!(protos, p)
         elseif arg isa AbstractArray
             is_packed(eltype(arg), storage_bits(arg)) && push!(protos, empty_prototype(arg))
@@ -164,35 +158,14 @@ function collect_broadcast_prototypes!(protos, @nospecialize(bc::Broadcast.Broad
     end
 end
 
-function proto_arg(@nospecialize(a), tape::Tape)
-    a isa Broadcast.Broadcasted &&
-        return Broadcast.broadcasted(getfield(a, :f), map_elements(x -> proto_arg(x, tape), getfield(a, :args))...)
-    if a isa TracedArray
-        p = get(tape.prototypes, a.id, nothing)
-        p === nothing || return p
-        return Array{node(a).eltype}(undef, ntuple(_ -> 0, ndims(a)))
-    elseif a isa Traced
-        return zero(node(a).eltype)
-    elseif a isa AbstractArray
-        is_packed(eltype(a), storage_bits(a)) && return empty_prototype(a)
-        return Array{eltype(a)}(undef, ntuple(_ -> 0, ndims(a)))
-    end
-    a
-end
-
 # Query the array package's own broadcast on zero-length prototypes of the
-# operands (zero elements executed) to determine whether the eager broadcast
-# returns a packed array, and if so return its prototype.
+# packed operands (zero elements executed) to determine whether the eager
+# broadcast returns a packed array, and if so return its prototype.
 function broadcast_result_prototype(@nospecialize(bc::Broadcast.Broadcasted), tape::Tape, ::Type{R}) where {R}
-    isempty(tape.prototypes) && return nothing
     protos = Any[]
     collect_broadcast_prototypes!(protos, bc, tape)
     isempty(protos) && return nothing
-    res = try
-        Broadcast.materialize(proto_arg(bc, tape))
-    catch
-        broadcast(YieldEltype{R}(), protos...)
-    end
+    res = broadcast(YieldEltype{R}(), protos...)
     is_packed(R, storage_bits(res)) ? res : nothing
 end
 
@@ -203,10 +176,9 @@ function constant!(tape::Tape, x::AbstractArray{<:Number})
     T = eltype(x)
     b = storage_bits(x)
     packed = is_packed(T, b)
-    data = packed ? collect(UInt8, storage_leaf(x)) : collect(x)
-    id = record!(tape, Constant(data), (), size(x), T; bits = b)
-    packed && (tape.prototypes[id] = empty_prototype(x))
-    id
+    data = packed ? unpack_host(T, b, collect(UInt8, storage_leaf(x)), size(x)) : collect(x)
+    prototype = packed ? empty_prototype(x) : nothing
+    record!(tape, Constant(data), (), size(x), T; prototype)
 end
 
 # A tuple of numbers read at a traced position, a model's flags at a layer's
@@ -608,12 +580,8 @@ function Base.copy(@nospecialize(bc::Broadcast.Broadcasted{TracedStyle}))
     y = broadcast_handle(bc, tape)
     isempty(dims) && return number(y)
     R = node(y).eltype
-    proto = broadcast_result_prototype(bc, tape, R)
-    bits = proto === nothing ? 8 * sizeof(R) : storage_bits(proto)
-    id = filled(tape, y.id, dims; bits)
-    if proto !== nothing
-        tape.prototypes[id] = proto
-    end
+    prototype = broadcast_result_prototype(bc, tape, R)
+    id = filled(tape, y.id, dims; prototype)
     TracedArray(tape, id)
 end
 
@@ -635,15 +603,20 @@ end
 # the array, so that `map` and Base's arithmetic over arrays of no dimensions,
 # which make their broadcast a number and write it back into one, record
 # just the broadcast.
-function filled(tape, id, dims; bits::Int = 8 * sizeof(tape.nodes[id].eltype))
+function filled(tape, id, dims; prototype = nothing)
     n = tape.nodes[id]
     if read_from(tape, n, dims)
         orig = only(n.inputs)
-        tape.nodes[orig].bits == bits && return orig
-        return record!(tape, Map(identity), (orig,), dims, n.eltype; bits)
+        on = tape.nodes[orig]
+        if !is_packed(on) && prototype === nothing && on.prototype === nothing
+            return orig
+        elseif prototype !== nothing && on.prototype !== nothing && storage_bits(prototype) == storage_bits(on.prototype)
+            return orig
+        end
+        return record!(tape, Map(identity), (orig,), dims, n.eltype; prototype)
     end
-    if n.dims != dims || n.scalar || n.bits != bits
-        return record!(tape, Map(identity), (id,), dims, n.eltype; bits)
+    if n.dims != dims || n.scalar || prototype !== n.prototype
+        return record!(tape, Map(identity), (id,), dims, n.eltype; prototype)
     end
     id
 end
@@ -1142,9 +1115,8 @@ Base.:*(a::LinearAlgebra.Diagonal{<:Real}, b::TracedArray{<:Real, 1}) = a.diag .
 A layout of `x` that shares its memory: it reads later writes into `x`, and a
 write into it writes into `x`. `op` is applied to `x` and the nodes `inputs`.
 """
-function layout(@nospecialize(x::TracedArray), op, inputs, dims; bits::Int = 8 * sizeof(eltype(x)), proto = nothing)
-    id = record!(x.tape, op, (x.id, inputs...), dims, eltype(x); bits)
-    proto === nothing || (x.tape.prototypes[id] = proto)
+function layout(@nospecialize(x::TracedArray), op, inputs, dims; bits::Int = 8 * sizeof(eltype(x)), prototype = nothing)
+    id = record!(x.tape, op, (x.id, inputs...), dims, eltype(x); bits, prototype)
     y = TracedArray{eltype(x), length(dims)}(x.tape, id, Tuple(dims), Layout(x, op, Tuple(inputs)), WeakRef[])
     push!(x.views, WeakRef(y))
     y
@@ -1152,7 +1124,8 @@ end
 
 "A copy of `x`: its contents now, in an array of its own (dense when `x` is packed, as `copy(::NarrowArray)`)."
 function Base.copy(x::TracedArray)
-    is_packed(node(x)) || return TracedArray(x.tape, x.id)
+    n = node(x)
+    (is_packed(n) || n.prototype !== nothing) || return TracedArray(x.tape, x.id)
     TracedArray(x.tape, record!(x.tape, Map(identity), (x.id,), x.dims, eltype(x)))
 end
 
@@ -1167,9 +1140,13 @@ function Base.reshape(@nospecialize(x::TracedArray), dims::Tuple{Vararg{Int}})
     dims == size(x) && return x
     laid(x, Reshape) && return reshape(x.layout.parent, dims)
     n = node(x)
-    keep_packed = is_packed(n) && !isempty(dims) && first(dims) % pack_count(n) == 0
-    layout(x, Reshape(), (), dims; bits = keep_packed ? n.bits : 8 * sizeof(eltype(x)),
-        proto = keep_packed ? get(x.tape.prototypes, x.id, nothing) : nothing)
+    if is_packed(n) || n.prototype !== nothing
+        b = n.prototype === nothing ? n.bits : storage_bits(n.prototype)
+        L = pack_count(b)
+        !isempty(dims) && first(dims) % L == 0 ||
+            throw(ArgumentError("the first dimension of a packed $b-bit $(n.eltype) array with chunk length $L must be divisible by $L, got $(isempty(dims) ? 0 : first(dims)); reshape(copy(x), dims) reshapes the unpacked values"))
+    end
+    layout(x, Reshape(), (), dims; bits = n.bits, prototype = n.prototype)
 end
 
 # Whether `x` is a layout of kind `L` of another array.
@@ -1292,8 +1269,8 @@ end
 function select(@nospecialize(x::TracedArray), I; scalar)
     colon_first = !isempty(I) && first(I) isa Colon
     n = node(x)
-    keep_packed = is_packed(n) && colon_first
-    proto = keep_packed ? get(x.tape.prototypes, x.id, nothing) : nothing
+    keep_packed = (is_packed(n) || n.prototype !== nothing) && colon_first
+    prototype = keep_packed ? n.prototype : nothing
     x, indices = selection(x, I)
     for (k, i) in enumerate(indices)
         i isa TracedArray || all(j -> 1 <= j <= size(x, k), i) || throw(BoundsError(x, I))
@@ -1304,10 +1281,10 @@ function select(@nospecialize(x::TracedArray), I; scalar)
     full && !(scalar && isempty(dims)) && return (scalar && !keep_packed) ? copy(x) : x
     indices, inputs = index_inputs(x.tape, indices)
     bits = keep_packed ? n.bits : 8 * sizeof(eltype(x))
-    scalar || return layout(x, Select(indices), inputs, dims; bits, proto)
+    scalar || return layout(x, Select(indices), inputs, dims; bits, prototype)
     scalar = isempty(dims)
-    id = record!(x.tape, Select(indices), (x.id, inputs...), dims, eltype(x); scalar, bits = scalar ? 8 * sizeof(eltype(x)) : bits)
-    !scalar && proto !== nothing && (x.tape.prototypes[id] = proto)
+    id = record!(x.tape, Select(indices), (x.id, inputs...), dims, eltype(x);
+        scalar, bits = scalar ? 8 * sizeof(eltype(x)) : bits, prototype = scalar ? nothing : prototype)
     scalar ? Traced(x.tape, id) : TracedArray(x.tape, id)
 end
 
@@ -1665,10 +1642,10 @@ end
 # of the tape it holds is in them.
 function step_program_nodes(tape, arguments, body)
     renumbered = Dict(id => k for (k, id) in enumerate(arguments))
-    nodes = [Node(Argument(), (), tape.nodes[id].dims, tape.nodes[id].eltype, tape.nodes[id].scalar, tape.nodes[id].bits) for id in arguments]
+    nodes = [Node(Argument(), (), tape.nodes[id].dims, tape.nodes[id].eltype, tape.nodes[id].scalar, tape.nodes[id].bits, tape.nodes[id].prototype) for id in arguments]
     for id in body
         n = tape.nodes[id]
-        push!(nodes, Node(n.op, map(i -> renumbered[i], n.inputs), n.dims, n.eltype, n.scalar, n.bits))
+        push!(nodes, Node(n.op, map(i -> renumbered[i], n.inputs), n.dims, n.eltype, n.scalar, n.bits, n.prototype))
         renumbered[id] = length(nodes)
     end
     nodes, renumbered
@@ -1833,8 +1810,7 @@ function traced_on(tape, @nospecialize(f), @nospecialize(args...))
         b = leaf isa Shape ? 8 * sizeof(T) : storage_bits(leaf)
         packed = is_packed(T, b)
         packed && storage_bytes(T, b, prod(dims; init = 1))
-        id = record!(tape, Argument(), (), dims, T; bits = b)
-        packed && (tape.prototypes[id] = empty_prototype(leaf))
+        id = record!(tape, Argument(), (), dims, T; bits = b, prototype = packed ? empty_prototype(leaf) : nothing)
         push!(arguments, id)
         push!(inputs, TracedArray(tape, id))
         last(inputs)

@@ -759,7 +759,7 @@ function pull!(tape, cotangents, range, keep, shifts = BitSet(), at = Dict{Int, 
     for id in reverse(range)
         n = tape.nodes[id]
         (keep[id] && haskey(cotangents, id)) || continue
-        read_anew = Node(n.op, map(i -> get(at, i, i), n.inputs), n.dims, n.eltype, n.scalar, n.bits)
+        read_anew = Node(n.op, map(i -> get(at, i, i), n.inputs), n.dims, n.eltype, n.scalar, n.bits, n.prototype)
         contributions = if n.op isa Loop
             # A recurrence's results pull back together, at the first of them
             # the pass reaches: every reader of any of them comes after them all.

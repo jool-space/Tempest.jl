@@ -1,9 +1,7 @@
 # The reference interpreter: the meaning of a program, one node at a time, on
 # Julia arrays. It allocates freely and ignores every plan.
 
-evaluate(op::Constant, n, xs) = op.value isa AbstractArray ?
-    (is_packed(n) && eltype(op.value) === UInt8 ? unpack_host(n.eltype, n.bits, op.value, n.dims) : op.value) :
-    n.scalar ? op.value : fill(op.value, n.dims)
+evaluate(op::Constant, n, xs) = op.value isa AbstractArray ? op.value : n.scalar ? op.value : fill(op.value, n.dims)
 evaluate(op::Permute, n, xs) = permutedims(only(xs), op.perm)
 
 function evaluate(op::Map, n, xs)

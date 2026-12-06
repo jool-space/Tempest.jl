@@ -141,12 +141,18 @@ struct Node
     eltype::DataType
     # A Julia number rather than an array, as `sum(x)` returns one.
     scalar::Bool
-    # Bits per element in storage (`8 * sizeof(eltype)` when dense, smaller when packed).
+    # Bits per element in storage (`8 * sizeof(eltype)` when dense, smaller
+    # only for packed inputs and views of them).
     bits::Int
+    # Zero-length prototype of the array eager Julia would produce when that
+    # array is bit-packed, else `nothing`. Carried on the node so passes that
+    # renumber nodes (`roll!`, `prune`, `mask_updates!`) preserve it.
+    prototype::Any
     # Compiled once, whatever the operation, its function and the node's
     # numbers of inputs and axes.
-    Base.@nospecializeinfer Node(@nospecialize(op), @nospecialize(inputs), @nospecialize(dims), eltype, scalar, bits::Int = 8 * sizeof(eltype)) =
-        new(op, inputs, dims, eltype, scalar, bits)
+    Base.@nospecializeinfer Node(@nospecialize(op), @nospecialize(inputs), @nospecialize(dims), eltype, scalar,
+            bits::Int = 8 * sizeof(eltype), @nospecialize(prototype = nothing)) =
+        new(op, inputs, dims, eltype, scalar, bits, prototype)
 end
 
 mutable struct Tape
@@ -170,21 +176,18 @@ mutable struct Tape
     # gradient of `x .+ y` of `x` and of `y` alike, and each is still its own
     # argument's.
     adjoints::IdDict{Any, Int}
-    # Zero-length prototypes for bit-packed nodes, used to ask the array
-    # package's own broadcast rules whether a broadcast result stays packed.
-    prototypes::Dict{Int, Any}
 end
 
 Tape() = Tape(Node[])
 Tape(nodes::Vector{Node}) = Tape(nodes, BitSet())
-Tape(nodes::Vector{Node}, backward::BitSet) = Tape(nodes, backward, Int[], 0, Any[], true, IdDict{Any, Int}(), Dict{Int, Any}())
+Tape(nodes::Vector{Node}, backward::BitSet) = Tape(nodes, backward, Int[], 0, Any[], true, IdDict{Any, Int}())
 
 function record!(tape::Tape, @nospecialize(op), @nospecialize(inputs), @nospecialize(dims), @nospecialize(T);
-        scalar = false, bits::Int = 8 * sizeof(T))
+        scalar = false, bits::Int = 8 * sizeof(T), prototype = nothing)
     # A loop's step was recorded node by node.
     op isa Loop || !holds_handle(op) || throw(ArgumentError(HANDLE_AS_DATA))
     isconcretetype(T) || throw(ArgumentError("element type $T of a $(op_name(op)) is not concrete"))
-    push!(tape.nodes, Node(op, Tuple(inputs), Tuple(dims), T, scalar, bits))
+    push!(tape.nodes, Node(op, Tuple(inputs), Tuple(dims), T, scalar, bits, prototype))
     length(tape.nodes)
 end
 
@@ -496,7 +499,7 @@ function prune(p::Program)
     nodes = Node[]
     for (id, n) in enumerate(p.nodes)
         keep[id] || continue
-        push!(nodes, Node(n.op, map(i -> new[i], n.inputs), n.dims, n.eltype, n.scalar, n.bits))
+        push!(nodes, Node(n.op, map(i -> new[i], n.inputs), n.dims, n.eltype, n.scalar, n.bits, n.prototype))
         new[id] = length(nodes)
     end
     Program(nodes, map(i -> new[i], p.arguments), map(i -> new[i], p.results), p.input_structure, p.output_structure,

@@ -32,13 +32,17 @@ Base.getindex(x::PackedBox{T, <:Any, B}, i::Int) where {T, B} =
 Base.similar(x::PackedBox{T, <:Any, B}, dims::Dims) where {T, B} =
     PackedBox{T, length(dims), B, Vector{UInt8}}(Vector{UInt8}(undef, C.IR.storage_bytes(T, B, prod(dims))), dims)
 Base.BroadcastStyle(::Type{<:PackedBox{<:Any, N}}) where {N} = PackedBoxStyle{N}()
+box_chunk_length(::PackedBox{<:Any, <:Any, B}) where {B} = C.IR.pack_count(B)
+box_chunk_length(bc::Broadcast.Broadcasted) = foldl(lcm, (box_chunk_length(a) for a in bc.args); init = 1)
+box_chunk_length(_) = 1
 function Base.copy(bc::Broadcast.Broadcasted{PackedBoxStyle{N}}) where {N}
     axes_bc = axes(bc)
     dims = map(length, axes_bc)
     T = Base.Broadcast.combine_eltypes(bc.f, bc.args)
-    if T === Bool && bc.f === (!)
+    L = box_chunk_length(bc)
+    if T === Bool && L % 8 == 0
         return PackedBox{Bool, N, 1, Vector{UInt8}}(zeros(UInt8, C.IR.storage_bytes(Bool, 1, prod(dims))), dims)
-    elseif T === Float4_E2M1FN
+    elseif T === Float4_E2M1FN && L % 2 == 0
         return PackedBox{Float4_E2M1FN, N, 4, Vector{UInt8}}(zeros(UInt8, C.IR.storage_bytes(Float4_E2M1FN, 4, prod(dims))), dims)
     end
     copy(convert(Broadcast.Broadcasted{Broadcast.DefaultArrayStyle{N}}, bc))
@@ -192,11 +196,130 @@ end
     # Prototype-broadcast refusal with PackedBox (eagerly packed T.(p) and .!p).
     pb_fp4 = PackedBox{Float4_E2M1FN, 1, 4, Vector{UInt8}}(copy(C.IR.storage_leaf(packed_fp4)), size(packed_fp4))
     pb_bool = PackedBox{Bool, 1, 1, Vector{UInt8}}(copy(C.IR.storage_leaf(mask)), size(mask))
-    @test_throws ArgumentError prepare(trace(w -> Float4_E2M1FN.(w), pb_fp4), pb_fp4; target = T.CPUTarget())
-    @test_throws ArgumentError prepare(trace(b -> .!b, pb_bool), pb_bool; target = T.CPUTarget())
+    @test_throws ArgumentError prepare(trace(w -> Float4_E2M1FN.(w), pb_fp4), pb_fp4; target = T.CPUTarget(), build = false)
+    @test_throws ArgumentError prepare(trace(b -> .!b, pb_bool), pb_bool; target = T.CPUTarget(), build = false)
     @test outputs(execute!(prepare(trace(w -> Float32.(w), pb_fp4), pb_fp4; target = T.CPUTarget()))) == Float32.(dense_fp4)
     @test outputs(execute!(prepare(trace(copy, pb_fp4), pb_fp4; target = T.CPUTarget()))) == dense_fp4
     @test outputs(execute!(prepare(trace(w -> w .> Float4_E2M1FN(0), pb_fp4), pb_fp4; target = T.CPUTarget()))) == (dense_fp4 .> Float4_E2M1FN(0))
+
+    # Acceptance must not depend on the plan: a computed value whose eager
+    # broadcast is packed (`.!pb_bool`) is stored dense when materialized as an
+    # intermediate (read twice, with or without fusion).
+    function read_twice(m, u, w)
+        y = .!m
+        (sum(Float32.(y) .* u), sum(Float32.(y) .* w))
+    end
+    ref_twice = (sum(Float32.(.!bvec) .* a), sum(Float32.(.!bvec) .* b))
+    for part in (true, false)
+        ex_t = prepare(trace(read_twice, pb_bool, a, b), pb_bool, a, b; target = T.CPUTarget(), partition = part)
+        @test map(only, outputs(ex_t |> execute!)) == ref_twice
+        ex_g = prepare(trace(read_twice, gmask, ga, gb), gmask, ga, gb; target = T.CUDATarget(T.cuTileGenerator()), partition = part)
+        @test map(v -> only(Array(v)), outputs(execute!(ex_g))) == ref_twice
+    end
+end
+
+@testset "packed operands in rolled loops, captured constants, and reshape" begin
+    # 1. Packed operand inside a rolled loop (captured and column-sliced).
+    w_dense = Float4_E2M1FN[reinterpret(Float4_E2M1FN, UInt8((i * 3 + j * 5) & 0x0f)) for i in 1:16, j in 1:16]
+    w_narr = NarrowMatrix{Float4_E2M1FN}(w_dense)
+    gw_narr = gpu_narrow(w_narr)
+    x_seq = single(data(16, 4; scale = 0.2))
+    gx_seq = CuArray(x_seq)
+
+    function rolled_captured(W, X)
+        s = zeros(Float32, 16)
+        for t in 1:4
+            s = s .+ transpose(Float32.(W)) * (X[:, t] .+ s .* 0.1f0)
+        end
+        s
+    end
+    p_cap = trace(rolled_captured, w_narr, x_seq)
+    @test any(n -> n.op isa C.Loop, p_cap.nodes)
+    ref_cap = rolled_captured(w_dense, x_seq)
+    @test agree((interpret(p_cap, w_narr, x_seq),), (ref_cap,); rtol = 1.0e-4)
+    @test agree((outputs(execute!(prepare(p_cap, w_narr, x_seq; target = T.CPUTarget()))),), (ref_cap,); rtol = 1.0e-4)
+    @test agree((Array(outputs(execute!(prepare(p_cap, gw_narr, gx_seq; target = T.CUDATarget(T.cuTileGenerator()))))),), (ref_cap,); rtol = 1.0e-3)
+
+    function rolled_sliced(W, x0)
+        s = x0
+        for t in 1:4
+            s = s .+ Float32.(W[:, t]) .* (sum(s) * 0.01f0)
+        end
+        s
+    end
+    x0 = single(data(16; scale = 0.2))
+    gx0 = CuArray(x0)
+    p_sl = trace(rolled_sliced, w_narr, x0)
+    @test any(n -> n.op isa C.Loop, p_sl.nodes)
+    ref_sl = rolled_sliced(w_dense, x0)
+    @test agree((interpret(p_sl, w_narr, x0),), (ref_sl,); rtol = 1.0e-5)
+    @test agree((outputs(execute!(prepare(p_sl, w_narr, x0; target = T.CPUTarget()))),), (ref_sl,); rtol = 1.0e-5)
+    @test agree((Array(outputs(execute!(prepare(p_sl, gw_narr, gx0; target = T.CUDATarget(T.cuTileGenerator()))))),), (ref_sl,); rtol = 1.0e-5)
+
+    # Prototype survives roll!/pruned renumbering: returning a packed broadcast
+    # after a rolled loop is still refused.
+    pb_b = PackedBox{Bool, 1, 1, Vector{UInt8}}(copy(C.IR.storage_leaf(NarrowVector{Bool}(Bool[isodd(i) for i in 1:16]))), (16,))
+    function rolled_then_packed(W, b, x0)
+        s = x0
+        for t in 1:4
+            s = s .+ Float32.(W[:, t]) .* (sum(s) * 0.01f0)
+        end
+        (s, .!b)
+    end
+    p_rp = trace(rolled_then_packed, w_narr, pb_b, x0)
+    @test any(n -> n.op isa C.Loop, p_rp.nodes)
+    @test_throws ArgumentError prepare(p_rp, w_narr, pb_b, x0; target = T.CPUTarget(), build = false)
+
+    # 2. Packed array captured as a constant (interpreter, CPU, and CUDA),
+    #    including singleton-axis constant and GPU-backed constant.
+    w_const = NarrowVector{Float4_E2M1FN}(Float4_E2M1FN[reinterpret(Float4_E2M1FN, UInt8(i & 0x0f)) for i in 0:15])
+    gw_const = gpu_narrow(w_const)
+    m_const = NarrowMatrix{Bool}(Bool[isodd(i) for i in 1:16, j in 1:1])
+    x_c = single(data(16; scale = 0.2))
+    gx_c = CuArray(x_c)
+    x_c2 = reshape(x_c, 16, 1)
+    gx_c2 = CuArray(x_c2)
+
+    for (wc, label) in ((w_const, "host packed constant"), (gw_const, "GPU packed constant"))
+        f_const(x) = Float32.(wc) .+ x
+        p_c = trace(f_const, x_c)
+        ref_c = Float32.(collect(w_const)) .+ x_c
+        @test interpret(p_c, x_c) == ref_c
+        @test outputs(execute!(prepare(p_c, x_c; target = T.CPUTarget()))) == ref_c
+        @test Array(outputs(execute!(prepare(p_c, gx_c; target = T.CUDATarget())))) == ref_c
+        @test Array(outputs(execute!(prepare(p_c, gx_c; target = T.CUDATarget(T.cuTileGenerator()))))) == ref_c
+    end
+    f_mconst(x) = ifelse.(m_const, x, 0.0f0)
+    p_mc = trace(f_mconst, x_c2)
+    ref_mc = ifelse.(collect(m_const), x_c2, 0.0f0)
+    @test interpret(p_mc, x_c2) == ref_mc
+    @test outputs(execute!(prepare(p_mc, x_c2; target = T.CPUTarget()))) == ref_mc
+    @test Array(outputs(execute!(prepare(p_mc, gx_c2; target = T.CUDATarget(T.cuTileGenerator()))))) == ref_mc
+    # Returning a captured packed constant directly is still refused.
+    @test_throws ArgumentError prepare(trace(x -> w_const, x_c), x_c; target = T.CPUTarget(), build = false)
+
+    # 3. reshape of a packed value throws ArgumentError when the first dimension
+    #    splits chunks (matching eager BitPacking 0.4), while chunk-aligned
+    #    reshape stays packed and reshape(copy(x), ...) succeeds.
+    m_mat_dense = Bool[isodd(i + j) for i in 1:16, j in 1:4]
+    m_mat = NarrowMatrix{Bool}(m_mat_dense)
+    fp4_mat_dense = Float4_E2M1FN[reinterpret(Float4_E2M1FN, UInt8((i + j) & 0x0f)) for i in 1:6, j in 1:4]
+    fp4_mat = NarrowMatrix{Float4_E2M1FN}(fp4_mat_dense)
+    pb_mat = PackedBox{Bool, 2, 1, Vector{UInt8}}(copy(C.IR.storage_leaf(m_mat)), size(m_mat))
+
+    @test_throws ArgumentError trace(x -> reshape(x, 4, 16), m_mat)
+    @test_throws ArgumentError trace(x -> reshape(x, 1, 64), m_mat)
+    @test_throws ArgumentError trace(x -> reshape(x, 3, 8), fp4_mat)
+    @test_throws ArgumentError trace(x -> reshape(.!x, 4, 16), pb_mat)
+
+    # Chunk-aligned reshape stays packed (refused as output, works when widened).
+    @test_throws ArgumentError prepare(trace(x -> reshape(x, 8, 8), m_mat), m_mat; target = T.CPUTarget(), build = false)
+    ex_ra = prepare(trace(x -> Float32.(reshape(x, 8, 8)), m_mat), m_mat; target = T.CPUTarget())
+    @test outputs(execute!(ex_ra)) == Float32.(reshape(m_mat_dense, 8, 8))
+
+    # reshape(copy(x), ...) unpacks first and accepts any shape.
+    ex_rc = prepare(trace(x -> reshape(copy(x), 4, 16), m_mat), m_mat; target = T.CPUTarget())
+    @test outputs(execute!(ex_rc)) == reshape(m_mat_dense, 4, 16)
 end
 
 @testset "storage_leaf unwrapped once and cost model uses per-value bits" begin

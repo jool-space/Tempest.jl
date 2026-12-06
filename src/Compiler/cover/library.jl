@@ -457,6 +457,8 @@ function unify_group(t::Template, k, tg, g::GroupView, exact)
     found
 end
 
+template_accepts(t::Template, ::Type{T}) where {T} = T in t.eltypes
+
 """
     match_template(template, k, target, group) -> bindings
 
@@ -466,13 +468,6 @@ gives its axes and arrays, computes what the group does, term for term. Each
 array has every axis its template names, of extent one where no axis of the
 group stands for it. More than one when axes of the template are used alike.
 """
-# Standard numeric types accepted by a template that does not declare `eltypes`.
-const TEMPLATE_NUMERIC = Union{Base.IEEEFloat, BFloat16, Base.BitSigned, Base.BitUnsigned, Bool, Complex}
-
-function template_accepts(t::Template, ::Type{T}) where {T}
-    t.eltypes === nothing ? (T <: TEMPLATE_NUMERIC) : (T in t.eltypes)
-end
-
 function match_template(t::Template, k, target, g::GroupView)
     rewrites = rewrite_policy(target)
     probe = probe_extents(t)

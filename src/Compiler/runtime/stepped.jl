@@ -84,10 +84,11 @@ function step_graph(graph::IndexGraph, stored, g::Group)
     order = Tuple{Int, Int, Int}[]
     positions = Set{DataType}()
     ok = Ref(true)
+    sliceable(v::Value, s::Int) = s == length(v.dims) && (!is_packed(v) || (s > 1 && storage_count(v) % v.dims[end] == 0))
     function visit(u, s, on = 0)
         haskey(kinds, (u, s, on)) && return
         kind = if on != 0
-            stored[u] && !(u in cycle) && s == length(values[u].dims) || (ok[] = false)
+            stored[u] && !(u in cycle) && sliceable(values[u], s) || (ok[] = false)
             :leaf
         elseif u in cs
             s == cd.axis || (ok[] = false)
@@ -100,7 +101,7 @@ function step_graph(graph::IndexGraph, stored, g::Group)
             :step
         elseif stored[u]
             # Sliced along its last axis, a step's slice is contiguous.
-            s in (0, length(values[u].dims)) || (ok[] = false)
+            (s == 0 || sliceable(values[u], s)) || (ok[] = false)
             :leaf
         else
             :step
@@ -432,7 +433,8 @@ function build_stepped(d::Decider, p::Plan, g::Group, buffers, r::Resources)
     stacked(u) = haskey(own, u) ? own[u] : buffers[u]
     # The step's slice of value `u` along its last axis, at step `t`.
     function slice(u, t)
-        n = storage_length(values[u]) ÷ values[u].dims[end]
+        v = values[u]
+        n = storage_count(v) ÷ v.dims[end]
         view(stacked(u), ((t - 1) * n + 1):(t * n))
     end
     # The start: each state's first step where the recurrence starts, and
@@ -442,9 +444,10 @@ function build_stepped(d::Decider, p::Plan, g::Group, buffers, r::Resources)
         if init isa Literal
             () -> fill!(slice(c, first_step), init.value)
         elseif init isa Read && !any(e -> mentions(e, cd.axis), init.index) && buffers[init.value] !== nothing &&
+                !is_packed(values[init.value]) &&
                 reads_storage(values[init.value], init.index[1:end], drop_axis(values[c].dims, cd.axis))
             () -> copyto!(slice(c, first_step), view(buffers[init.value], 1:(storage_length(values[c]) ÷ steps)))
-        elseif init isa Read && buffers[init.value] !== nothing &&
+        elseif init isa Read && buffers[init.value] !== nothing && !is_packed(values[init.value]) &&
                 (spread = spread_start(values[init.value], init.index, drop_axis(values[c].dims, cd.axis))) !== nothing
             # A start read along some of the state's axes, in their order, and
             # the same along the others, as a learned first state repeated

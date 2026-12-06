@@ -434,10 +434,6 @@ Base.@nospecializeinfer function planned(prep::Setup, decided, @nospecialize(inp
         is_packed(p.graph.result_eltype[k], p.graph.result_bits[k]) &&
             throw(ArgumentError("packed $(p.graph.result_bits[k])-bit $(p.graph.result_eltype[k]) outputs are not supported; bit-packed arrays are read-only"))
     end
-    for (id, v) in enumerate(values)
-        p.stored[id] && is_packed(v) && !(v.definition isa Union{Input, ConstantArray, Crossed}) &&
-            throw(ArgumentError("packed $(v.bits)-bit $(v.eltype) values are read-only; cannot materialize stored value $id"))
-    end
     if !build
         none(n) = Vector{Any}(nothing, n)
         return Executable(program, p, target, s, Any[], none(length(values)),

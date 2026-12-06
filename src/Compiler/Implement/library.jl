@@ -17,28 +17,31 @@ and `candidates` are Tempest's for a library.
 abstract type Library <: Implementation end
 
 """
-    Template(f; inputs, outputs)
+    Template(f; inputs, outputs, eltypes)
 
 A function a library computes, `f`, of arrays named and with named axes in
 `inputs`, as `(A = (:m, :k), B = (:k, :n))`, returning the arrays named in
-`outputs`, one name for each, in order. Tempest traces `f` with arrays of the
-axes' extents; an axis no axis of a group matches has extent one. An axis
-stands for the group's axes that the same arrays read, the same folds sum
-and the same index formulas (a causal mask's) move with. Axes alike in all
-three are interchangeable, as attention's query positions and the query
-heads that share a key head are: the library is offered a binding for each
-way, those whose arrays are laid out as `inputs` names their axes first.
+`outputs`, one name for each, in order, for dense inputs of element types in
+`eltypes`. Tempest traces `f` with arrays of the axes' extents; an axis no axis
+of a group matches has extent one. An axis stands for the group's axes that the
+same arrays read, the same folds sum and the same index formulas (a causal
+mask's) move with. Axes alike in all three are interchangeable, as attention's
+query positions and the query heads that share a key head are: the library is
+offered a binding for each way, those whose arrays are laid out as `inputs`
+names their axes first.
 """
 struct Template
     f::Any
     inputs::NamedTuple
     outputs::Tuple{Vararg{Symbol}}
-    eltypes::Union{Nothing, Tuple{Vararg{DataType}}}
-    function Template(f; inputs::NamedTuple, outputs, eltypes = nothing)
+    eltypes::Tuple{Vararg{DataType}}
+    function Template(f; inputs::NamedTuple, outputs, eltypes)
         all(a -> a isa Tuple{Vararg{Symbol}} && allunique(a), values(inputs)) ||
             throw(ArgumentError("each input names its axes, each once"))
         isempty(intersect(keys(inputs), outputs)) || throw(ArgumentError("an input and an output share a name"))
-        new(f, inputs, Tuple(outputs), eltypes === nothing ? nothing : Tuple(eltypes))
+        ts = Tuple(eltypes)
+        isempty(ts) && throw(ArgumentError("a template must name at least one element type"))
+        new(f, inputs, Tuple(outputs), ts)
     end
 end
 

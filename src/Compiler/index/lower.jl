@@ -749,7 +749,7 @@ function inline_loops_mapped(p::Program)
                 results
             end[n.op.result]
         else
-            push!(nodes, Node(n.op, map(i -> new[i], n.inputs), n.dims, n.eltype, n.scalar, n.bits))
+            push!(nodes, Node(n.op, map(i -> new[i], n.inputs), n.dims, n.eltype, n.scalar, n.bits, n.prototype))
             push!(orig_id, id)
             new[id] = length(nodes)
             id in p.backward && push!(backward, new[id])
@@ -1154,6 +1154,6 @@ function lower(p::Program; detect_masked = nothing)
         Pair{Int, String}[],
         backward,
         ones(Int, length(values)),
-        [nodes[r].bits for r in p.results],
+        Int[let n = nodes[r]; n.prototype !== nothing ? storage_bits(n.prototype) : n.bits end for r in p.results],
     )
 end
