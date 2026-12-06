@@ -249,6 +249,41 @@ Open, named:
   cuTile's emitter asked for a view's spec where it has none; not checked
   since.
 
+**The delta rule, written by hand for the generator's own compiler.** A
+linear attention's state is a recurrence: each token decays a matrix,
+corrects it toward a value along a key and reads it along a query. Tempest
+runs it as written, one kernel stepping a token at a time with the state on
+chip (`src/Compiler/plan/recurrences.jl`, the recurrence kernel of
+`ext/cuTileExt/build.jl`; the delta rule's tests in
+`test/runtime/recurrences.jl`), and it is a layer of Qwen3.5-4B
+(`~/dev/jool/Vallmo/src/model.jl`), where Vallmo's kernel has been its
+challenger (A model written once, below). Challenger: cudnn-frontend's
+cuTile engines for the gated delta rule and for Kimi's delta attention,
+kernels NVIDIA wrote by hand in cuTile
+(`python/cudnn/linear_attention/cutile/kernels/gdn.py`, 3,193 lines, and
+`kda.py`, 3,499, read at ad312b2, 6 December), forward and backward, whose
+engine names the GB10's architecture among those it serves
+(`gdn_engine.py`). They compile through tileiras as Tempest's kernels do,
+so a difference is the algorithm's and the schedule's and none of it the
+compiler's. Theirs is not a step a token:
+tokens go in chunks of 64, a chunk's corrections solved at once as a
+triangular system (`chunk_gated_delta_rule_fwd_kkt_solve_kernel`), the state
+carried from one chunk to the next
+(`chunk_gated_delta_rule_fwd_kernel_h_blockdim64`) and each chunk's outputs
+read after (`chunk_fwd_kernel_o`). Judged by the layer's forward and its
+gradient at the 4B's geometry and at prefill lengths, on the GB10 and an
+Ada, both at a Float32 state, theirs called through `cudnn.pygraph` by its
+own script. Two readings, kept apart. The loop as written against their
+kernels: a gap there is the chunking, an identity over the steps that
+Tempest would know as a law or leave to the program. And the chunked form
+written as array code against the same kernels, where a gap is the
+schedule's: `test/program/recurrences.jl` holds the state's part of it
+(`chunks`), the solve within a chunk is not written. The second closes at
+the corpus's gate, 1.1 times the best, or names what the hand does that no
+schedule can ask of the generator. Not run: the first thing to learn is
+whether their engine builds under Tempest's toolchain on the GB10 and takes
+the 4B's head sizes there, where it declines keys wider than 128.
+
 **Sizes are constants.** Every extent is fixed at trace (`IR.Domain`,
 `src/Compiler/IR/expressions.jl`), a kernel's grid and tiles are chosen for
 it, and a program for a new size is a new preparation. Decode escapes it, its
