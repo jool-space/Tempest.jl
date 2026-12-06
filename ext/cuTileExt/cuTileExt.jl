@@ -686,8 +686,7 @@ function step_loads(c)
             continue
         end
         lanes = v === nothing ? 0 :
-            is_local(v) ? prod(f -> f.stride != 0 ? f.extent : 1, (f for ax in v.axes for f in ax); init = 1) :
-            prod(i -> v.spans[i] ? spanned_lanes(c, v, i) : 1, eachindex(v.spans); init = 1)
+            prod(i -> prod(f -> f.stride != 0 ? factor_lanes(c, i, f) : 1, v.axes[i]; init = 1), eachindex(v.axes); init = 1)
         push!(found, (t, run_bytes(c, t, v) => Float64(lanes * sizeof(c.g.values[t.value].eltype))))
     end
     found
@@ -696,31 +695,34 @@ end
 # The bytes a block holds of a step's loads (see `step_loads`).
 held_bytes(c) = sum(((_, p),) -> last(p), step_loads(c); init = 0.0)
 
-# The lanes of a whole-group view's tile along tile axis `i` it spans.
-spanned_lanes(c, v::View, i) = min(c.s.tiling[i].tile, only(v.axes[i]).bound)
+# The lanes of factor `f` of tile axis `i` inside a tile.
+factor_lanes(c, i, f::Factor) = f.bound > 0 ? min(c.s.tiling[i].tile, f.bound) : f.extent
 
-# The bytes a load of view `v` reads at a time, contiguous: along the tile
-# axis it steps one element at a time, its lanes, and where they cover that
-# axis whole, on along the axis whose stride the run so far is. A step of
-# 32 columns of a half-precision matrix stored along its sum reads each of
-# its rows in runs of 64 bytes. Unbounded where the view does not span the
-# value's elements side by side, bound by the grid, a position per block,
-# whose neighbours the blocks beside it read, and for a view of other kinds.
+# The bytes a load of view `v` reads at a time, contiguous: along the factor
+# it steps one element at a time, its lanes, and where they cover that factor
+# whole (a tile-local factor, or a whole-group factor whose tile covers its
+# bound), on along the factor whose stride the run so far is. A step of 32
+# columns of a half-precision matrix stored along its sum reads each of its
+# rows in runs of 64 bytes. Unbounded where the view does not span the value's
+# elements side by side, bound by the grid, a position per block, whose
+# neighbours the blocks beside it read, and where there is no view.
 function run_bytes(c, t::Load, v)
-    v isa View && !is_local(v) || return Inf
-    unit = findfirst(i -> v.spans[i] && only(v.axes[i]).stride == 1, eachindex(v.spans))
-    unit === nothing && return Inf
+    v isa View || return Inf
+    any(ax -> any(f -> f.stride == 1, ax), v.axes) || return Inf
     run, grown = 1, true
     while grown
         grown = false
-        for i in eachindex(v.spans)
-            v.spans[i] || continue
-            f = only(v.axes[i])
-            f.stride == run || continue
-            n = spanned_lanes(c, v, i)
-            run *= n
-            grown = n == f.bound && n > 1
-            break
+        for (i, ax) in enumerate(v.axes)
+            matched = false
+            for f in ax
+                f.stride == run || continue
+                n = factor_lanes(c, i, f)
+                run *= n
+                grown = n > 1 && (f.bound == 0 || n == f.bound)
+                matched = true
+                break
+            end
+            matched && break
         end
     end
     Float64(run * sizeof(c.g.values[t.value].eltype))
