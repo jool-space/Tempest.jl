@@ -50,8 +50,9 @@ code in the package that owns it, a new kernel is a change to a kernel
 package, and a better optimization is a change to Tempest.
 
 What else holds is stated by the tests, not here. A property not yet met is
-a broken test under a name that says what would close it, and `TRIALS.md`
-in the repository is the docket of what the code is being measured against.
+a broken test under a name that says what would close it, and the
+repository's issues hold the docket of what the code is being measured
+against.
 
 ## Where to go next
 

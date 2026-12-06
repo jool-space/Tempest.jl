@@ -1,4 +1,4 @@
-# A neural ODE's training step, the NeuralODE trial's program (TRIALS.md): the
+# A neural ODE's training step, the NeuralODE trial's program (#96): the
 # vector field du/dt = dec(tanh(enc(u))) integrated over [0, 1] by fixed-step
 # RK4 written as a plain loop, a mean squared error on the final state, and
 # RAdam as torch.optim.RAdam computes it. The challengers' scripts are

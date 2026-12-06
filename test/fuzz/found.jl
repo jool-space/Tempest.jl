@@ -125,7 +125,7 @@ end
 @testset "found by the randomized checker" begin
     # Seeds 106 and 234 (loop), on the CPU: refused by name, "a recurrence
     # whose step scans, scatters or writes is not supported yet", a scan in
-    # the cycle of states as TRIALS counts it. A recurrence's group is a term
+    # the cycle of states as #69 counts it. A recurrence's group is a term
     # for each member, which the CPU's `run_recurrence!`, the floor's
     # estimate and `verify` start from, and a scan has no term of an
     # element; `step_graph` copies only maps and folds. What closes it: a
@@ -140,7 +140,7 @@ end
     end
     # Seeds 6452 and 6466 (loop), on the CPU: refused by name, "a recurrence
     # whose states differ in shape or direction is not supported yet", a
-    # vector state beside a number, as TRIALS counts it. A recurrence's
+    # vector state beside a number, as #69 counts it. A recurrence's
     # group is over the first state's domain, each state placed at its
     # identity there (`recurrence_places`), and the CPU's
     # `run_recurrence!`, the floor, the claims, `verify` and the stepped

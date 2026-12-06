@@ -39,7 +39,7 @@ within(e, t) = max(e, t) <= C.ESTIMATE_ERROR * min(e, t)
 # Where the kernel's occupancy or sweep differs from that shape's, as HSTU's
 # recomputing kernels' and the softcap's tf32 kernels' do, the estimate misses
 # by up to three times, though the decision stands.
-const SWEEP_SHAPE = "a sweep's pointwise work priced per position at one shape and occupancy (TRIALS: the constants of the cost model)"
+const SWEEP_SHAPE = "a sweep's pointwise work priced per position at one shape and occupancy (#91: the constants of the cost model)"
 in_sweep(c, precision) = occursin("SiLU", c.name) || occursin("softcap", c.name) && precision === :tf32
 # A launch of fewer blocks than the device runs at once, its operands read
 # from memory, loads them before it computes: the two add rather than

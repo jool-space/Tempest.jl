@@ -47,4 +47,4 @@ Kernel packages such as cuTile, cuBLAS and cuDNN compete to run each part of a p
 
 Tempest is experimental, and unregistered. It targets NVIDIA GPUs, with a CPU interpreter for reference, on Julia 1.11 and later. Array sizes are fixed when a function is compiled, a branch on a value the program computes is refused in favour of `ifelse`, and a first compile takes from seconds to a minute or more.
 
-The [documentation](docs/src/index.md) covers the API, [`examples`](examples) holds whole programs checked against a Float64 reference, and [`TRIALS.md`](TRIALS.md) is the docket of what the code is being measured against.
+The [documentation](docs/src/index.md) covers the API, [`examples`](examples) holds whole programs checked against a Float64 reference, and the repository's [issues](https://github.com/jool-space/Tempest.jl/issues) hold the docket of what the code is being measured against.

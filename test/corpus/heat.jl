@@ -5,7 +5,7 @@
 # 1000 the full one; TEMPEST_CORPUS_HEAT_STEPS sets them.
 #
 # The steps are `accumulate` over the source's slices, the form Tempest rolls
-# into one loop (TRIALS: recurrences): at 20 steps 2 kernels forward and 4 for
+# into one loop (#122): at 20 steps 2 kernels forward and 4 for
 # the gradient. A plain `for` loop over `q[:, :, t]` rolls as well, its steps
 # selecting their neighbours from the step before.
 using Random
