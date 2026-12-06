@@ -385,7 +385,8 @@ function local_view(g::GroupView, v, index, tiling)
     limits = view_limits(g, v, index, [ax.axes for ax in tiling])
     limits !== nothing && all(==(0), limits) || return nothing
     e0 = address(g.values[v], index, Domain(g.domain))
-    isempty(indirect_values(e0)) || return nothing
+    all(a -> read_per_block(g, a), indirect_atoms(e0)) || return nothing
+    all(k -> g.domain[k] == 1 || !mentions(e0, k) || any(ax -> k in ax.axes, tiling), eachindex(g.domain)) || return nothing
     all(ax -> ax.extent % ax.tile == 0 || !any(k -> mentions(e0, k), ax.axes), tiling) || return nothing
 
     G = length(tiling)

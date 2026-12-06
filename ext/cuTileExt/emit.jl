@@ -393,20 +393,27 @@ end
 function offset_at(k, c::Context, v::View, @nospecialize(indices))
     v.dynamic === nothing && return nothing
     stepped = in_steps(v.dynamic, v.align)
-    :(Int32(1) + $(is_local(v) ? block_number(stepped, indices) : block_scalar(k, c, stepped, indices)))
+    :(Int32(1) + $(is_local(v) ? block_number(k, c, stepped, indices) : block_scalar(k, c, stepped, indices)))
 end
 
 # An offset counted in steps of `align`, which divides it.
 in_steps(e::Affine, align) = IR.Affine(e.constant ÷ align, Tuple(a => k ÷ align for (a, k) in e.terms))
 
-# A formula of the groups' blocks, counted from zero, as a scalar per block.
-block_number(e::Affine, @nospecialize(indices)) =
-    foldl(e.terms; init = :(Int32($(e.constant)))) do x, (atom, k)
-        :($x + Int32($k) * $(block_number(atom, indices)))
+# A formula of the groups' blocks, counted from zero, as a scalar per block;
+# an index it reads, loaded by kernel `k`.
+block_number(k, c::Context, e::Affine, @nospecialize(indices)) =
+    foldl(e.terms; init = :(Int32($(e.constant)))) do x, (atom, n)
+        :($x + Int32($n) * $(block_number(k, c, atom, indices)))
     end
-block_number(a::Var, @nospecialize(indices)) = :($(indices[a.n]) - Int32(1))
-block_number(a::Div, @nospecialize(indices)) = :(fld($(block_number(a.e, indices)), Int32($(a.d))))
-block_number(a::Mod, @nospecialize(indices)) = :(mod($(block_number(a.e, indices)), Int32($(a.d))))
+block_number(k, c::Context, a::Var, @nospecialize(indices)) = :($(indices[a.n]) - Int32(1))
+block_number(k, c::Context, a::Div, @nospecialize(indices)) = :(fld($(block_number(k, c, a.e, indices)), Int32($(a.d))))
+block_number(k, c::Context, a::Mod, @nospecialize(indices)) = :(mod($(block_number(k, c, a.e, indices)), Int32($(a.d))))
+function block_number(k, c::Context, a::Indirect, @nospecialize(indices))
+    flat = argument!(k, flat_spec(c, a.value))
+    blocks = Domain(Tuple(cld(ax.extent, ax.tile) for ax in c.s.tiling))
+    at = block_number(k, c, address(c.g.values[a.value], a.index, blocks), indices)
+    :(Int32($flat[Int32(1) + $at]))
+end
 
 # A function over tiles and numbers, as an expression of cuTile's broadcast.
 # A bare number there takes the element type of a tile of its kind, so that a
