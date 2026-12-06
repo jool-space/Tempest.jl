@@ -182,29 +182,27 @@ function collapse_axes(g::GroupView)
 end
 
 """
-One factor of a view along a tile axis: `extent` lanes inside the tile stepping
-by `stride` buffer elements (zero where broadcast along this factor). For a
-whole-group factor (`bound > 0`), the factor covers the whole tile along its
-axis (`extent == 0`) and steps across blocks up to `bound` elements (the
-group's extent, or its limit when the view ends early); for a tile-at-a-time
-factor (`bound == 0`), the factor has `extent` lanes indexed at `1` and the
-block's offset is carried by the view's `dynamic` formula.
+One factor of a view along a tile axis: `extent` positions stepping by `stride`
+buffer elements (zero where broadcast along this factor). For a whole-group
+view (`!v.tile_local`), `extent` is the group's bound (clamped where the view
+ends early; see `view_limits`), indexed across blocks; for a tile-at-a-time
+view (`v.tile_local`), `extent` is the factor's lane count inside a tile,
+indexed at `1` while the block's offset is carried by `v.dynamic`.
 """
 struct Factor
     extent::Int
     stride::Int
-    bound::Int
 end
 
 """
 A load or store: a value's buffer as a strided view over tile axes, each tile
 axis a chain of `Factor`s (innermost first) with strides, plus an optional
 offset computed per block (`dynamic`, below `reach`, aligned to `align`). A
-whole-group view has one factor per tile axis (`bound > 0`), where a group the
-grid binds may run backward through the buffer (`reversed`, their number, zero
-for a group read forward) and a view may end before its group does (clamped
-into `bound`; see `view_limits`). A tile-at-a-time view has tile-local factors
-(`bound == 0`), with `dynamic` over the groups' block numbers counted from zero.
+whole-group view (`!tile_local`) has one factor per tile axis, where a group
+the grid binds may run backward through the buffer (`reversed`, their number,
+zero for a group read forward). A tile-at-a-time view (`tile_local`) has
+tile-local factors with `dynamic` over the groups' block numbers counted from
+zero.
 """
 struct View
     value::Int
@@ -215,16 +213,17 @@ struct View
     reach::Int
     align::Int
     reversed::Tuple{Vararg{Int}}
+    tile_local::Bool
 end
 
-function View(value::Int, offset::Int, @nospecialize(axes), @nospecialize(dynamic), reach::Int, @nospecialize(reversed))
+function View(value::Int, offset::Int, @nospecialize(axes), @nospecialize(dynamic), reach::Int, @nospecialize(reversed); tile_local::Bool = false)
     spans = map(ax -> any(f -> f.stride != 0, ax), axes)
     align = dynamic === nothing ? 1 : offset_align(dynamic)
-    View(value, offset, axes, spans, dynamic, reach, align, reversed)
+    View(value, offset, axes, spans, dynamic, reach, align, reversed, tile_local)
 end
 
 # Whether `v` loads a tile at a time (factors indexed at 1, block offset in `dynamic`).
-is_local(v::View) = any(ax -> any(f -> f.bound == 0, ax), v.axes)
+is_local(v::View) = v.tile_local
 
 """
     view_limits(g, v, index, groups) -> limits or nothing
@@ -316,7 +315,7 @@ Base.@nospecializeinfer function view_of(g::GroupView, v, @nospecialize(index), 
     axes = ntuple(length(groups)) do i
         n = prod(k -> g.domain[k], groups[i]; init = 1)
         bound = limits[i] == 0 ? n : min(n, limits[i])
-        (Factor(0, strides[i], bound),)
+        (Factor(bound, strides[i]),)
     end
     View(v, e.constant, axes, dynamic, reach, Tuple(reversed))
 end
@@ -467,9 +466,9 @@ function local_view(g::GroupView, v, index, tiling)
     lo, hi = affine_range(dynamic, d)
     lo >= 0 && hi < typemax(Int32) || return nothing
     axes = ntuple(G) do i
-        Tuple(Factor(p, strides[idx], 0) for (idx, (grp, p)) in enumerate(lane_specs) if grp == i)
+        Tuple(Factor(p, strides[idx]) for (idx, (grp, p)) in enumerate(lane_specs) if grp == i)
     end
-    View(v, 0, axes, dynamic, hi + 1, ntuple(_ -> 0, G))
+    View(v, 0, axes, dynamic, hi + 1, ntuple(_ -> 0, G); tile_local = true)
 end
 
 const TILE_TYPES = Union{Float32, Float16, BFloat16, Bool, Int32, Int64}
@@ -687,7 +686,7 @@ function step_loads(c)
             continue
         end
         lanes = v === nothing ? 0 :
-            prod(i -> prod(f -> f.stride != 0 ? factor_lanes(c, i, f) : 1, v.axes[i]; init = 1), eachindex(v.axes); init = 1)
+            prod(i -> prod(f -> f.stride != 0 ? factor_lanes(v, c, i, f) : 1, v.axes[i]; init = 1), eachindex(v.axes); init = 1)
         push!(found, (t, run_bytes(c, t, v) => Float64(lanes * sizeof(c.g.values[t.value].eltype))))
     end
     found
@@ -697,7 +696,7 @@ end
 held_bytes(c) = sum(((_, p),) -> last(p), step_loads(c); init = 0.0)
 
 # The lanes of factor `f` of tile axis `i` inside a tile.
-factor_lanes(c, i, f::Factor) = f.bound > 0 ? min(c.s.tiling[i].tile, f.bound) : f.extent
+factor_lanes(v::View, c, i, f::Factor) = is_local(v) ? f.extent : min(c.s.tiling[i].tile, f.extent)
 
 # The bytes a load of view `v` reads at a time, contiguous: along the factor
 # it steps one element at a time, its lanes, and where they cover that factor
@@ -717,9 +716,9 @@ function run_bytes(c, t::Load, v)
             matched = false
             for f in ax
                 f.stride == run || continue
-                n = factor_lanes(c, i, f)
+                n = factor_lanes(v, c, i, f)
                 run *= n
-                grown = n > 1 && (f.bound == 0 || n == f.bound)
+                grown = n > 1 && (is_local(v) || n == f.extent)
                 matched = true
                 break
             end

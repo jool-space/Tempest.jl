@@ -59,8 +59,6 @@ kernel_eltype(T) = T === Bool ? UInt8 : T
 # The tile of each axis a view spans, one where it does not.
 spanned_tiles(v, tiles) = map((s, t) -> s ? t : 1, v.spans, tiles)
 
-factor_size(f::Factor) = f.bound > 0 ? f.bound : f.extent
-
 # A view's spanned factors in storage order, plus its per-block offset axis
 # (if any) at the step the offset moves in (see `offset_align`).
 function spec(v::View)
@@ -68,7 +66,7 @@ function spec(v::View)
     spanned = Factor[f for ax in v.axes for f in ax if f.stride != 0]
     isempty(spanned) && return ArgSpec(v.value, v.offset, (1, tail_sizes...), (1, tail_strides...))
     order = sortperm(Int[f.stride for f in spanned])
-    ArgSpec(v.value, v.offset, (Tuple(factor_size(spanned[k]) for k in order)..., tail_sizes...),
+    ArgSpec(v.value, v.offset, (Tuple(spanned[k].extent for k in order)..., tail_sizes...),
         (Tuple(spanned[k].stride for k in order)..., tail_strides...))
 end
 
@@ -84,12 +82,13 @@ Base.@nospecializeinfer function load_nd(sym, v::View, @nospecialize(tiles), @no
     strides = Int[]
     extents = Int[]
     factor_indices = Any[]
+    local_v = is_local(v)
     for (i, ax) in enumerate(v.axes)
         for f in ax
             f.stride == 0 && continue
             push!(strides, f.stride)
-            push!(extents, f.extent == 0 ? tiles[i] : f.extent)
-            push!(factor_indices, f.bound > 0 ? indices[i] : :(Int32(1)))
+            push!(extents, local_v ? f.extent : tiles[i])
+            push!(factor_indices, local_v ? :(Int32(1)) : indices[i])
         end
     end
     order = sortperm(strides)
@@ -851,7 +850,7 @@ function fold_view(c::Context, r)
         strides_list[q] = s
         s *= c.s.tiling[q].extent
     end
-    axes = ntuple(q -> (Factor(0, strides_list[q], c.s.tiling[q].extent),), n)
+    axes = ntuple(q -> (Factor(c.s.tiling[q].extent, strides_list[q]),), n)
     v = View(r, 0, axes, nothing, 0, ntuple(_ -> 0, n))
     spec = value_spec(c, v)
     (v, ArgSpec(fold_key(r), spec.offset, spec.sizes, spec.strides))
