@@ -170,14 +170,18 @@ end
 
 """
 A value: its definition, the extents of its domain (none of them one; see
-`wide_axes`), its element type, and whether it is a number rather than an array.
+`wide_axes`), its element type, whether it is a number rather than an array,
+and its bits per element in storage (`8 * sizeof(eltype)` when dense, smaller
+when packed).
 """
 struct Value
     definition::Definition
     dims::Tuple{Vararg{Int}}
     eltype::DataType
     scalar::Bool
-    Value(@nospecialize(definition), @nospecialize(dims), eltype, scalar) = new(definition, int_tuple(dims), eltype, scalar)
+    bits::Int
+    Value(@nospecialize(definition), @nospecialize(dims), eltype, scalar, bits::Int = 8 * sizeof(eltype)) =
+        new(definition, int_tuple(dims), eltype, scalar, bits)
 end
 
 domain(v::Value) = Domain(v.dims)
@@ -206,7 +210,12 @@ before the span; nothing where the read is not one.
 function storage_span(v::Value, index, dims)
     d = Domain(dims)
     offset = add(dense_address(v.dims, index, d), scale(dense_address(dims, identity_index(dims), d), -1), d)
-    isconstant(offset) ? offset.constant : nothing
+    isconstant(offset) || return nothing
+    if is_packed(v)
+        L = pack_count(v)
+        (offset.constant % L == 0 && prod(dims; init = 1) % L == 0) || return nothing
+    end
+    offset.constant
 end
 
 # What `masked` finds of a graph's values: each value's mask (`of`), and what
@@ -245,6 +254,7 @@ struct IndexGraph
     result_dims::Vector{Tuple{Vararg{Int}}}
     result_scalar::Vector{Bool}
     result_eltype::Vector{DataType}
+    result_bits::Vector{Int}
     rewrites::Vector{Pair{Int, String}}
     backward::BitVector
     devices::Vector{Int}
@@ -252,8 +262,8 @@ struct IndexGraph
 end
 
 IndexGraph(values, arguments, results, dims, scalar, eltype, rewrites = Pair{Int, String}[], backward = falses(length(values)),
-        devices = ones(Int, length(values))) =
-    IndexGraph(values, arguments, results, dims, scalar, eltype, rewrites, backward, devices, Base.Lockable(Masks()))
+        devices = ones(Int, length(values)), result_bits = Int[8 * sizeof(T) for T in eltype]) =
+    IndexGraph(values, arguments, results, dims, scalar, eltype, result_bits, rewrites, backward, devices, Base.Lockable(Masks()))
 
 # The element type of what an operand reads, among a graph's values.
 eltype_of(values::Vector{Value}, o::Read) = values[o.value].eltype

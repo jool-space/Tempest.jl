@@ -570,6 +570,7 @@ struct InputType
     eltype::Type
     dims::Tuple
     argument::Int
+    bits::Int
 end
 
 # The call `(f, args...)` as a call must match it: each input by its type,
@@ -579,7 +580,7 @@ function signature(call, positions)
     i = 0
     structure_of(call) do @nospecialize(x)
         i += 1
-        is_input(x) ? InputType(eltype(x), size(x), positions[i]) : x
+        is_input(x) ? InputType(eltype(x), size(x), positions[i], storage_bits(x)) : x
     end
 end
 
@@ -623,7 +624,7 @@ differs(d::Mismatch, name) = string(name, join(reverse(d.path)), " is ", describ
 
 # A part of a call as a signature would have it, its inputs no argument's,
 # to describe it.
-signature_of(@nospecialize(x)) = structure_of(y -> is_input(y) ? InputType(eltype(y), size(y), 0) : y, x)
+signature_of(@nospecialize(x)) = structure_of(y -> is_input(y) ? InputType(eltype(y), size(y), 0, storage_bits(y)) : y, x)
 
 # Leaf by leaf, `x`, a part of a call, against `e`, the signature's part
 # there: each input is placed among `b`'s arrays at its argument, and the
@@ -674,8 +675,8 @@ end
 # Whether `x` is the input `e` describes, placed among `b`'s arrays at its
 # argument if it is: one call a leaf, one body whatever its type (see `locate!`).
 function placed!(b::Passed, e::InputType, @nospecialize(x))
-    is_input(x) && eltype(x) === e.eltype && size(x) === e.dims || return false
-    place!(b, e.argument, x)
+    is_input(x) && eltype(x) === e.eltype && size(x) === e.dims && storage_bits(x) == e.bits || return false
+    place!(b, e.argument, storage_array(x, e.eltype, e.bits, prod(e.dims; init = 1)))
     true
 end
 
@@ -705,7 +706,9 @@ Base.@nospecializeinfer function leaf_paths!(out, @nospecialize(x::NamedTuple), 
 end
 Base.@nospecializeinfer leaf_paths!(out, @nospecialize(x), path) = nested(x) ? leaf_paths!(out, parts(x), path) : push!(out, path)
 
-describe(x::InputType) = string("a ", x.eltype, " array of size ", x.dims)
+describe(x::InputType) = is_packed(x.eltype, x.bits) ?
+    string("a ", x.bits, "-bit packed ", x.eltype, " array of size ", x.dims) :
+    string("a ", x.eltype, " array of size ", x.dims)
 describe(x::Parts{T}) where {T} = string("a ", nameof(T))
 describe(x::Parts{<:Vector}) = string("a vector of ", length(x.parts))
 describe(x::Tuple) = string("a tuple of ", length(x))

@@ -60,8 +60,8 @@ struct Builder
 end
 
 "Add a value to the new graph; its id."
-function add!(b::Builder, d::Definition, dims, T, scalar = false)
-    push!(b.values, Value(d, dims, T, scalar))
+function add!(b::Builder, d::Definition, dims, T, scalar = false, bits::Int = 8 * sizeof(T))
+    push!(b.values, Value(d, dims, T, scalar, bits))
     push!(b.backward, b.in_backward[])
     push!(b.devices, b.on_device[])
     length(b.values)
@@ -78,17 +78,17 @@ function rebuild(f, graph::IndexGraph, keep = trues(length(graph.values)))
         b.in_backward[] = graph.backward[id]
         b.on_device[] = graph.devices[id]
         new = f(b, id)
-        b.ids[id] = new === nothing ? add!(b, remap(v.definition, b.ids), v.dims, v.eltype, v.scalar) : new
+        b.ids[id] = new === nothing ? add!(b, remap(v.definition, b.ids), v.dims, v.eltype, v.scalar, v.bits) : new
     end
     # A state's value later in the graph has its new id only now.
     for (id, v) in enumerate(graph.values)
         keep[id] && v.definition isa Carried || continue
         w = b.values[b.ids[id]]
-        b.values[b.ids[id]] = Value(Carried(w.definition.init, remap(v.definition.from, b.ids), w.definition.axis, w.definition.reverse), w.dims, w.eltype, w.scalar)
+        b.values[b.ids[id]] = Value(Carried(w.definition.init, remap(v.definition.from, b.ids), w.definition.axis, w.definition.reverse), w.dims, w.eltype, w.scalar, w.bits)
     end
     notes = [[b.ids[v] => s for (v, s) in graph.rewrites if b.ids[v] != 0]; b.rewrites]
     g = IndexGraph(b.values, map(a -> b.ids[a], graph.arguments), Operand[remap(o, b.ids) for o in graph.results],
-        graph.result_dims, graph.result_scalar, graph.result_eltype, notes, b.backward, b.devices)
+        graph.result_dims, graph.result_scalar, graph.result_eltype, notes, b.backward, b.devices, graph.result_bits)
     g, b.ids
 end
 

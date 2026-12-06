@@ -504,7 +504,7 @@ function rolled_window(nodes::Vector{Node}, backward, window, required)
     place = Dict{Int, Int}()
     foreach(((k, id),) -> place[id] = w0 + k - 1, enumerate(invariant))
     moved(x) = x >= w0 ? place[x] : x
-    hoist = [Node(nodes[id].op, map(moved, nodes[id].inputs), nodes[id].dims, nodes[id].eltype, nodes[id].scalar) for id in invariant]
+    hoist = [Node(nodes[id].op, map(moved, nodes[id].inputs), nodes[id].dims, nodes[id].eltype, nodes[id].scalar, nodes[id].bits) for id in invariant]
     # Each scanned array, or the range of it the steps select, computed
     # once too, and the axis the steps slice it along.
     scanned, sliced = Int[], Int[]
@@ -555,19 +555,19 @@ function rolled_window(nodes::Vector{Node}, backward, window, required)
     # starts and what the next step reads, as two may start from one value.
     renumbered, once, held = Dict{Int, Int}(), Dict{Int, Int}(), Dict{Tuple{Int, Int}, Int}()
     for (x, y) in states
-        push!(body, Node(Argument(), (), nodes[x].dims, nodes[x].eltype, nodes[x].scalar))
+        push!(body, Node(Argument(), (), nodes[x].dims, nodes[x].eltype, nodes[x].scalar, nodes[x].bits))
         held[(x, y)] = length(body)
     end
     # Each scanned slice is what the step's selection was, a number where it
     # selected one, `x[t]` of a vector, as the step's nodes that read it are.
     for o in sort!(collect(keys(scans)))
         n = nodes[w0 + o - 1]
-        push!(body, Node(Argument(), (), n.dims, n.eltype, n.scalar))
+        push!(body, Node(Argument(), (), n.dims, n.eltype, n.scalar, n.bits))
         renumbered[w0 + o - 1] = length(body)
     end
     for x in captured
         n = x >= w0 ? hoist[x - w0 + 1] : nodes[x]
-        push!(body, Node(Argument(), (), n.dims, n.eltype, n.scalar))
+        push!(body, Node(Argument(), (), n.dims, n.eltype, n.scalar, n.bits))
         x >= w0 ? (once[x] = length(body)) : (renumbered[x] = length(body))
     end
     append!(arguments, eachindex(body))
@@ -575,7 +575,7 @@ function rolled_window(nodes::Vector{Node}, backward, window, required)
         id = w0 + o - 1
         n = nodes[id]
         inputs = map(r -> body_input(r, w0, varies, renumbered, once, place, held), Tuple(reads[o]))
-        push!(body, Node(n.op, inputs, n.dims, n.eltype, n.scalar))
+        push!(body, Node(n.op, inputs, n.dims, n.eltype, n.scalar, n.bits))
         renumbered[id] = length(body)
     end
     results = [renumbered[w0 + o - 1] for o in offsets]
@@ -627,7 +627,7 @@ function rolled_window(nodes::Vector{Node}, backward, window, required)
     end
     for id in (stop + 1):length(nodes)
         n = nodes[id]
-        push!(rolled, Node(n.op, map(x -> at[x], n.inputs), n.dims, n.eltype, n.scalar))
+        push!(rolled, Node(n.op, map(x -> at[x], n.inputs), n.dims, n.eltype, n.scalar, n.bits))
         at[id] = length(rolled)
     end
     rolled, at, w0
@@ -699,7 +699,7 @@ function roll!(tape::Tape, lo, required)
     place[1:(lo - 1)] .= 1:(lo - 1)
     for id in lo:length(rolled_nodes)
         n = rolled_nodes[id]
-        push!(tape.nodes, Node(n.op, map(x -> place[x], n.inputs), n.dims, n.eltype, n.scalar))
+        push!(tape.nodes, Node(n.op, map(x -> place[x], n.inputs), n.dims, n.eltype, n.scalar, n.bits))
         place[id] = length(tape.nodes)
         id in rolled_backward && push!(tape.backward, place[id])
     end
@@ -722,7 +722,7 @@ function pruned(nodes::Vector{Node}, backward::BitSet, lo, required)
     for id in lo:length(nodes)
         keep[id] || continue
         n = nodes[id]
-        push!(kept, Node(n.op, map(x -> at[x], n.inputs), n.dims, n.eltype, n.scalar))
+        push!(kept, Node(n.op, map(x -> at[x], n.inputs), n.dims, n.eltype, n.scalar, n.bits))
         at[id] = length(kept)
     end
     kept, BitSet(at[i] for i in backward if at[i] != 0), at

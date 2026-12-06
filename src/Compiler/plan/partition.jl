@@ -88,5 +88,6 @@ end
 # The bytes a fold reads: its iteration's elements in its operand's type.
 function reduced_bytes(graph, v)
     d = graph.values[v].definition
-    prod(d.iteration; init = 1) * sizeof(eltype_of(graph, d.operand))
+    b = d.operand isa Read ? graph.values[d.operand.value].bits : 8 * sizeof(eltype_of(graph, d.operand))
+    prod(d.iteration; init = 1) * elem_bytes(b)
 end

@@ -33,7 +33,7 @@ function with_devices(graph::IndexGraph, arguments; pins = Pair{Int, Int}[])
     landing = result_devices(graph, pins)
     devices = assigned_devices(graph, arguments, landing)
     placed = IndexGraph(graph.values, graph.arguments, graph.results, graph.result_dims, graph.result_scalar, graph.result_eltype,
-        graph.rewrites, graph.backward, devices)
+        graph.rewrites, graph.backward, devices, graph.result_bits)
     p = realizations(graph, devices, landing)
     rebuilt, ids = rebuild((b, id) -> home!(p, b, id), placed, made_at_home(p))
     narrowed_crossings(landed(rebuilt, ids, placed, landing, (b, r, here) -> value_on!(p, b, r, here)))
@@ -76,10 +76,10 @@ function landed(rebuilt, ids, placed, landing, across!)
         r isa Read && return r
         b.in_backward[] = false
         held, index = result_copy(rebuilt, k, r)
-        Read(add!(b, held.definition, held.dims, held.eltype, held.scalar), index)
+        Read(add!(b, held.definition, held.dims, held.eltype, held.scalar, held.bits), index)
     end
     IndexGraph(b.values, rebuilt.arguments, Operand[results...], rebuilt.result_dims, rebuilt.result_scalar, rebuilt.result_eltype,
-        rebuilt.rewrites, b.backward, b.devices)
+        rebuilt.rewrites, b.backward, b.devices, rebuilt.result_bits)
 end
 
 """
@@ -99,13 +99,13 @@ function narrowed_crossings(graph::IndexGraph)
     isempty(spans) && return graph
     narrowed = Narrowed(spans)
     values = map(enumerate(graph.values)) do (v, val)
-        haskey(spans, v) || return Value(remap(val.definition, narrowed), val.dims, val.eltype, val.scalar)
+        haskey(spans, v) || return Value(remap(val.definition, narrowed), val.dims, val.eltype, val.scalar, val.bits)
         dims, at = range_positions(val.dims, spans[v])
         source = val.definition.operand
-        Value(Crossed(Read(source.value, substituted(source.index, at, Domain(dims)))), dims, val.eltype, val.scalar)
+        Value(Crossed(Read(source.value, substituted(source.index, at, Domain(dims)))), dims, val.eltype, val.scalar, val.bits)
     end
     IndexGraph(values, graph.arguments, Operand[remap(o, narrowed) for o in graph.results], graph.result_dims, graph.result_scalar,
-        graph.result_eltype, graph.rewrites, graph.backward, graph.devices)
+        graph.result_eltype, graph.rewrites, graph.backward, graph.devices, graph.result_bits)
 end
 
 # The extents of `range` of the last axis of a value of extents `dims`, the

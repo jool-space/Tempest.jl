@@ -43,10 +43,13 @@ function attention(q, k, v; causal, statistics = false)
     statistics ? (eltype(q).(o), lse) : eltype(q).(o)
 end
 
+const HALF = (Float16, BFloat16)
+
 # Without and with the statistics, each without and with the causal mask: the
 # `k`th is causal when `k` is even, and writes the statistics past the second.
 const ATTENTION = Tuple(Template((q, k, v) -> attention(q, k, v; causal, statistics);
-    inputs = (q = (:d, :g, :h, :m, :b), k = (:d, :h, :n, :b), v = (:e, :h, :n, :b)), outputs = statistics ? (:o, :lse) : (:o,))
+    inputs = (q = (:d, :g, :h, :m, :b), k = (:d, :h, :n, :b), v = (:e, :h, :n, :b)),
+    outputs = statistics ? (:o, :lse) : (:o,), eltypes = HALF)
     for statistics in (false, true) for causal in (false, true))
 causal(b::Binding) = iseven(b.template)
 
@@ -78,8 +81,6 @@ struct Sdpa
     o::Operand
     stats::Union{Nothing, Operand}
 end
-
-const HALF = (Float16, BFloat16)
 
 # The call that computes a binding, or nothing when the engines do not take
 # its arrays: half-precision, as many features in the keys as in the values,

@@ -172,11 +172,11 @@ function step_graph(graph::IndexGraph, stored, g::Group)
             push!(new, Value(Input(k), (), last(leaf), true))
         elseif first(leaf) === :sum
             v = values[last(leaf)]
-            push!(new, Value(Input(k), v.dims, v.eltype, v.scalar))
+            push!(new, Value(Input(k), v.dims, v.eltype, v.scalar, v.bits))
         else
             u, s, _ = leaf
             v = values[u]
-            push!(new, Value(Input(k), drop_axis(v.dims, s), v.eltype, s == 0 && v.scalar))
+            push!(new, Value(Input(k), drop_axis(v.dims, s), v.eltype, s == 0 && v.scalar, v.bits))
         end
         id[leaf] = length(new)
     end
@@ -500,9 +500,9 @@ function build_stepped(d::Decider, p::Plan, g::Group, buffers, r::Resources)
         elseif def isa ConstantArray
             bbuffers[id] = upload(target, vec(collect(def.data)))
         elseif st.slots[id] > 0
-            bbuffers[id] = slot_view(slots[st.slots[id]], v.eltype, storage_length(v))
+            bbuffers[id] = slot_view(slots[st.slots[id]], v)
         elseif bp.stored[id]
-            bbuffers[id] = allocate(target, v.eltype, storage_length(v))
+            bbuffers[id] = allocate_storage(target, v)
         end
     end
     foreach(((r, a),) -> bbuffers[r] = bbuffers[a], taken)

@@ -494,7 +494,7 @@ function revisited_in_form(graph::IndexGraph, chosen::Vector{Int}, of_positions:
             of_positions[cur] && continue
             best = last(chain)
             for u in chain
-                sizeof(values[u].eltype) < sizeof(values[best].eltype) && (best = u)
+                values[u].bits < values[best].bits && (best = u)
             end
             push!(found, best)
         end

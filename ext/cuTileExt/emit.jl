@@ -11,7 +11,10 @@ struct ArgSpec
     offset::Int
     sizes::Tuple{Vararg{Int}}
     strides::Tuple{Vararg{Int}}
+    pack::Int   # elements per UInt8 byte when sub-byte packed, else 1
 end
+
+ArgSpec(buffer, offset, sizes, strides) = ArgSpec(buffer, offset, sizes, strides, 1)
 
 # The elements a view can reach: those of its index space, each bringing in
 # up to `run` of its neighbours in memory, the elements moved at once (see
@@ -61,20 +64,20 @@ spanned_tiles(v, tiles) = map((s, t) -> s ? t : 1, v.spans, tiles)
 
 # A view's spanned factors in storage order, plus its per-block offset axis
 # (if any) at the step the offset moves in (see `offset_align`).
-function spec(v::View)
+function spec(v::View; pack::Int = 1)
     tail_sizes, tail_strides = v.dynamic === nothing ? ((), ()) : ((cld(v.reach, v.align),), (v.align,))
     spanned = Factor[f for ax in v.axes for f in ax if f.stride != 0]
-    isempty(spanned) && return ArgSpec(v.value, v.offset, (1, tail_sizes...), (1, tail_strides...))
+    isempty(spanned) && return ArgSpec(v.value, v.offset, (1, tail_sizes...), (1, tail_strides...), pack)
     order = sortperm(Int[f.stride for f in spanned])
     ArgSpec(v.value, v.offset, (Tuple(spanned[k].extent for k in order)..., tail_sizes...),
-        (Tuple(spanned[k].stride for k in order)..., tail_strides...))
+        (Tuple(spanned[k].stride for k in order)..., tail_strides...), pack)
 end
 
 # The block indices of a view's groups, those it counts from the end counted so.
 counted(v, @nospecialize(indices)) = map_elements((n, i) -> n == 0 ? i : :(Int32($(n + 1)) - $i), v.reversed, Tuple(indices))
 
 # `at` is the one-based offset per block of a view that has one.
-Base.@nospecializeinfer function load_nd(sym, v::View, @nospecialize(tiles), @nospecialize(indices), @nospecialize(at = nothing))
+Base.@nospecializeinfer function load_nd(sym, v::View, @nospecialize(tiles), @nospecialize(indices), @nospecialize(at = nothing); val = nothing)
     indices = counted(v, indices)
     full = spanned_tiles(v, tiles)
     extra, one = v.dynamic === nothing ? ((), ()) : ((at,), (1,))
@@ -94,11 +97,21 @@ Base.@nospecializeinfer function load_nd(sym, v::View, @nospecialize(tiles), @no
     order = sortperm(strides)
     shape = Tuple(extents)
     index = Tuple(factor_indices)
-    loaded = :($(tile_load)($sym; index = ($(index[order]...), $(extra...)), shape = $((shape[order]..., one...)),
-        padding_mode = $(ct.PaddingMode.Zero)))
-    isempty(one) || (loaded = :(reshape($loaded, $(shape[order]))))
+    ord_shape = shape[order]
+    loaded = if val !== nothing && value_packed(val)
+        r = 8 ÷ val.bits
+        byte_shape = (ord_shape[1] ÷ r, ord_shape[2:end]...)
+        raw = :($(ct.load)($sym; index = ($(index[order]...), $(extra...)), shape = $((byte_shape..., one...)),
+            padding_mode = $(ct.PaddingMode.Zero)))
+        isempty(one) || (raw = :(reshape($raw, $byte_shape)))
+        :(reinterpret($(val.eltype), $raw))
+    else
+        x = :($(tile_load)($sym; index = ($(index[order]...), $(extra...)), shape = $((ord_shape..., one...)),
+            padding_mode = $(ct.PaddingMode.Zero)))
+        isempty(one) ? x : :(reshape($x, $ord_shape))
+    end
     order == 1:length(order) || (loaded = :(permutedims($loaded, $(Tuple(invperm(order))))))
-    if is_local(v)
+    if local_v
         lanes = Tuple(f.stride != 0 ? f.extent : 1 for ax in v.axes for f in ax)
         filled = Tuple(v.spans[i] ? f.extent : 1 for (i, ax) in enumerate(v.axes) for f in ax)
         loaded = :(reshape($loaded, $lanes))
@@ -204,14 +217,57 @@ Context(g, s; approx::Bool = false) = Context(g, s, Dict{Int, Tuple{Symbol, Vect
 tile(c::Context) = tiles(c.s)
 groups(c::Context) = groups(c.s)
 
-value_spec(c::Context, v::View) = spec(v)
+function value_spec(c::Context, v::View)
+    val = c.g.values[v.value]
+    spec(v; pack = value_packed(val) ? 8 ÷ val.bits : 1)
+end
+
+# Whether a sub-byte packed value's view can be loaded as a UInt8 tile and
+# reinterpreted in registers: whole-byte offset and per-block step, unit-stride
+# fastest factor whose tile and extent are multiples of the pack ratio `r`,
+# and outer strides that are multiples of `r`.
+function packed_view_ok(v::View, tiling, val::ValueView)
+    r = 8 ÷ val.bits
+    v.offset % r == 0 || return false
+    v.dynamic === nothing || v.align % r == 0 || return false
+    local_v = is_local(v)
+    best_stride = typemax(Int)
+    best_extent = 0
+    best_tile = 0
+    strides = Int[]
+    for (i, ax) in enumerate(v.axes)
+        for f in ax
+            f.stride == 0 && continue
+            push!(strides, f.stride)
+            if f.stride < best_stride
+                best_stride = f.stride
+                best_extent = f.extent
+                best_tile = local_v ? f.extent : tiling[i].tile
+            end
+        end
+    end
+    isempty(strides) && return false
+    best_stride == 1 && best_tile % r == 0 && best_extent % r == 0 || return false
+    skipped = false
+    for s in strides
+        if !skipped && s == 1
+            skipped = true
+            continue
+        end
+        s % r == 0 || return false
+    end
+    true
+end
 
 # Tile axes of extent one per tile are bound by the grid (or a loop): one index
 # per block, so a load may depend on them through any formula.
 scalar_groups(c::Context) = Tuple(i for (i, ax) in enumerate(c.s.tiling) if ax.tile == 1)
 function load_view(c::Context, v, index)
     view = view_of(c.g, v, index, groups(c)...; scalar = scalar_groups(c))
-    view === nothing ? local_view(c.g, v, index, c.s.tiling) : view
+    view === nothing && (view = local_view(c.g, v, index, c.s.tiling))
+    view === nothing && return nothing
+    val = c.g.values[v]
+    value_packed(val) && !packed_view_ok(view, c.s.tiling, val) ? nothing : view
 end
 
 # The tile axis of the tiling that domain variable `n` lies on, or nothing.
@@ -271,7 +327,7 @@ Base.@nospecializeinfer function load_tile(k::TileKernel, c::Context, t::Load, @
         x === nothing || return x
     end
     v = load_view(c, t.value, t.index)
-    v === nothing || return load_nd(argument!(k, value_spec(c, v)), v, tile(c), indices, offset_at(k, c, v, indices))
+    v === nothing || return load_nd(argument!(k, value_spec(c, v)), v, tile(c), indices, offset_at(k, c, v, indices); val = c.g.values[t.value])
     shape = spanned_shape(c, t)
     linear = address(c.g.values[t.value], t.index, Domain(c.g.domain))
     flat = argument!(k, flat_spec(c, t.value))
@@ -352,6 +408,7 @@ end
 # kernels read a reversed array so, at addresses counted down lane by lane;
 # Inkling's short convolutions read their taps reversed along the lag they sum.
 elementwise(c::Context, t::Load) =
+    !value_packed(c.g.values[t.value]) &&
     (gathers(t) || wraps(t) || backward(t) && within(c.g, t)) && load_view(c, t.value, t.index) === nothing
 
 # Whether a schedule loads some value backward element by element, which a
@@ -364,8 +421,9 @@ reads_backward_by_element(c::Context) =
 # view. Int32 lanes address the buffer, and the indices are integers it loads
 # in turn.
 function loadable(c::Context, t::Load; index = false)
+    tile_loadable_value(c.g.values[t.value]) || return false
     load_view(c, t.value, t.index) !== nothing && return true
-    (index || elementwise(c, t)) && storage_length(c.g.values[t.value]) < typemax(Int32) || return false
+    (index || elementwise(c, t)) && !value_packed(c.g.values[t.value]) && storage_length(c.g.values[t.value]) < typemax(Int32) || return false
     all(a -> c.g.values[a.value].eltype in (Int32, Int64) && loadable(c, Load(a.value, a.index); index = true),
         reduce(vcat, map(indirect_atoms, t.index)))
 end

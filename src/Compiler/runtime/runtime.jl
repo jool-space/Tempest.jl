@@ -108,6 +108,7 @@ mutable struct Executable
     devices::Vector{Union{Nothing, Int}}
     argument_devices::Vector{Union{Nothing, Int}}
     argument_buckets::Vector{Pair{Union{Nothing, Int}, Vector{Int}}}
+    argument_values::Vector{Int}
     result_devices::Vector{Union{Nothing, Int}}
     # Per device of `devices`, the stream that used the executable last
     # there, nothing before its first use (see `taken!`).
@@ -427,20 +428,29 @@ Base.@nospecializeinfer function planned(prep::Setup, decided, @nospecialize(inp
     on(f, v) = on_device(f, target, device(v))
     argument_devices = Union{Nothing, Int}[haskey(input, k) ? device(input[k]) : devices[1] for k in 1:n]
     argument_buckets = device_buckets(argument_devices)
+    argument_values = Int[get(input, k, 0) for k in 1:n]
     result_devices = Union{Nothing, Int}[device(result_value(k)) for k in eachindex(p.graph.results)]
+    for k in eachindex(p.graph.results)
+        is_packed(p.graph.result_eltype[k], p.graph.result_bits[k]) &&
+            throw(ArgumentError("packed $(p.graph.result_bits[k])-bit $(p.graph.result_eltype[k]) outputs are not supported; bit-packed arrays are read-only"))
+    end
+    for (id, v) in enumerate(values)
+        p.stored[id] && is_packed(v) && !(v.definition isa Union{Input, ConstantArray, Crossed}) &&
+            throw(ArgumentError("packed $(v.bits)-bit $(v.eltype) values are read-only; cannot materialize stored value $id"))
+    end
     if !build
         none(n) = Vector{Any}(nothing, n)
         return Executable(program, p, target, s, Any[], none(length(values)),
             none(n), none(n), none(length(p.graph.results)), nothing,
             Any[], none(length(p.groups)), Any[ds...], Any[considered...], Any[], Copy[], Step[], Touches[], Schedule(target, Step[], Touches[]), nothing,
-            devices, argument_devices, argument_buckets, result_devices, none(length(devices)), Vector{Union{Nothing, Uses}}(nothing, n), none(n),
+            devices, argument_devices, argument_buckets, argument_values, result_devices, none(length(devices)), Vector{Union{Nothing, Uses}}(nothing, n), none(n),
             zeros(UInt, n), zeros(UInt, n), fill(false, n), none(n), 1, false, reached)
     end
     slots = Any[on_device(() -> allocate(target, UInt8, bytes), target, devices[s.devices[k]]) for (k, bytes) in enumerate(s.sizes)]
     referenced = Vector{Any}(nothing, n)
     xs = argument_leaves(program, inputs)
     for j in by_reference, k in leaves(program.input_structure[j])
-        k === nothing || (referenced[k] = xs[k])
+        k === nothing || (referenced[k] = haskey(input, k) ? storage_array(xs[k], values[input[k]]) : storage_leaf(xs[k]))
     end
     # Results in an argument's storage, and folds by key over the contents they
     # start from, take that storage, in the order values are computed: each
@@ -458,15 +468,16 @@ Base.@nospecializeinfer function planned(prep::Setup, decided, @nospecialize(inp
     # it, and the launches read it as a vector.
     arguments = Vector{Any}(nothing, n)
     pointed = Vector{Any}(nothing, n)
-    own(k) = (v = values[input[k]]; on(() -> allocate(target, v.eltype, storage_length(v)), input[k]))
+    own(k) = (v = values[input[k]]; on(() -> allocate_storage(target, v), input[k]))
     for (k, id) in input
         x, v = xs[k], values[id]
+        raw = storage_array(x, v)
         if referenced[k] !== nothing
-            bindable(target, x) && eltype(x) === v.eltype && length(x) == storage_length(v) ||
+            bindable(target, raw) && eltype(x) === v.eltype && length(x) == storage_length(v) ||
                 throw(ArgumentError("input $k is bound by reference, but $(typeof(x)) is not storage on $target"))
-            arguments[k] = pointed[k] = vec(x)
-        elseif point && on(() -> pointable(target, x, address_of(x)), id) && eltype(x) === v.eltype && length(x) == storage_length(v)
-            pointed[k] = x
+            arguments[k] = pointed[k] = vec(raw)
+        elseif point && on(() -> pointable(target, raw, address_of(raw)), id) && eltype(x) === v.eltype && length(x) == storage_length(v)
+            pointed[k] = raw
         else
             arguments[k] = pointed[k] = own(k)
         end
@@ -481,9 +492,9 @@ Base.@nospecializeinfer function planned(prep::Setup, decided, @nospecialize(inp
             buffers[id] = p.graph.devices[id] == 1 ? get(d.buffers, id, nothing) : nothing
             buffers[id] === nothing && (buffers[id] = on(() -> upload(target, vec(collect(def.data))), id))
         elseif s.slots[id] > 0
-            buffers[id] = slot_view(slots[s.slots[id]], v.eltype, storage_length(v))
+            buffers[id] = slot_view(slots[s.slots[id]], v)
         elseif p.stored[id] && !(def isa Input)
-            buffers[id] = on(() -> allocate(target, v.eltype, storage_length(v)), id)
+            buffers[id] = on(() -> allocate_storage(target, v), id)
         end
     end
     # The values over an argument's storage take it, the others their root's.
@@ -496,7 +507,7 @@ Base.@nospecializeinfer function planned(prep::Setup, decided, @nospecialize(inp
     end
     share!(buffers)
     # One buffer per input saved, however many results are it.
-    befores = Dict(v => on(() -> allocate(target, values[v].eltype, storage_length(values[v])), v) for v in unique(Base.values(saved)))
+    befores = Dict(v => on(() -> allocate_storage(target, values[v]), v) for v in unique(Base.values(saved)))
     replaced = Dict(pairs)
     # What its launches share and nothing else uses (see `Resources`), per
     # device, made as the first that needs it is built; the launches hold it.
@@ -559,7 +570,7 @@ Base.@nospecializeinfer function planned(prep::Setup, decided, @nospecialize(inp
     lap!(:executable, clock)
     Executable(program, p, target, s, slots, kept, arguments, referenced, results, outputs_over(program, results),
         launches, Any[b[2] for b in built], Any[b[3] for b in built], Any[considered...], saves, copies, steps, touches, schedule, nothing,
-        devices, argument_devices, argument_buckets, result_devices, Vector{Any}(nothing, length(devices)), used, pointed, at, zeros(UInt, n), fill(false, n), Vector{Any}(nothing, n), 1, true, reached)
+        devices, argument_devices, argument_buckets, argument_values, result_devices, Vector{Any}(nothing, length(devices)), used, pointed, at, zeros(UInt, n), fill(false, n), Vector{Any}(nothing, n), 1, true, reached)
 end
 
 # Group indices `1:length(devs)` by device in order of first appearance.
@@ -639,8 +650,8 @@ function take_shared!(ex::Executable)
     ex
 end
 
-"A value of `n` elements of type `T` in the first bytes of a slot."
-slot_view(slot, T, n) = reinterpret(T, view(slot, 1:(n * sizeof(T))))
+"A value `v` in the first bytes of a slot."
+slot_view(slot, v) = is_packed(v) ? view(slot, 1:storage_bytes(v)) : reinterpret(v.eltype, view(slot, 1:(storage_length(v) * sizeof(v.eltype))))
 
 # The results that replace arguments: pairs of a result's position among the
 # program's results and the argument's among its arguments, leaf by leaf. The
@@ -786,17 +797,27 @@ end
 # one is on another device than the program was prepared with it on.
 Base.@nospecializeinfer function bind_leaves!(ex::Executable, positions, xs, @nospecialize(paths))
     length(positions) == length(xs) || throw(ArgumentError("expected $(length(positions)) inputs, got $(length(xs))"))
-    given = [j for j in eachindex(positions) if positions[j] !== nothing]
-    misplaced = [positions[j] for j in given if !read_on(ex.argument_devices[positions[j]], xs[j])]
-    isempty(misplaced) || refuse_placed(ex, positions, xs, misplaced, paths())
+    values = ex.plan.graph.values
+    raws = Vector{Any}(undef, length(xs))
+    given = Int[]
+    for j in eachindex(positions)
+        k = positions[j]
+        k === nothing && continue
+        id = ex.argument_values[k]
+        raws[j] = id > 0 ? storage_array(xs[j], values[id]) : storage_leaf(xs[j])
+        push!(given, j)
+    end
+    misplaced = [positions[j] for j in given if !read_on(ex.argument_devices[positions[j]], raws[j])]
+    isempty(misplaced) || refuse_placed(ex, positions, raws, misplaced, paths())
     moves = Moves()
     function bind_one(j)
-        k, x = positions[j], xs[j]
+        k, raw = positions[j], raws[j]
         ex.back[k] = nothing
-        x === ex.referenced[k] && return
+        raw === ex.referenced[k] && return
+        ex.argument_values[k] == 0 && return
         own = own!(ex, k)
         point_at!(ex, k, own, moves)
-        upload!(ex.target, own, vec(x))
+        upload!(ex.target, own, vec(raw))
     end
     on_each_device(bind_one, j -> ex.argument_devices[positions[j]], ex.target, given)
     retarget!(ex, moves)
@@ -895,8 +916,11 @@ Base.@nospecializeinfer function bound(ex::Executable, @nospecialize(inputs))
     positions, xs = leaves(p.input_structure), leaves(inputs)
     length(positions) == length(xs) || throw(ArgumentError("expected $(length(positions)) inputs, got $(length(xs))"))
     b = Passed(ex)
+    values = ex.plan.graph.values
     for (k, x) in zip(positions, xs)
-        k === nothing || place!(b, k, x)
+        k === nothing && continue
+        id = ex.argument_values[k]
+        place!(b, k, id > 0 ? storage_array(x, values[id]) : storage_leaf(x))
     end
     isempty(b.elsewhere) || refuse_elsewhere(ex, b, positions, inputs, input_paths)
     located!(b, ex, inputs, input_paths, "the program")
@@ -916,7 +940,7 @@ end
 # `refuse_devices`); else naming each and the device it belongs on.
 function refuse_elsewhere(ex, b::Passed, positions, @nospecialize(inputs), paths)
     refuse_devices(ex.target, inputs, paths)
-    refuse_placed(ex, positions, leaves(inputs), b.elsewhere, paths(inputs))
+    refuse_placed(ex, positions, Any[k === nothing ? nothing : b.arrays[k] for k in positions], b.elsewhere, paths(inputs))
 end
 
 # The addresses of the arrays of `b`, each asked on its argument's device;
@@ -1041,7 +1065,7 @@ read_on(device, @nospecialize(x)) = (d = device_of(x)) === nothing || device ===
 function refuse_devices(target, @nospecialize(inputs), paths)
     plans_across_devices(target) && return
     xs = leaves(inputs)
-    devices = Union{Nothing, Int}[device_of(x) for x in xs]
+    devices = Union{Nothing, Int}[device_of(storage_leaf(x)) for x in xs]
     placed = unique(filter(!isnothing, [device_of(target); devices]))
     length(placed) <= 1 && return
     names = paths(inputs)
@@ -1140,9 +1164,8 @@ end
 function own!(ex::Executable, k)
     b = ex.arguments[k]
     b === nothing || return b
-    values = ex.plan.graph.values
-    v = values[findfirst(v -> v.definition isa Input && v.definition.argument == k, values)]
-    ex.arguments[k] = allocate(ex.target, v.eltype, storage_length(v))
+    v = ex.plan.graph.values[ex.argument_values[k]]
+    ex.arguments[k] = allocate_storage(ex.target, v)
 end
 
 # After a run, what the program wrote into an argument bound to an array
@@ -1441,7 +1464,8 @@ floor_run(::GroupKind, target, p::Plan, g::Group, buffers) = build_floor(target,
 function floor_run(::CrossingKind, target, p::Plan, g::Group, buffers)
     c = only(g.outputs)
     from = crossed_from(p.graph, c)
-    (crossing(target, buffers[c], buffers[from], c => from, crossed_offset(p.graph, c)), CrossingCopy(value_bytes(p.graph.values[c])))
+    offset = buffer_offset(p.graph.values[from], crossed_offset(p.graph, c))
+    (crossing(target, buffers[c], buffers[from], c => from, offset), CrossingCopy(value_bytes(p.graph.values[c])))
 end
 
 "A crossing as the target runs it: a copy of `bytes` between two devices."

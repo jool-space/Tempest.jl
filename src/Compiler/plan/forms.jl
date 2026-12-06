@@ -110,7 +110,7 @@ function numbered_sites!(graph::IndexGraph, applied)
     for (a, (site, _)) in enumerate(applied)
         v = values[site]
         d = v.definition
-        values[site] = Value(OneOf(held + get!(numbers, root(a), length(numbers) + 1), d.law, d.forms), v.dims, v.eltype, v.scalar)
+        values[site] = Value(OneOf(held + get!(numbers, root(a), length(numbers) + 1), d.law, d.forms), v.dims, v.eltype, v.scalar, v.bits)
     end
     shapes = Dict{Int, Tuple{String, Int}}()
     for v in values
@@ -146,23 +146,23 @@ function resolved(graph::IndexGraph, forms)
         d = v.definition
         d isa OneOf || continue
         ids[id] = remap(d.forms[get(forms, d.site, 1)], ids).value
-        values[id] = Value(Unchosen(), v.dims, v.eltype, v.scalar)
+        values[id] = Value(Unchosen(), v.dims, v.eltype, v.scalar, v.bits)
     end
     rerouted(o) = any(r -> ids[r] != r, read_values(o))
     for (id, v) in enumerate(values)
         d = v.definition
         if d isa Carried && (rerouted(d.init) || rerouted(d.from))
-            values[id] = Value(Carried(remap(d.init, ids), remap(d.from, ids), d.axis, d.reverse), v.dims, v.eltype, v.scalar)
+            values[id] = Value(Carried(remap(d.init, ids), remap(d.from, ids), d.axis, d.reverse), v.dims, v.eltype, v.scalar, v.bits)
         elseif !(d isa Carried) && any(rerouted, operands(d))
-            values[id] = Value(remap(d, ids), v.dims, v.eltype, v.scalar)
+            values[id] = Value(remap(d, ids), v.dims, v.eltype, v.scalar, v.bits)
         end
     end
     r = IndexGraph(values, graph.arguments, Operand[remap(o, ids) for o in graph.results], graph.result_dims, graph.result_scalar,
-        graph.result_eltype, graph.rewrites, graph.backward, graph.devices)
+        graph.result_eltype, graph.rewrites, graph.backward, graph.devices, graph.result_bits)
     running = running_values(r)
     for id in eachindex(r.values)
         running[id] || r.values[id].definition isa Union{Input, ConstantArray, Unchosen} ||
-            (r.values[id] = Value(Unchosen(), values[id].dims, values[id].eltype, values[id].scalar))
+            (r.values[id] = Value(Unchosen(), values[id].dims, values[id].eltype, values[id].scalar, values[id].bits))
     end
     r
 end

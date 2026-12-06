@@ -466,17 +466,25 @@ gives its axes and arrays, computes what the group does, term for term. Each
 array has every axis its template names, of extent one where no axis of the
 group stands for it. More than one when axes of the template are used alike.
 """
+# Standard numeric types accepted by a template that does not declare `eltypes`.
+const TEMPLATE_NUMERIC = Union{Base.IEEEFloat, BFloat16, Base.BitSigned, Base.BitUnsigned, Bool, Complex}
+
+function template_accepts(t::Template, ::Type{T}) where {T}
+    t.eltypes === nothing ? (T <: TEMPLATE_NUMERIC) : (T in t.eltypes)
+end
+
 function match_template(t::Template, k, target, g::GroupView)
     rewrites = rewrite_policy(target)
     probe = probe_extents(t)
     # Told apart from the template traced in Float32 before it is traced at
-    # the group's types, which are numbers.
+    # the group's types, which must be dense and accepted by the template.
     shape = probe_group(t, rewrites)
     shape === nothing || alike(shape.group, g) || return Binding[]
     ms = members(g)
-    reads = unique(l.value for t in group_terms(g) for l in loads(t) if !(l.value in ms))
+    reads = unique(l.value for term in group_terms(g) for l in loads(term) if !(l.value in ms))
+    all(v -> !is_packed(g.values[v]), reads) || return Binding[]
     types = unique(g.values[v].eltype for v in reads)
-    !isempty(types) && all(T -> T <: Number, types) || return Binding[]
+    !isempty(types) && all(T -> template_accepts(t, T), types) || return Binding[]
     for ts in Iterators.product(ntuple(_ -> types, length(t.inputs))...)
         found = Binding[]
         for b in unify_group(t, k, cached_template_group(t, rewrites, ts, probe), g, false)
@@ -731,7 +739,7 @@ function factor!(found, graph, stored, o)
     o isa Read || return false
     stored[o.value] && return true
     graph.values[o.value].definition isa Pointwise || return false
-    push!(found, chain[argmin([sizeof(graph.values[v].eltype) for v in chain])])
+    push!(found, chain[argmin([graph.values[v].bits for v in chain])])
     true
 end
 

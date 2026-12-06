@@ -18,8 +18,11 @@
 element_type(::Type{Traced{T}}) where {T} = T
 element_type(T) = T
 
-Base.similar(@nospecialize(x::TracedArray), ::Type{T}, dims::Dims) where {T <: Number} =
-    TracedArray(x.tape, record!(x.tape, Constant(zero(element_type(T))), (), dims, element_type(T)))
+function Base.similar(@nospecialize(x::TracedArray), ::Type{T}, dims::Dims) where {T}
+    E = element_type(T)
+    E <: Number || throw(ArgumentError("cannot allocate a traced array of non-numeric element type $E; bit-packed outputs are not supported"))
+    TracedArray(x.tape, record!(x.tape, Constant(zero(E)), (), dims, E))
+end
 
 Base.fill(@nospecialize(v::Traced), dims::Dims) = TracedArray(v.tape, filled(v.tape, v.id, dims))
 Base.fill(@nospecialize(v::Traced), dims::Tuple{}) = TracedArray(v.tape, filled(v.tape, v.id, dims))
@@ -367,7 +370,7 @@ function mask_updates(nodes::Vector{Node}, backward::BitSet, lo::Int, required)
         new_v = replay_layout(val_at_if, chain, ifn.eltype, in_back)
         mapped_indices = map(i -> at[i], u.indices)
         if always_write
-            at[id] = emit!(Node(Update(n.op.indices, false), (at[u.contents], new_v, mapped_indices...), n.dims, n.eltype, n.scalar), in_back)
+            at[id] = emit!(Node(Update(n.op.indices, false), (at[u.contents], new_v, mapped_indices...), n.dims, n.eltype, n.scalar, n.bits), in_back)
         else
             c = at[cond_id]
             cn = out[c]
@@ -378,7 +381,7 @@ function mask_updates(nodes::Vector{Node}, backward::BitSet, lo::Int, required)
             guard_at_if = (cn.dims != ifn.dims || cn.scalar != ifn.scalar) ?
                 emit!(Node(Map(identity), (c,), ifn.dims, Bool, ifn.scalar), in_back) : c
             new_guard = replay_layout(guard_at_if, chain, Bool, in_back)
-            at[id] = emit!(Node(Update(n.op.indices, true), (at[u.contents], new_v, mapped_indices..., new_guard), n.dims, n.eltype, n.scalar), in_back)
+            at[id] = emit!(Node(Update(n.op.indices, true), (at[u.contents], new_v, mapped_indices..., new_guard), n.dims, n.eltype, n.scalar, n.bits), in_back)
         end
     end
     (out, out_back, at)
@@ -391,7 +394,7 @@ function mask_updates!(tape::Tape, lo::Int, required)
     place[1:(lo - 1)] .= 1:(lo - 1)
     for id in lo:length(masked_nodes)
         n = masked_nodes[id]
-        push!(tape.nodes, Node(n.op, map(x -> place[x], n.inputs), n.dims, n.eltype, n.scalar))
+        push!(tape.nodes, Node(n.op, map(x -> place[x], n.inputs), n.dims, n.eltype, n.scalar, n.bits))
         place[id] = length(tape.nodes)
         id in masked_backward && push!(tape.backward, place[id])
     end

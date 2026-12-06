@@ -53,6 +53,14 @@ layout(s) = (s.size, s.strides, s.offset)
     # Over eight rows the divisor is a product by an eighth, as Tempest writes
     # a quotient whose reciprocal is exact.
     @test only(bound(mean, x -> sum(x; dims = 1) ./ 8, data(8, 4))).extents == (r = 8, c = 4)
+    # A template's `eltypes` gates tracing before `template_group` runs; a
+    # genuine MethodError inside a template body must stay an error.
+    f32_product = C.Template(product; inputs = (A = (:m, :k, :b), B = (:k, :n, :b)), outputs = (:C,), eltypes = (Float32,))
+    @test all(isnothing, bound(f32_product, (a, b) -> a * b, a, b))
+    @test only(bound(f32_product, (a, b) -> a * b, single(a), single(b))).extents == (m = 6, k = 4, b = 1, n = 5)
+    only_strings(::String, ::String) = ""
+    broken = C.Template(only_strings; inputs = (A = (:m, :k, :b), B = (:k, :n, :b)), outputs = (:C,))
+    @test_throws MethodError bound(broken, (a, b) -> a * b, a, b)
 end
 
 # Attention as a library would compute it, the scores in Float32 and the

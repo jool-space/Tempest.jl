@@ -24,9 +24,10 @@ product(A, B) = contract(A, B, (1, 3, 4), (3, 2, 4), (1, 2, 4))
 widened(A, B) = product(Float32.(A), Float32.(B))
 accumulated(A, B, D) = D .+ product(A, B)
 
-const PRODUCTS = (Template(product; inputs = (A = (:m, :k, :b), B = (:k, :n, :b)), outputs = (:C,)),
-    Template(widened; inputs = (A = (:m, :k, :b), B = (:k, :n, :b)), outputs = (:C,)),
-    Template(accumulated; inputs = (A = (:m, :k, :b), B = (:k, :n, :b), D = (:m, :n, :b)), outputs = (:C,)))
+const PRODUCT_TYPES = (Float16, BFloat16, Float32, Float64)
+const PRODUCTS = (Template(product; inputs = (A = (:m, :k, :b), B = (:k, :n, :b)), outputs = (:C,), eltypes = PRODUCT_TYPES),
+    Template(widened; inputs = (A = (:m, :k, :b), B = (:k, :n, :b)), outputs = (:C,), eltypes = (Float16, BFloat16)),
+    Template(accumulated; inputs = (A = (:m, :k, :b), B = (:k, :n, :b), D = (:m, :n, :b)), outputs = (:C,), eltypes = PRODUCT_TYPES))
 
 # The templates by number.
 const WIDENED, ACCUMULATED = 2, 3

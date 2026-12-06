@@ -81,8 +81,13 @@ atom_expr(a::Mod, c) = :(mod($(affine_expr(a.e, c)), $(a.d)))
 atom_expr(a::Indirect, c) =
     :(Int(@inbounds $(buffer(c, a.value))[$(affine_expr(address(c.graph.values[a.value], a.index, c.domain), c)) + 1]))
 
-term_expr(t::Load, names, c) =
-    :(@inbounds $(buffer(c, t.value))[$(affine_expr(address(c.graph.values[t.value], t.index, c.domain), c)) + 1])
+function term_expr(t::Load, names, c)
+    val = c.graph.values[t.value]
+    idx = affine_expr(address(val, t.index, c.domain), c)
+    buf = buffer(c, t.value)
+    is_packed(val) || return :(@inbounds $buf[$idx + 1])
+    :($unpack_element($(val.eltype), $buf, $idx, $(Val(val.bits))))
+end
 term_expr(t::Lit, names, c) = t.value
 term_expr(t::Ix{T}, names, c) where {T} = :($T($(affine_expr(t.expr, c))))
 term_expr(t::Stat, names, c) = stat_name(c, t.value)

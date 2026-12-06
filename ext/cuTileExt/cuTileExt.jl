@@ -473,6 +473,24 @@ end
 
 const TILE_TYPES = Union{Float32, Float16, BFloat16, Bool, Int32, Int64}
 
+# A floating-point type narrower than cuTile's compute types (e.g. Float8_* or
+# Float4_*): loadable from memory (byte-wide directly, sub-byte through a
+# UInt8 tile reinterpreted when its value is packed at `ct.bitwidth(T)` bits
+# and `8 % bits == 0`) and converted to a compute type where the target lowers
+# the cast.
+narrow_float(T) = T <: AbstractFloat && !(T <: TILE_TYPES) && sizeof(T) == 1
+value_packed(v::ValueView) = v.bits < 8 * sizeof(v.eltype)
+value_elem_bytes(v::ValueView) = v.bits / 8
+function tile_loadable_value(v::ValueView)
+    if v.eltype <: TILE_TYPES
+        return !value_packed(v)
+    elseif narrow_float(v.eltype)
+        b = ct.bitwidth(v.eltype)
+        return v.bits == b && (b == 8 || (b < 8 && 8 % b == 0))
+    end
+    false
+end
+
 # Tile types, and tuples of them: a fold's element of several components.
 tile_type(T) = T <: TILE_TYPES || T <: Tuple && all(tile_type, fieldtypes(T))
 
@@ -515,7 +533,7 @@ function expressible(g::GroupView)
             t isa Ix && !positional(t) && return false
             t isa Apply && !tile_type(t.eltype) && return false
             t isa Lit && t.value isa Float64 && return false
-            t isa Load && !(g.values[t.value].eltype <: TILE_TYPES) && return false
+            t isa Load && !tile_loadable_value(g.values[t.value]) && return false
             t isa Apply && push!(applies, t)
         end
     end
@@ -682,12 +700,12 @@ function step_loads(c)
         v = load_view(c, t.value, t.index)
         if v === nothing && gathers(t)
             lanes = prod(spanned_shape(c, t); init = 1)
-            push!(found, (t, gathered_run_bytes(c, t) => Float64(lanes * sizeof(c.g.values[t.value].eltype))))
+            push!(found, (t, gathered_run_bytes(c, t) => Float64(lanes * value_elem_bytes(c.g.values[t.value]))))
             continue
         end
         lanes = v === nothing ? 0 :
             prod(i -> prod(f -> f.stride != 0 ? factor_lanes(v, c, i, f) : 1, v.axes[i]; init = 1), eachindex(v.axes); init = 1)
-        push!(found, (t, run_bytes(c, t, v) => Float64(lanes * sizeof(c.g.values[t.value].eltype))))
+        push!(found, (t, run_bytes(c, t, v) => Float64(lanes * value_elem_bytes(c.g.values[t.value]))))
     end
     found
 end
@@ -725,7 +743,7 @@ function run_bytes(c, t::Load, v)
             matched && break
         end
     end
-    Float64(run * sizeof(c.g.values[t.value].eltype))
+    Float64(run * value_elem_bytes(c.g.values[t.value]))
 end
 
 # The bytes a load that gathers reads at a time, contiguous: lane by lane,
@@ -739,7 +757,7 @@ function gathered_run_bytes(c, t::Load)
     e = address(c.g.values[t.value], t.index, Domain(c.g.domain))
     unit = findfirst(ax -> coefficient(e, first(ax.axes)) == 1, c.s.tiling)
     lanes = unit === nothing ? 1 : min(c.s.tiling[unit].tile, c.g.domain[first(c.s.tiling[unit].axes)])
-    Float64(lanes * sizeof(c.g.values[t.value].eltype))
+    Float64(lanes * value_elem_bytes(c.g.values[t.value]))
 end
 
 # Pre-build filter for what a block holds of a streamed sweep's step loads:
@@ -1184,7 +1202,7 @@ end
 # gather, each block reads its key apart from the others that do.
 function reads_apart(ts, val, domain)
     any(gathers, ts) || return 1.0
-    run = sector_elements(val.eltype)
+    run = sector_elements(val.bits)
     reached = reached_elements(ts, val.dims, domain; run)
     iszero(reached) ? 1.0 : reached_elements(ts, val.dims, domain; run, shared = false) / reached
 end
@@ -1352,7 +1370,7 @@ function estimated(::cuTileGenerator, claim::Claim, target, g::GroupView)
     # The whole value each time, a stencil's step was priced at 66.6 μs for
     # the 6.1 it took.
     domain = Domain(g.domain)
-    reached_at(t) = reached_elements((t,), g.values[t.value].dims, domain; run = sector_elements(g.values[t.value].eltype))
+    reached_at(t) = reached_elements((t,), g.values[t.value].dims, domain; run = sector_elements(g.values[t.value].bits))
     function rereads(v)
         local n = prod(g.values[v].dims; init = 1)
         again = 0.0
@@ -1361,7 +1379,7 @@ function estimated(::cuTileGenerator, claim::Claim, target, g::GroupView)
         end
         min(again, times_read(v) - 1)
     end
-    element(a) = a.buffer isa Int ? g.values[a.buffer].eltype : workspaces[a.buffer].eltype
+    elem_bytes(a) = a.buffer isa Int ? value_elem_bytes(g.values[a.buffer]) : Float64(sizeof(workspaces[a.buffer].eltype))
     streaming, swept, inner = applied(c, roots)
     steps, stepped, refold_steps = sweep_steps(c, roots)
     # What a block loads at each step: the loads along the sweep.
@@ -1377,7 +1395,7 @@ function estimated(::cuTileGenerator, claim::Claim, target, g::GroupView)
     # which it reads.
     function reach_of(v)
         ts = [l for (_, l) in loads_of(v)]
-        isempty(ts) ? typemax(Int) : reached_elements(ts, g.values[v].dims, domain; run = sector_elements(g.values[v].eltype))
+        isempty(ts) ? typemax(Int) : reached_elements(ts, g.values[v].dims, domain; run = sector_elements(g.values[v].bits))
     end
     # Through a gather, each block reads its key's elements apart from the
     # others that do: Inkling's experts at 64 tokens, each (token, expert)
@@ -1398,9 +1416,9 @@ function estimated(::cuTileGenerator, claim::Claim, target, g::GroupView)
     keyed_apart(t) = per_block === nothing || keyed_along(t, per_block, length(g.domain))
     apart(v) = reads_apart([l for (_, l) in loads_of(v) if keyed_apart(l)], g.values[v], domain)
     elements(k, a) = k.name != INITIAL_STATES && a.buffer isa Int && a.buffer in keyed ? combined(a.buffer) :
-        a.buffer isa Int ? min(reachable(a, sector_elements(element(a))), reach_of(a.buffer)) : reachable(a)
+        a.buffer isa Int ? min(reachable(a, sector_elements(g.values[a.buffer].bits)), reach_of(a.buffer)) : reachable(a)
     map(enumerate(kernels)) do (i, kernel)
-        moved(a) = elements(kernel, a) * sizeof(element(a)) * (i == main && a.buffer isa Int ? share(a.buffer) : 1.0)
+        moved(a) = elements(kernel, a) * elem_bytes(a) * (i == main && a.buffer isa Int ? share(a.buffer) : 1.0)
         visited(a) = moved(a) * apart(a.buffer)
         blocks = prod(kernel.grid; init = 1)
         stored = [a for a in kernel.args if a.buffer isa Int]

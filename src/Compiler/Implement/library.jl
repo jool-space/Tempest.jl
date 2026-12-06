@@ -33,11 +33,12 @@ struct Template
     f::Any
     inputs::NamedTuple
     outputs::Tuple{Vararg{Symbol}}
-    function Template(f; inputs::NamedTuple, outputs)
+    eltypes::Union{Nothing, Tuple{Vararg{DataType}}}
+    function Template(f; inputs::NamedTuple, outputs, eltypes = nothing)
         all(a -> a isa Tuple{Vararg{Symbol}} && allunique(a), values(inputs)) ||
             throw(ArgumentError("each input names its axes, each once"))
         isempty(intersect(keys(inputs), outputs)) || throw(ArgumentError("an input and an output share a name"))
-        new(f, inputs, Tuple(outputs))
+        new(f, inputs, Tuple(outputs), eltypes === nothing ? nothing : Tuple(eltypes))
     end
 end
 
