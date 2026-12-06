@@ -24,13 +24,13 @@ Tempest = {path = ".."}
 
 [compat]
 BFloat16s = "0.6"
-BitPacking = "0.3.1"
+BitPacking = "0.4"
 CUDACore = "6.6"
 ChainRulesCore = "1"
 Einops = "0.3.1"
 LMDB = "3"
 LinearAlgebra = "1"
-Microfloats = "0.2.8"
+Microfloats = "0.2.10"
 NNlib = "0.9"
 ParallelTestRunner = "2.9"
 Random = "1"

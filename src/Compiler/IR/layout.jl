@@ -15,6 +15,15 @@ Bits per element of input array `x` in its backing buffer (default:
 to return its element bit width (e.g. `1` for `NarrowArray{Bool}`, `4` for
 `NarrowArray{Float4_E2M1FN}`, `6` for `NarrowArray{Float6_E2M3FN}`). Dense
 arrays of the same element type keep the default `8 * sizeof(eltype(x))`.
+
+A packed array (`storage_bits(x) < 8 * sizeof(eltype(x))`) is assumed to pack
+elements LSB-first along dimension 1 in contiguous chunks of
+`L = 8 ÷ gcd(bits, 8)` elements occupying `(L * bits) ÷ 8` bytes, with
+dimension 1 divisible by `L`. Under this layout, selections that keep
+dimension 1 whole (`Colon` on axis 1) and `reshape`s whose first dimension is a
+multiple of `L` stay packed, a `reshape` whose first dimension splits chunks
+throws `ArgumentError`, and other layouts (`permutedims`, slicing along
+dimension 1, `copy`) unpack to dense storage.
 """
 storage_bits(x::AbstractArray) = 8 * sizeof(eltype(x))
 storage_bits(x) = 8 * sizeof(typeof(x))

@@ -14,7 +14,7 @@
 # `write!`). Views, reshapes and transposes share the memory of the array they
 # are made from.
 
-public logsumexp, TracedArray, Traced, contract, record_map
+public logsumexp, TracedArray, Traced, TracedStyle, contract, record_map
 
 """
 How a traced array shares the memory of `parent`: it is `op`, a selection, a
@@ -161,6 +161,10 @@ end
 # Query the array package's own broadcast on zero-length prototypes of the
 # packed operands (zero elements executed) to determine whether the eager
 # broadcast returns a packed array, and if so return its prototype.
+# Uses a stand-in function `YieldEltype{R}()` over the packed operands alone,
+# which assumes the package's packing rule depends only on the result element
+# type `R` and its own packed operands, not on the broadcast function or the
+# non-packed operands.
 function broadcast_result_prototype(@nospecialize(bc::Broadcast.Broadcasted), tape::Tape, ::Type{R}) where {R}
     protos = Any[]
     collect_broadcast_prototypes!(protos, bc, tape)
@@ -592,10 +596,8 @@ number(y::Traced) = node(y).scalar ? y : Traced(y.tape, record!(y.tape, Reshape(
 # Julia array, keeps a result of no dimensions an array by writing it into one
 # (`broadcast_preserving_zero_d`).
 function Base.similar(@nospecialize(bc::Broadcast.Broadcasted{<:Union{TracedStyle, TracedNumberStyle}}), ::Type{T}, dims) where {T}
-    E = element_type(T)
-    E <: Number || throw(ArgumentError("cannot allocate a traced array of non-numeric element type $E; bit-packed outputs are not supported"))
     tape = tape_of(bc)
-    TracedArray(tape, record!(tape, Constant(zero(E)), (), map(length, dims), E))
+    TracedArray(tape, record!(tape, Constant(zero(element_type(T))), (), map(length, dims), element_type(T)))
 end
 
 # Node `id` as an array of shape `dims`: a result smaller than a broadcast, or
@@ -1139,14 +1141,8 @@ function Base.reshape(@nospecialize(x::TracedArray), dims::Tuple{Vararg{Int}})
     prod(dims) == length(x) || throw(DimensionMismatch("cannot reshape $(size(x)) to $dims"))
     dims == size(x) && return x
     laid(x, Reshape) && return reshape(x.layout.parent, dims)
-    n = node(x)
-    if is_packed(n) || n.prototype !== nothing
-        b = n.prototype === nothing ? n.bits : storage_bits(n.prototype)
-        L = pack_count(b)
-        !isempty(dims) && first(dims) % L == 0 ||
-            throw(ArgumentError("the first dimension of a packed $b-bit $(n.eltype) array with chunk length $L must be divisible by $L, got $(isempty(dims) ? 0 : first(dims)); reshape(copy(x), dims) reshapes the unpacked values"))
-    end
-    layout(x, Reshape(), (), dims; bits = n.bits, prototype = n.prototype)
+    bits, prototype = layout_packing(node(x), Reshape, dims)
+    layout(x, Reshape(), (), dims; bits, prototype)
 end
 
 # Whether `x` is a layout of kind `L` of another array.
@@ -1267,24 +1263,21 @@ end
 # With `scalar`, as `getindex`, a selection copies the elements, and one
 # element is a number; otherwise it is a view that shares their memory.
 function select(@nospecialize(x::TracedArray), I; scalar)
-    colon_first = !isempty(I) && first(I) isa Colon
     n = node(x)
-    keep_packed = (is_packed(n) || n.prototype !== nothing) && colon_first
-    prototype = keep_packed ? n.prototype : nothing
     x, indices = selection(x, I)
     for (k, i) in enumerate(indices)
         i isa TracedArray || all(j -> 1 <= j <= size(x, k), i) || throw(BoundsError(x, I))
     end
     dims = Tuple(n for i in indices if !(i isa Integer) for n in size(i))
+    bits, prototype = layout_packing(n, Select, I, dims)
+    keep_packed = is_packed(eltype(x), bits) || prototype !== nothing
     full = length(indices) == ndims(x) &&
         all(k -> indices[k] isa AbstractRange && indices[k] == 1:size(x, k), 1:ndims(x))
     full && !(scalar && isempty(dims)) && return (scalar && !keep_packed) ? copy(x) : x
     indices, inputs = index_inputs(x.tape, indices)
-    bits = keep_packed ? n.bits : 8 * sizeof(eltype(x))
     scalar || return layout(x, Select(indices), inputs, dims; bits, prototype)
     scalar = isempty(dims)
-    id = record!(x.tape, Select(indices), (x.id, inputs...), dims, eltype(x);
-        scalar, bits = scalar ? 8 * sizeof(eltype(x)) : bits, prototype = scalar ? nothing : prototype)
+    id = record!(x.tape, Select(indices), (x.id, inputs...), dims, eltype(x); scalar, bits, prototype)
     scalar ? Traced(x.tape, id) : TracedArray(x.tape, id)
 end
 

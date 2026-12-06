@@ -155,6 +155,32 @@ struct Node
         new(op, inputs, dims, eltype, scalar, bits, prototype)
 end
 
+# Effective packed bit width of node `n` (either stored packed or eagerly
+# packed), or `nothing` when dense.
+function packed_bits(n::Node)
+    is_packed(n) && return n.bits
+    n.prototype === nothing ? nothing : storage_bits(n.prototype)
+end
+
+# Which layouts of a packed node stay packed (matching the `storage_bits`
+# protocol): a `Select` stays packed iff axis 1 is `Colon` and the result is
+# non-scalar; a `Reshape` stays packed iff the new first dimension is a
+# multiple of the chunk length `pack_count(b)`, throwing `ArgumentError` when
+# it would split chunks.
+function layout_packing(n::Node, ::Type{Select}, I, dims)
+    packed_bits(n) === nothing && return (8 * sizeof(n.eltype), nothing)
+    !isempty(I) && first(I) isa Colon && !isempty(dims) ? (n.bits, n.prototype) : (8 * sizeof(n.eltype), nothing)
+end
+
+function layout_packing(n::Node, ::Type{Reshape}, dims)
+    b = packed_bits(n)
+    b === nothing && return (8 * sizeof(n.eltype), nothing)
+    L = pack_count(b)
+    !isempty(dims) && first(dims) % L == 0 ||
+        throw(ArgumentError("the first dimension of a packed $b-bit $(n.eltype) array with chunk length $L must be divisible by $L, got $(isempty(dims) ? 0 : first(dims)); reshape(copy(x), dims) reshapes the unpacked values"))
+    (n.bits, n.prototype)
+end
+
 mutable struct Tape
     nodes::Vector{Node}
     # The nodes a reverse pass appended: the backward of the program.

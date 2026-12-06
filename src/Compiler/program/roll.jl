@@ -524,9 +524,10 @@ function rolled_window(nodes::Vector{Node}, backward, window, required)
             if whole
                 push!(scanned, x)
             else
-                keep_p = !isempty(indices) && first(indices) isa Colon && (is_packed(nodes[x]) || nodes[x].prototype !== nothing)
-                push!(hoist, Node(Select(indices), (x,), (n.dims[1:(axis - 1)]..., periods, n.dims[axis:end]...), n.eltype, false,
-                    keep_p ? nodes[x].bits : 8 * sizeof(n.eltype), keep_p ? nodes[x].prototype : nothing))
+                hdims = (n.dims[1:(axis - 1)]..., periods, n.dims[axis:end]...)
+                hoist_I = j != 1 && packed_bits(n) !== nothing ? (Colon(), Base.tail(indices)...) : indices
+                hb, hp = layout_packing(nodes[x], Select, hoist_I, hdims)
+                push!(hoist, Node(Select(indices), (x,), hdims, n.eltype, false, hb, hp))
                 push!(scanned, w0 + length(hoist) - 1)
             end
         else
@@ -535,11 +536,13 @@ function rolled_window(nodes::Vector{Node}, backward, window, required)
             L = length(i)
             low = d > 0 ? first(i) : first(i) + (periods - 1) * d
             indices = Base.setindex(selection, low:(low + periods * L - 1), j)
-            keep_p = !isempty(indices) && first(indices) isa Colon && (is_packed(nodes[x]) || nodes[x].prototype !== nothing)
-            hb = keep_p ? nodes[x].bits : 8 * sizeof(n.eltype)
-            hp = keep_p ? nodes[x].prototype : nothing
-            push!(hoist, Node(Select(indices), (x,), Base.setindex(n.dims, periods * L, axis), n.eltype, false, hb, hp))
-            push!(hoist, Node(Reshape(), (w0 + length(hoist) - 1,), (n.dims[1:axis]..., periods, n.dims[(axis + 1):end]...), n.eltype, false, hb, hp))
+            hdims = Base.setindex(n.dims, periods * L, axis)
+            hoist_I = j != 1 && packed_bits(n) !== nothing ? (Colon(), Base.tail(indices)...) : indices
+            hb, hp = layout_packing(nodes[x], Select, hoist_I, hdims)
+            push!(hoist, Node(Select(indices), (x,), hdims, n.eltype, false, hb, hp))
+            rdims = (n.dims[1:axis]..., periods, n.dims[(axis + 1):end]...)
+            rb, rp = layout_packing(hoist[end], Reshape, rdims)
+            push!(hoist, Node(Reshape(), (w0 + length(hoist) - 1,), rdims, n.eltype, false, rb, rp))
             push!(sliced, axis + 1)
             push!(scanned, w0 + length(hoist) - 1)
         end

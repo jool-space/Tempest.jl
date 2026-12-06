@@ -18,11 +18,8 @@
 element_type(::Type{Traced{T}}) where {T} = T
 element_type(T) = T
 
-function Base.similar(@nospecialize(x::TracedArray), ::Type{T}, dims::Dims) where {T}
-    E = element_type(T)
-    E <: Number || throw(ArgumentError("cannot allocate a traced array of non-numeric element type $E; bit-packed outputs are not supported"))
-    TracedArray(x.tape, record!(x.tape, Constant(zero(E)), (), dims, E))
-end
+Base.similar(@nospecialize(x::TracedArray), ::Type{T}, dims::Dims) where {T <: Number} =
+    TracedArray(x.tape, record!(x.tape, Constant(zero(element_type(T))), (), dims, element_type(T)))
 
 Base.fill(@nospecialize(v::Traced), dims::Dims) = TracedArray(v.tape, filled(v.tape, v.id, dims))
 Base.fill(@nospecialize(v::Traced), dims::Tuple{}) = TracedArray(v.tape, filled(v.tape, v.id, dims))
