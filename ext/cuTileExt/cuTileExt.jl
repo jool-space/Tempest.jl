@@ -381,15 +381,15 @@ end
 # 4. Substitute `Var(G + i) = Σ r_{q-1} l_{i,q}` once via `IR.substitute` and
 #    verify no `Div`/`Mod` remains on any lane variable.
 function local_view(g::GroupView, v, index, tiling)
-    all(ax -> ax.extent % ax.tile == 0, tiling) || return nothing
     # Nor one that would read past the value's extent (see `view_limits`).
     limits = view_limits(g, v, index, [ax.axes for ax in tiling])
     limits !== nothing && all(==(0), limits) || return nothing
     e0 = address(g.values[v], index, Domain(g.domain))
     isempty(indirect_values(e0)) || return nothing
+    all(ax -> ax.extent % ax.tile == 0 || !any(k -> mentions(e0, k), ax.axes), tiling) || return nothing
 
     G = length(tiling)
-    block_extents = Int[ax.extent ÷ ax.tile for ax in tiling]
+    block_extents = Int[cld(ax.extent, ax.tile) for ax in tiling]
     d0 = Domain(Tuple([block_extents; Int[ax.tile for ax in tiling]]))
     positions = map(enumerate(tiling)) do (i, ax)
         Affine(0, (Var(i) => ax.tile, Var(G + i) => 1))
