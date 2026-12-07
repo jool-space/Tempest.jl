@@ -34,15 +34,36 @@ const POSITIONAL = [
     end
 end
 
+function swizzled_weight_product(W, S, X, B)
+    unsw = reshape(permutedims(S, (1, 4, 3, 2, 5)), 4 * size(S, 4), 128 * size(S, 5))[1:(size(W, 1) ÷ B), 1:size(W, 2)]
+    scales = reshape(reshape(unsw, 1, size(W, 1) ÷ B, size(W, 2)) .* ones(Float32, B, 1, 1), size(W, 1), size(W, 2))
+    transpose(W .* scales) * X
+end
+
+function swizzled_moe_product(W, S, X, expert, B)
+    K, M, E = size(W)
+    unsw = reshape(permutedims(S, (1, 4, 3, 2, 5, 6)), 4 * size(S, 4), 128 * size(S, 5), E)[1:(K ÷ B), 1:M, :]
+    scales = reshape(reshape(unsw, 1, K ÷ B, M, E) .* ones(Float32, B, 1, 1, 1), K, M, E)
+    We = (W .* scales)[:, :, expert]
+    C.contract(We, X, (1, 2, 4), (1, 3, 4), (2, 3, 4))
+end
+
 # Reads through the remainder and quotient of a position by a divisor of its
 # tile load a tile at a time, at an offset per block, and gather nothing: a
-# sequence's chunks as a batch, chunks back into a sequence, and slices
-# concatenated, read as the array they were taken from.
+# sequence's chunks as a batch, chunks back into a sequence, slices
+# concatenated, and 5-D swizzled block scales with an unmentioned ragged axis
+# (`N = 70`), a multi-divisor chain (`B = 16`), or per-block expert indirection.
 const CHUNKED = [
     ("chunks as a batch", x -> sum(abs2, reshape(permutedims(reshape(x, 8, 64, 16, 4), (1, 2, 4, 3)), 8, 64, 64) .* 2),
      (data(8, 1024, 4),)),
     ("chunks into a sequence", x -> reshape(permutedims(reshape(x .* 2, 64, 16, 32), (1, 3, 2)), 64 * 32, 16), (data(64, 16, 32),)),
     ("slices concatenated", x -> vcat([x[:, :, t] for t in 1:16]...) .+ 1, (data(64, 256, 16),)),
+    ("swizzled scales with unmentioned ragged axis", (W, S, X) -> swizzled_weight_product(W, S, X, 32),
+     (data(128, 128; scale = 0.1), data(4, 4, 32, 1, 1; scale = 0.5), data(128, 70; scale = 0.1))),
+    ("swizzled scales with multi-divisor chain", (W, S, X) -> swizzled_weight_product(W, S, X, 16),
+     (data(512, 256; scale = 0.1), data(4, 4, 32, 8, 2; scale = 0.5), data(512, 1; scale = 0.1))),
+    ("swizzled scales with per-block expert index", (W, S, X, e) -> swizzled_moe_product(W, S, X, e, 32),
+     (data(128, 128, 4; scale = 0.1), data(4, 4, 32, 1, 1, 4; scale = 0.5), data(128, 16, 6; scale = 0.1), Int32.(mod1.(1:6, 4)))),
 ]
 
 @testset "reads of chunks on cuTile" begin
