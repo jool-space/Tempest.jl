@@ -1808,9 +1808,9 @@ function traced_on(tape, @nospecialize(f), @nospecialize(args...))
         push!(inputs, TracedArray(tape, id))
         last(inputs)
     end
-    traced = rebuild(stand_in, args)
+    traced = rebuild_inputs(stand_in, args)
     position = Dict(id => k for (k, id) in enumerate(arguments))
-    input_structure = structure_of(t -> t isa Union{Traced, TracedArray} ? position[t.id] : nothing, traced)
+    input_structure = input_structure_of(t -> t isa Union{Traced, TracedArray} ? position[t.id] : nothing, traced)
     # A draw from a generator is made as `f` runs, so the program holds the
     # numbers drawn as constants. Only the global generator's are seen: its
     # state moves.

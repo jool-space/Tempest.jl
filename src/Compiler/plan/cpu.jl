@@ -216,7 +216,7 @@ Run a plan on the CPU.
 """
 function execute(p::Plan, inputs...)
     graph = p.graph
-    arguments = filter(is_input, leaves(inputs))
+    arguments = filter(is_input, input_leaves(inputs))
     buffers = Vector{Any}(undef, length(graph.values))
     for (id, v) in enumerate(graph.values)
         d = v.definition

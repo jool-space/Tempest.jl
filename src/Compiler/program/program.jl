@@ -492,10 +492,47 @@ tangent_of(@nospecialize(x), parts) = parts
 tangent_of(@nospecialize(x::Vector), elements) = construct(Vector{Any}, elements)
 tangent_of(@nospecialize(x::Parts{<:Vector}), elements) = Parts{Vector{Any}}(elements)
 
+# Argument walks: as `leaves`, `structure_of` and `rebuild`, opening composite
+# array arguments by field at the leaf step via `argument_fields`. Walks of
+# in-trace values (`leaves`, `structure_of`, `rebuild`) never open them.
+fields_of(x) = NamedTuple{fieldnames(typeof(x))}(ntuple(k -> getfield(x, k), fieldcount(typeof(x))))
+argument_fields(@nospecialize(x)) = nothing
+
+Base.@nospecializeinfer input_leaves(@nospecialize(x)) = input_leaves!(Any[], x)
+Base.@nospecializeinfer function input_leaves!(out, @nospecialize(x::Union{Tuple, NamedTuple}))
+    for k in 1:nfields(x)
+        input_leaves!(out, getfield(x, k))
+    end
+    out
+end
+Base.@nospecializeinfer input_leaves!(out, @nospecialize(x::Parts)) = input_leaves!(out, x.parts)
+Base.@nospecializeinfer function input_leaves!(out, @nospecialize(x))
+    if nested(x)
+        input_leaves!(out, parts(x))
+    else
+        fs = argument_fields(x)
+        fs === nothing ? push!(out, x) : input_leaves!(out, fs)
+    end
+end
+
+function input_structure_of(f, @nospecialize(x))
+    structure_of(x) do @nospecialize(y)
+        fs = argument_fields(y)
+        fs === nothing ? f(y) : Parts{typeof(y)}(input_structure_of(f, fs))
+    end
+end
+
+function rebuild_inputs(f, @nospecialize(x))
+    rebuild(x) do @nospecialize(y)
+        fs = argument_fields(y)
+        fs === nothing ? f(y) : construct(typeof(y), rebuild_inputs(f, fs))
+    end
+end
+
 # Each of the program's arguments among `inputs`, given in the structure it was traced with.
 Base.@nospecializeinfer function argument_leaves(p, @nospecialize(inputs))
     positions = leaves(p.input_structure)
-    xs = leaves(inputs)
+    xs = input_leaves(inputs)
     length(positions) == length(xs) || throw(ArgumentError("the program takes $(length(positions)) leaves, got $(length(xs))"))
     out = Vector{Any}(nothing, length(p.arguments))
     for (k, x) in zip(positions, xs)

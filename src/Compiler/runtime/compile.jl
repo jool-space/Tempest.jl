@@ -88,7 +88,7 @@ function read_globals(f, @nospecialize(args), passed)
     values = Pair{GlobalRef, Any}[]
     for g in named_globals(f, args)
         value = getglobal(g.mod, g.name)
-        arrays = filter(is_input, leaves(value))
+        arrays = filter(is_input, input_leaves(value))
         isempty(arrays) || throw(ArgumentError(holds_arrays(g.name, any(x -> wraps(passed, x), arrays))))
         isconst(g.mod, g.name) || push!(values, g => value)
     end
@@ -125,7 +125,7 @@ holds_arrays(name, passed) = string("the function reads the global ", name, ", w
 # The arguments' arrays, and those they wrap.
 function argument_arrays(@nospecialize(args))
     arrays = Base.IdSet{Any}()
-    for x in leaves(args)
+    for x in input_leaves(args)
         is_input(x) || continue
         while true
             push!(arrays, x)
@@ -182,7 +182,7 @@ holds_hidden(path, leaf) = string(path, ", a ", summary(leaf), ", holds arrays T
 function hidden_arrays(call)
     hidden = Held(IdDict{Any, Tuple{String, Any}}(), Tuple{String, Any}[])
     seen = Base.IdSet{Any}()
-    for (path, leaf) in zip(leaf_paths(call), leaves(call))
+    for (path, leaf) in zip(leaf_paths(call), input_leaves(call))
         is_input(leaf) || hold!(hidden, seen, Any[leaf], (path, leaf))
     end
     hidden
@@ -578,7 +578,7 @@ end
 # program's input structure, number them; any other leaf as it is.
 function signature(call, positions)
     i = 0
-    structure_of(call) do @nospecialize(x)
+    input_structure_of(call) do @nospecialize(x)
         i += 1
         is_input(x) ? InputType(eltype(x), size(x), positions[i], storage_bits(x)) : x
     end
@@ -624,7 +624,7 @@ differs(d::Mismatch, name) = string(name, join(reverse(d.path)), " is ", describ
 
 # A part of a call as a signature would have it, its inputs no argument's,
 # to describe it.
-signature_of(@nospecialize(x)) = structure_of(y -> is_input(y) ? InputType(eltype(y), size(y), 0, storage_bits(y)) : y, x)
+signature_of(@nospecialize(x)) = input_structure_of(y -> is_input(y) ? InputType(eltype(y), size(y), 0, storage_bits(y)) : y, x)
 
 # Leaf by leaf, `x`, a part of a call, against `e`, the signature's part
 # there: each input is placed among `b`'s arrays at its argument, and the
@@ -690,7 +690,7 @@ end
 # Whether `x` is the input `e` describes, placed among `b`'s arrays at its
 # argument if it is: one call a leaf, one body whatever its type (see `locate!`).
 function placed!(b::Passed, e::InputType, @nospecialize(x))
-    is_input(x) && eltype(x) === e.eltype && size(x) === e.dims && storage_bits(x) == e.bits || return false
+    is_input(x) && argument_fields(x) === nothing && eltype(x) === e.eltype && size(x) === e.dims && storage_bits(x) == e.bits || return false
     place!(b, e.argument, storage_array(x, e.eltype, e.bits, prod(e.dims; init = 1)))
     true
 end
@@ -719,7 +719,14 @@ Base.@nospecializeinfer function leaf_paths!(out, @nospecialize(x::NamedTuple), 
     end
     out
 end
-Base.@nospecializeinfer leaf_paths!(out, @nospecialize(x), path) = nested(x) ? leaf_paths!(out, parts(x), path) : push!(out, path)
+Base.@nospecializeinfer function leaf_paths!(out, @nospecialize(x), path)
+    if nested(x)
+        leaf_paths!(out, parts(x), path)
+    else
+        fs = argument_fields(x)
+        fs === nothing ? push!(out, path) : leaf_paths!(out, fs, path)
+    end
+end
 
 describe(x::InputType) = is_packed(x.eltype, x.bits) ?
     string("a ", x.bits, "-bit packed ", x.eltype, " array of size ", x.dims) :
