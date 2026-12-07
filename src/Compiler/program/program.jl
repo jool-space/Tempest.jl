@@ -389,8 +389,10 @@ parts(x) = NamedTuple{fieldnames(typeof(x))}(ntuple(k -> getfield(x, k), fieldco
 parts(x::AbstractVector) = Tuple(x)
 parts(x::AbstractArray) = Tuple(collect(selectdim(x, ndims(x), k)) for k in axes(x, ndims(x)))
 
-# Whether parameter `j` of unwrapped struct type `B` is the declared type of a field.
-is_field_parameter(B, j) = (p = B.parameters[j]; any(k -> p === fieldtype(B, k), 1:fieldcount(B)))
+# The index among unwrapped struct type `B`'s parameters that is field `k`'s
+# declared type, or `nothing`; and whether parameter `j` is any field's type.
+field_parameter(B, k) = findfirst(p -> p === fieldtype(B, k), B.parameters)
+is_field_parameter(B, j) = any(k -> field_parameter(B, k) == j, 1:fieldcount(B))
 
 # A struct of the kind of `T` with these fields, built as `new` builds one: its
 # constructors never run, since what they check of a number or an array a
@@ -402,7 +404,7 @@ function construct(T, fields::NamedTuple)
     B = Base.unwrap_unionall(W)
     parameters = Any[T.parameters...]
     for (k, v) in enumerate(values(fields))
-        j = findfirst(p -> p === fieldtype(B, k), B.parameters)
+        j = field_parameter(B, k)
         j === nothing || (parameters[j] = typeof(v))
     end
     S = isempty(parameters) ? T : W{parameters...}
