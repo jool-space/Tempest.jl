@@ -41,4 +41,10 @@ end
     slot = IR.Affine(0, (IR.Indirect(1, (IR.var(2), IR.var(3)), 0, 6143) => 1,))
     outputs = IR.Load(3, (IR.var(1), IR.fmod(slot, 16, d), IR.fdiv(slot, 16, d)))
     @test IR.reached_elements((outputs,), (64, 16, 384), d; shared = false) == 64 * 128
+    # A load inside a recomputed fold is evaluated over its extended domain:
+    # a gathered KV pool reaches only the referenced pages, not the full pool.
+    recomp = IR.Recomputed(4, (IR.var(1),), (16,), IR.Load(5, (IR.var(4), IR.var(1), IR.Affine(0, (IR.Indirect(6, (IR.var(2), IR.var(3)), 0, 255) => 1,)))))
+    scoped = IR.scoped_loads((recomp,), (32, 4, 2))
+    @test length(scoped) == 1 && scoped[1] isa IR.ScopedLoad && scoped[1].domain == IR.Domain((32, 4, 2, 16))
+    @test IR.reached_elements(scoped, (16, 32, 256); shared = false) == 16 * 32 * 8
 end

@@ -574,23 +574,12 @@ function default_schedule(g::GroupView, A, B, C, reduced)
 end
 
 # The addresses of the group's views: every load that does not gather, also in
-# the folds it recomputes, and every value it stores. Each subterm is visited
-# once (`subterms`), as a term reaches one along many paths: a loop's gradient
-# of 64 steps reaches its loads along 10^39 paths through 1153 subterms, and
-# a walk of each path did not end. Callers ask whether every address has a
-# property, which an address found once answers as one found on every path.
+# the folds it recomputes, and every value it stores. Built on `scoped_loads`
+# so the subterm walk is written once.
 function view_addresses(g::GroupView)
-    found = Affine[]
-    function visit(roots, extents)
-        for t in subterms(roots)
-            if t isa Load
-                gathers(t) || push!(found, address(g.values[t.value], t.index, Domain(extents)))
-            elseif t isa Recomputed
-                visit((t.body,), (extents..., t.extents...))
-            end
-        end
-    end
-    visit([t for m in members(g) for t in member_terms(g, m)], g.domain)
+    found = Affine[address(g.values[sl.load.value], sl.load.index, sl.domain)
+        for sl in scoped_loads([t for m in members(g) for t in member_terms(g, m)], g.domain)
+        if !gathers(sl.load)]
     for m in members(g)
         g.values[m].stored && !g.values[m].keyed && push!(found, address(g.values[m], g.placement[m], Domain(g.domain)))
     end
@@ -1200,11 +1189,11 @@ end
 
 # The times loads `ts` of value `val` read each element they reach: through a
 # gather, each block reads its key apart from the others that do.
-function reads_apart(ts, val, domain)
-    any(gathers, ts) || return 1.0
+function reads_apart(ts::AbstractVector{ScopedLoad}, val)
+    any(sl -> gathers(sl.load), ts) || return 1.0
     run = sector_elements(val.bits)
-    reached = reached_elements(ts, val.dims, domain; run)
-    iszero(reached) ? 1.0 : reached_elements(ts, val.dims, domain; run, shared = false) / reached
+    reached = reached_elements(ts, val.dims; run)
+    iszero(reached) ? 1.0 : reached_elements(ts, val.dims; run, shared = false) / reached
 end
 
 # Whether load `t` gathers by keys that only `axes` of an `n`-axis domain
@@ -1314,17 +1303,17 @@ function estimated(::cuTileGenerator, claim::Claim, target, g::GroupView)
     # Each value's loads, with the member that loads it, found once: asked of
     # each buffer of each kernel, a pass over every load of the group each, a
     # group that sums many values priced in their number squared.
-    loading = Dict{Int, Vector{Tuple{Int, Load}}}()
-    for m in members(g), root in member_terms(g, m), t in loads(root)
-        push!(get!(() -> Tuple{Int, Load}[], loading, t.value), (m, t))
+    loading = Dict{Int, Vector{Tuple{Int, ScopedLoad}}}()
+    for m in members(g), sl in scoped_loads(member_terms(g, m), g.domain)
+        push!(get!(() -> Tuple{Int, ScopedLoad}[], loading, sl.load.value), (m, sl))
     end
-    loads_of(v) = get(loading, v, Tuple{Int, Load}[])
+    loads_of(v) = get(loading, v, Tuple{Int, ScopedLoad}[])
     recomputed_loads = Set{Load}(l for t in subterms(group_terms(g); nested = true) if t isa Recomputed
         for l in loads(t.body))
     function share(v)
         f = 0.0
-        for (m, t) in loads_of(v)
-            f = max(f, m in g.reductions && any(a -> mentions(t, a), swept_axes) ? live[m] : 1.0)
+        for (m, sl) in loads_of(v)
+            f = max(f, m in g.reductions && any(a -> mentions(sl.load, a), swept_axes) ? live[m] : 1.0)
         end
         f == 0.0 ? 1.0 : f
     end
@@ -1347,7 +1336,7 @@ function estimated(::cuTileGenerator, claim::Claim, target, g::GroupView)
     # were priced at 16.8 ms for reading the experts once and took 348, and
     # so priced were chosen over storing the gate and up product, 24.0.
     kept = [ax for ax in s.tiling if !ax.reduced]
-    rereading_loads(v) = s.sketch === :product ? [t for (_, t) in loads_of(v) if t in recomputed_loads] : [t for (_, t) in loads_of(v)]
+    rereading_loads(v) = s.sketch === :product ? [sl for (_, sl) in loads_of(v) if sl.load in recomputed_loads] : [sl for (_, sl) in loads_of(v)]
     # The blocks that read what one block reads through load `t`.
     function readers(t)
         along = prod(ax -> reading_blocks(t, ax, g.domain), kept; init = 1)
@@ -1358,8 +1347,8 @@ function estimated(::cuTileGenerator, claim::Claim, target, g::GroupView)
         # Its own: the product's `n` above is a variable of `estimated`, and
         # assigned here it would be shared, and boxed.
         local n = 1
-        for t in rereading_loads(v)
-            n = max(n, readers(t))
+        for sl in rereading_loads(v)
+            n = max(n, readers(sl.load))
         end
         n
     end
@@ -1369,13 +1358,12 @@ function estimated(::cuTileGenerator, claim::Claim, target, g::GroupView)
     # the edge; at most the whole value as often as its most read load is.
     # The whole value each time, a stencil's step was priced at 66.6 μs for
     # the 6.1 it took.
-    domain = Domain(g.domain)
-    reached_at(t) = reached_elements((t,), g.values[t.value].dims, domain; run = sector_elements(g.values[t.value].bits))
+    reached_at(sl::ScopedLoad) = reached_elements(ScopedLoad[sl], g.values[sl.load.value].dims; run = sector_elements(g.values[sl.load.value].bits))
     function rereads(v)
         local n = prod(g.values[v].dims; init = 1)
         again = 0.0
-        for t in unique(rereading_loads(v))
-            again += reached_at(t) / n * (readers(t) - 1)
+        for sl in unique(rereading_loads(v))
+            again += reached_at(sl) / n * (readers(sl.load) - 1)
         end
         min(again, times_read(v) - 1)
     end
@@ -1394,8 +1382,8 @@ function estimated(::cuTileGenerator, claim::Claim, target, g::GroupView)
     # is of the whole buffer, a step's slice of a value along the steps of
     # which it reads.
     function reach_of(v)
-        ts = [l for (_, l) in loads_of(v)]
-        isempty(ts) ? typemax(Int) : reached_elements(ts, g.values[v].dims, domain; run = sector_elements(g.values[v].bits))
+        ts = ScopedLoad[sl for (_, sl) in loads_of(v)]
+        isempty(ts) ? typemax(Int) : reached_elements(ts, g.values[v].dims; run = sector_elements(g.values[v].bits))
     end
     # Through a gather, each block reads its key's elements apart from the
     # others that do: Inkling's experts at 64 tokens, each (token, expert)
@@ -1414,7 +1402,7 @@ function estimated(::cuTileGenerator, claim::Claim, target, g::GroupView)
     # priced at 987 when every visit came from memory.
     per_block = s.sketch === :product ? [a for ax in s.tiling[4:end] if !ax.reduced for a in ax.axes] : nothing
     keyed_apart(t) = per_block === nothing || keyed_along(t, per_block, length(g.domain))
-    apart(v) = reads_apart([l for (_, l) in loads_of(v) if keyed_apart(l)], g.values[v], domain)
+    apart(v) = reads_apart(ScopedLoad[sl for (_, sl) in loads_of(v) if length(sl.domain) == length(g.domain) && keyed_apart(sl.load)], g.values[v])
     elements(k, a) = k.name != INITIAL_STATES && a.buffer isa Int && a.buffer in keyed ? combined(a.buffer) :
         a.buffer isa Int ? min(reachable(a, sector_elements(g.values[a.buffer].bits)), reach_of(a.buffer)) : reachable(a)
     map(enumerate(kernels)) do (i, kernel)
