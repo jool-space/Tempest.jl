@@ -495,7 +495,7 @@ tangent_of(@nospecialize(x), parts) = parts
 tangent_of(@nospecialize(x::Vector), elements) = construct(Vector{Any}, elements)
 tangent_of(@nospecialize(x::Parts{<:Vector}), elements::Tuple) = Parts{Vector{Any}}(elements)
 tangent_of(@nospecialize(x::Parts{<:AbstractArray}), @nospecialize(parts::NamedTuple)) =
-    throw(ArgumentError("differentiate does not support composite array argument $(nameof(typeof(x).parameters[1])); take the gradient inside a compiled function (e.g. `compile((a, ...) -> Tempest.withgradient(...), a, ...)`)"))
+    throw(ArgumentError("differentiate does not support composite array argument $(nameof(typeof(x).parameters[1])); use `Tempest.withgradient` or `Tempest.gradient`"))
 
 # Argument walks: as `leaves`, `structure_of` and `rebuild`, opening composite
 # array arguments by field at the leaf step via `argument_fields`. Walks of

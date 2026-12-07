@@ -882,7 +882,8 @@ gradient(@nospecialize(f), @nospecialize(args...)) = withgradient(f, args...).gr
 
 The value of `f(args...)`, a number, and its gradient with respect to each
 argument, as `gradient` returns it, as Zygote's `withgradient` does. On Julia
-arrays this is `interpret(differentiate(trace(f, args...)), args...)`.
+arrays it traces the same in-program differentiation and interprets the
+resulting program.
 
 In traced code it differentiates `f` where it is called, so a training step
 is a function like any other, traced and prepared as one program:
@@ -902,10 +903,13 @@ function withgradient(@nospecialize(f), @nospecialize(args...))
     # nothing (see `named`): read, it is refused.
     traced = filter(x -> x isa Union{Traced, TracedArray} && !stale(x), leaves((args, parts(f))))
     if isempty(traced)
-        value, gradients... = interpret(differentiate(trace(f, args...)), args...)
-        return (val = value, grad = gradients)
+        program = with_tape(tape -> first(traced_on(tape, (xs...) -> withgradient_on(tape, f, xs), args...)))
+        return interpret(program, args...)
     end
-    tape = first(traced).tape
+    withgradient_on(first(traced).tape, f, args)
+end
+
+function withgradient_on(tape::Tape, @nospecialize(f), @nospecialize(args))
     # Each floating-point array enters as a node of its own, whose cotangent
     # the pass collects: the node the stand-in starts at, before `f` writes it.
     entered = Tuple{TracedArray, Any, Int}[]
@@ -933,7 +937,7 @@ function withgradient(@nospecialize(f), @nospecialize(args...))
     # memory hold: these are moved to the rolled nodes, which follow the
     # function's as they were, so that a value the function left where it
     # outlives it, in a `Ref` say, is still what it was (see `roll!`).
-    held = [y for x in traced if x isa TracedArray for y in sharing(x)]
+    held = [y for x in leaves((args, parts(f))) if x isa TracedArray && !stale(x) for y in sharing(x)]
     arrays = [first.(entered); held]
     if isempty(tape.steps)
         place = roll!(tape, start, [value.id; map(y -> y.id, arrays)])

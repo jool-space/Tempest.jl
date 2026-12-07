@@ -1781,17 +1781,21 @@ function plain_error(err)
     ArgumentError(plain_needed(err.expected, err.got))
 end
 
-# `trace`, and the arrays it met as constants, as they were.
-function trace_meeting(@nospecialize(f), @nospecialize(args...))
+# Run `f(tape)` on a fresh tape and close it when the trace ends so handles
+# cannot outlive it.
+function with_tape(@nospecialize(f))
     tape = Tape()
     try
-        traced_on(tape, f, args...)
+        f(tape)
     finally
         # A handle the function left where it outlives the trace names
         # nothing from here on: nothing untraced reads a traced value.
         tape.open = false
     end
 end
+
+# `trace`, and the arrays it met as constants, as they were.
+trace_meeting(@nospecialize(f), @nospecialize(args...)) = with_tape(tape -> traced_on(tape, f, args...))
 
 function traced_on(tape, @nospecialize(f), @nospecialize(args...))
     arguments = Int[]
