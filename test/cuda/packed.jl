@@ -293,6 +293,14 @@ end
     @test C.value_bytes(g_dense.values[1]) == 16
     @test C.IR.sector_elements(g_packed.values[1].bits) == 64
     @test C.IR.sector_elements(g_dense.values[1].bits) == 32
+
+    # storage_bytes and storage_count validate chunk multiples and handle dense values.
+    @test C.IR.storage_bytes(Float4_E2M1FN, 8, 3) == 3
+    @test C.IR.storage_count(Float4_E2M1FN, 8, 3) == 3
+    @test C.IR.storage_count(Float4_E2M1FN, 4, 4) == 2
+    @test_throws ArgumentError C.IR.storage_bytes(Float4_E2M1FN, 4, 3)
+    @test_throws ArgumentError C.IR.storage_bytes(Bool, 1, 5)
+    @test_throws ArgumentError C.IR.storage_bytes(Float6_E2M3FN, 6, 6)
 end
 
 function fp4_swizzled_weight_gemm(W, S, X, B)

@@ -647,7 +647,7 @@ function take_shared!(ex::Executable)
 end
 
 "A value `v` in the first bytes of a slot."
-slot_view(slot, v) = is_packed(v) ? view(slot, 1:storage_bytes(v)) : reinterpret(v.eltype, view(slot, 1:(storage_length(v) * sizeof(v.eltype))))
+slot_view(slot, v) = is_packed(v) ? view(slot, 1:storage_bytes(v.eltype, v.bits, storage_length(v))) : reinterpret(v.eltype, view(slot, 1:(storage_length(v) * sizeof(v.eltype))))
 
 # The results that replace arguments: pairs of a result's position among the
 # program's results and the argument's among its arguments, leaf by leaf. The
@@ -1460,7 +1460,7 @@ floor_run(::GroupKind, target, p::Plan, g::Group, buffers) = build_floor(target,
 function floor_run(::CrossingKind, target, p::Plan, g::Group, buffers)
     c = only(g.outputs)
     from = crossed_from(p.graph, c)
-    offset = buffer_offset(p.graph.values[from], crossed_offset(p.graph, c))
+    offset = storage_count(p.graph.values[from], crossed_offset(p.graph, c))
     (crossing(target, buffers[c], buffers[from], c => from, offset), CrossingCopy(value_bytes(p.graph.values[c])))
 end
 

@@ -26,7 +26,6 @@ throws `ArgumentError`, and other layouts (`permutedims`, slicing along
 dimension 1, `copy`) unpack to dense storage.
 """
 storage_bits(x::AbstractArray) = 8 * sizeof(eltype(x))
-storage_bits(x) = 8 * sizeof(typeof(x))
 
 """
     storage_leaf(x) -> array
@@ -62,20 +61,9 @@ function storage_bytes(::Type{T}, bits::Int, n::Integer) where {T}
     Int(n) % L == 0 || throw(ArgumentError("packed $bits-bit $T length $n is not a multiple of $L"))
     (Int(n) ÷ L) * chunk_bytes(bits)
 end
-storage_bytes(v, n::Integer = storage_length(v)) = storage_bytes(v.eltype, v.bits, n)
-
-function byte_offset(::Type{T}, bits::Int, elem_offset::Integer) where {T}
-    is_packed(T, bits) || return Int(elem_offset) * sizeof(T)
-    L = pack_count(bits)
-    Int(elem_offset) % L == 0 || throw(ArgumentError("packed $bits-bit $T offset $elem_offset is not a multiple of $L"))
-    (Int(elem_offset) ÷ L) * chunk_bytes(bits)
-end
-byte_offset(v, elem_offset::Integer) = byte_offset(v.eltype, v.bits, elem_offset)
 
 storage_count(::Type{T}, bits::Int, n::Integer) where {T} = is_packed(T, bits) ? storage_bytes(T, bits, n) : Int(n)
 storage_count(v, n::Integer = storage_length(v)) = storage_count(v.eltype, v.bits, n)
-buffer_offset(::Type{T}, bits::Int, elem_offset::Integer) where {T} = is_packed(T, bits) ? byte_offset(T, bits, elem_offset) : Int(elem_offset)
-buffer_offset(v, elem_offset::Integer) = buffer_offset(v.eltype, v.bits, elem_offset)
 
 # Single definition of the LSB-first chunk bit layout (matching BitPacking.jl):
 # element `idx` (0-based) of `B`-bit values occupies bits `idx*B .. idx*B + B - 1`
