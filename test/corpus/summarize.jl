@@ -18,7 +18,7 @@
 # runs, one value where they print alike. A scenario is marked where its step
 # is more than 1.1 times the best challenger's on the same machine and
 # device, or where its first result took past 60 s cold: the corpus's gates,
-# each a trial to open (TRIALS.md), not a failure.
+# each a trial to open as an issue, not a failure.
 using Printf, Dates
 include(joinpath(@__DIR__, "run.jl"))
 
