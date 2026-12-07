@@ -145,6 +145,17 @@ end
     c = compile((l, x) -> l.weights .* x, layer, data(3))
     @test c(Checked{:scale}([2.0, 2.0, 2.0]), [1.0, 2, 3]) == [2.0, 4.0, 6.0]
     @test compile(l -> (l, sum(l.weights)), layer)(layer)[1] isa Checked{:scale}
+    # A call whose struct differs only in a parameter that is no field's type
+    # must not hit the cache, and the error names the difference.
+    @test occursin("argument 1 is a Checked{:shift}, not a Checked{:scale}",
+        message(() -> c(Checked{:shift}([2.0, 2.0, 2.0]), [1.0, 2, 3])))
+    # A call with the same non-field parameter and a different field array type
+    # (a view) still hits the cache.
+    @test c(Checked{:scale}(view([2.0, 2.0, 2.0, 9.0], 1:3)), [1.0, 2, 3]) == [2.0, 4.0, 6.0]
+    # A call with the same non-field parameter and a wrong field eltype still
+    # names the field.
+    @test occursin("argument 1.weights is a Float32 array",
+        message(() -> c(Checked{:scale}(Float32[2, 2, 2]), [1.0, 2, 3])))
 end
 
 @testset "constants among the results" begin

@@ -389,6 +389,9 @@ parts(x) = NamedTuple{fieldnames(typeof(x))}(ntuple(k -> getfield(x, k), fieldco
 parts(x::AbstractVector) = Tuple(x)
 parts(x::AbstractArray) = Tuple(collect(selectdim(x, ndims(x), k)) for k in axes(x, ndims(x)))
 
+# Whether parameter `j` of unwrapped struct type `B` is the declared type of a field.
+is_field_parameter(B, j) = (p = B.parameters[j]; any(k -> p === fieldtype(B, k), 1:fieldcount(B)))
+
 # A struct of the kind of `T` with these fields, built as `new` builds one: its
 # constructors never run, since what they check of a number or an array a
 # traced one cannot answer, and the caller's struct passed their checks. A type
