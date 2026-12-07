@@ -47,8 +47,7 @@ function product_facts(target, g::GroupView)
     with_product = g.reductions[first_product]
     c = Context(g, TileSchedule(:product, TileAxis[], 1, nothing, 0, :full))
     recomputed = [s for r in g.reductions for s in subterms((g.terms[r],)) if s isa Recomputed]
-    (T = product_eltype(c, product_factors(g.values[with_product].fold, g.terms[with_product])), recomputed,
-        sums = all(f -> f isa Union{SumFold, Relative{Exponential}}, folds))
+    (T = product_eltype(c, product_factors(g.values[with_product].fold, g.terms[with_product])), recomputed)
 end
 
 # The type a product of factors `x` and `y` runs in: a half type when either
@@ -60,11 +59,6 @@ function product_eltype(c::Context, (x, y))
     Tx, Ty = term_eltype(product_factor(c, x), c.g), term_eltype(product_factor(c, y), c.g)
     Tx <: HalfFloat || !(Ty <: HalfFloat) ? Tx : Ty
 end
-
-# Whether a product's sum over the `swept` axes may be split among blocks: not
-# when a recomputed fold does not move along them, so is computed once per
-# block before the sweep, which every split would repeat.
-splittable(facts, swept) = facts.sums && !any(s -> !any(a -> mentions(s, a), swept), facts.recomputed)
 
 # How many ways the sum of tile `(tm, tn, tk)` over `tiling` (M, K and N, then
 # the grid's axes and those swept in turn) splits among blocks: a grid of few
@@ -90,10 +84,10 @@ const MAX_REGS_PER_THREAD = 255
 const SM_REGISTER_BYTES = 65536 * 4
 cta_register_bytes(workers) = something(workers, DEFAULT_WORKERS) * WARP_SIZE * MAX_REGS_PER_THREAD * 4
 
-# A gathered load also materializes an Int32 lane index tile and a 64-bit
-# pointer per lane.
-load_lane_bytes(g::GroupView, t::Load) =
-    value_elem_bytes(g.values[t.value]) + (gathers(t) ? sizeof(Int32) + sizeof(Ptr{Cvoid}) : 0)
+# An elementwise gathered load (not a block-offset strided `View`) also
+# materializes an Int32 lane index tile and a 64-bit pointer per lane.
+load_lane_bytes(c::Context, t::Load) =
+    value_elem_bytes(c.g.values[t.value]) + (gathers(t) && load_view(c, t.value, t.index) === nothing ? sizeof(Int32) + sizeof(Ptr{Cvoid}) : 0)
 
 # Whether a product schedule lowers its main product to full-precision Float32
 # CUDA-core FFMA (rather than Tensor Core MMA for half types or TF32).
@@ -166,9 +160,21 @@ function accumulator_bytes(c::Context, r)
     bytes
 end
 
+# Bytes of a recomputed fold's output tile: when the inner fold accumulates a
+# bilinear product (`muladd`), its accumulator occupies at least a 16×16
+# register tile in `tileiras`, matching `accumulator_bytes`.
+function recomputed_output_bytes(c::Context, t::Recomputed)
+    e = fold_context(c, t)
+    product = bilinear_over(e, c.g.values[t.value].fold, t.body, length(c.s.tiling) + 1)
+    if product !== nothing
+        return Float64(max(tile(e)[product[3]], 16) * max(tile(e)[product[4]], 16) * sizeof(Float32))
+    end
+    lanes = prod((any(k -> mentions(t, k), ax.axes) ? ax.tile : 1 for ax in c.s.tiling); init = 1)
+    Float64(lanes * sizeof(c.g.values[t.value].eltype))
+end
+
 function recomputed_inner_bytes(c::Context, t::Recomputed, seen_loads::Set{Any}, seen_recomp::Set{Any})
     e = fold_context(c, t)
-    g = c.g
     bytes = 0.0
     for u in subterms((t.body,))
         if u isa Load
@@ -176,13 +182,12 @@ function recomputed_inner_bytes(c::Context, t::Recomputed, seen_loads::Set{Any},
             key in seen_loads && continue
             push!(seen_loads, key)
             lanes = prod((any(k -> mentions(u, k), ax.axes) ? ax.tile : 1 for ax in e.s.tiling); init = 1)
-            bytes += lanes * load_lane_bytes(g, u)
+            bytes += lanes * load_lane_bytes(e, u)
         elseif u isa Recomputed
             rkey = (u.value, u.extents, length(e.s.tiling))
             rkey in seen_recomp && continue
             push!(seen_recomp, rkey)
-            lanes = prod((any(k -> mentions(u, k), ax.axes) ? ax.tile : 1 for ax in e.s.tiling); init = 1)
-            bytes += lanes * sizeof(g.values[u.value].eltype)
+            bytes += recomputed_output_bytes(e, u)
             bytes += recomputed_inner_bytes(e, u, seen_loads, seen_recomp)
         end
     end
@@ -204,11 +209,9 @@ function product_sweep_bytes(c::Context)
     seen_recomp = Set{Any}()
     for t in subterms([g.terms[r] for r in g.reductions])
         if t isa Load && mentions_within(t, n)
-            sweep_loads += prod(spanned_shape(c, t); init = 1) * load_lane_bytes(g, t)
+            sweep_loads += prod(spanned_shape(c, t); init = 1) * load_lane_bytes(c, t)
         elseif t isa Recomputed
-            rt = g.values[t.value].eltype
-            lanes = prod((any(k -> mentions(t, k), ax.axes) ? ax.tile : 1 for ax in s.tiling); init = 1)
-            out_bytes = lanes * sizeof(rt)
+            out_bytes = recomputed_output_bytes(c, t)
             if any(a -> mentions(t, a), swept_axes)
                 sweep_loads += out_bytes + recomputed_inner_bytes(c, t, seen_recomp_loads, seen_recomp)
             else
@@ -233,10 +236,9 @@ function product_epilogue_bytes(c::Context)
         if s isa Stat
             bytes += stat_lanes(c, s.value) * sizeof(c.g.values[s.value].eltype)
         elseif s isa Load && mentions_within(s, length(c.g.domain))
-            bytes += prod(spanned_shape(c, s); init = 1) * load_lane_bytes(c.g, s)
+            bytes += prod(spanned_shape(c, s); init = 1) * load_lane_bytes(c, s)
         elseif s isa Recomputed
-            lanes = prod((any(k -> mentions(s, k), ax.axes) ? ax.tile : 1 for ax in c.s.tiling); init = 1)
-            bytes += lanes * sizeof(c.g.values[s.value].eltype) + recomputed_inner_bytes(c, s, seen_loads, seen_recomp)
+            bytes += recomputed_output_bytes(c, s) + recomputed_inner_bytes(c, s, seen_loads, seen_recomp)
         end
     end
     bytes
@@ -294,27 +296,39 @@ function oriented_claims(target, g::GroupView, facts, M, N, K, B)
     max(m, n, k, b) < typemax(Int32) ÷ 2 || return Claim[]
     longest(axes) = axes[argmax(map(a -> g.domain[a], axes))]
     recomputing = !isempty(facts.recomputed)
-    may_split = splittable(facts, K)
+    may_split = splittable(g, K)
     # The first tiling that yields claims: M, N and the batch collapsed into a
     # tile axis each, or the longest axis of M and of N tiled and every other
     # kept axis a grid axis. Summed axes the factors do not read as one
     # strided axis are swept in turn, the longest piece that is one tiled and
     # every other piece an index per step, as attention's backward sweeps
     # grouped heads.
-    found, main = pieces(K, view_addresses(g), g.domain)
-    summed = main == 0 || length(found) == 1 ? [(K, [])] : [(K, []), (found[main], found[1:end .!= main])]
-    for collapsed in (true, false), (Kt, others) in summed
-        collapsed && !isempty(others) && continue
-        Mt, Nt = collapsed ? (M, N) : ([longest(M)], [longest(N)])
-        grid = collapsed ? (isempty(B) ? Vector{Int}[] : [B]) : [[a] for a in sort!([setdiff(M, Mt); setdiff(N, Nt); B])]
+    split_m = split_gathered_axes(g, M)
+    split_n = split_gathered_axes(g, N)
+    has_mn_gather = split_m !== nothing || split_n !== nothing
+    mn_modes = has_mn_gather ? (:gathered, :collapsed, :uncollapsed) : (:collapsed, :uncollapsed)
+    for (Kt, others) in swept_modes(g, K), mode in mn_modes
+        Mt, Nt, grid = if mode === :collapsed
+            (M, N, isempty(B) ? Vector{Int}[] : [B])
+        elseif mode === :gathered
+            mt_axes = split_m === nothing ? M : first(split_m)
+            nt_axes = split_n === nothing ? N : first(split_n)
+            extra = vcat(split_m === nothing ? Vector{Int}[] : last(split_m), split_n === nothing ? Vector{Int}[] : last(split_n))
+            g_axes = isempty(B) ? extra : vcat(extra, [B])
+            (mt_axes, nt_axes, g_axes)
+        else
+            mt_axes, nt_axes = [longest(M)], [longest(N)]
+            (mt_axes, nt_axes, [[a] for a in sort!([setdiff(M, mt_axes); setdiff(N, nt_axes); B])])
+        end
         mt, nt, kt = axes_extent(g, Mt), axes_extent(g, Nt), axes_extent(g, Kt)
         tiling = [TileAxis(Mt, mt, 1, false), TileAxis(Kt, kt, 1, true), TileAxis(Nt, nt, 1, false)]
         append!(tiling, [TileAxis(a, axes_extent(g, a), 1, false) for a in grid])
         append!(tiling, [TileAxis(a, axes_extent(g, a), 1, true) for a in others])
         found = Claim[]
+        opts = something(named_options(), PLAIN)
         for (tm, tn, tk) in product_tiles(target, facts.T, mt, nt, kt; recomputing)
             c = product_claim(g, tiling, tm, tn, tk, product_split(tiling, tm, tn, tk, may_split), target.precision;
-                options = something(named_options(), PLAIN))
+                options = opts)
             c === nothing || push!(found, c)
         end
         if !isempty(found)
@@ -346,7 +360,7 @@ function product_variants(target, g::GroupView, c::Claim)
     facts === nothing && return Claim[]
     pre_hopper = is_pre_hopper(target)
     M, K, N = s.tiling[1:3]
-    may_split = splittable(facts, [K.axes; [a for ax in s.tiling[4:end] if ax.reduced for a in ax.axes]])
+    may_split = splittable(g, [K.axes; [a for ax in s.tiling[4:end] if ax.reduced for a in ax.axes]])
     natural(tk) = product_split(s.tiling, M.tile, N.tile, tk, may_split)
     depths = unique(min(tk, nextpow(2, K.extent)) for tk in product_depths(target, facts.T; recomputing = !isempty(facts.recomputed)))
     tiles = [(K.tile, s.splits > 1 ? 1 : natural(K.tile)); [(tk, s.splits > 1 ? natural(tk) : 1) for tk in depths]]

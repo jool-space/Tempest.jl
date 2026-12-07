@@ -223,21 +223,21 @@ struct GroupLoads
     termed::Bool
     keys::Set{Int}
     gathered::Set{Int}
-    loading::Dict{Int, Vector{Load}}
+    loading::Dict{Int, Vector{ScopedLoad}}
 end
 
 function GroupLoads(graph, g::Group)
     termed = all(m -> haskey(g.terms, m), members(g))
     keys = Set{Int}(v for m in members(g) for v in key_reads(graph, m))
-    gathered, loading = Set{Int}(), Dict{Int, Vector{Load}}()
+    gathered, loading = Set{Int}(), Dict{Int, Vector{ScopedLoad}}()
     termed || return GroupLoads(termed, keys, gathered, loading)
     terms = group_terms(g)
     for s in subterms(terms; nested = true)
         s isa Load && foreach(e -> union!(gathered, indirect_values(e)), s.index)
         s isa Ix && union!(gathered, indirect_values(s.expr))
     end
-    for t in terms, l in loads(t)
-        push!(get!(() -> Load[], loading, l.value), l)
+    for sl in scoped_loads(terms, g.domain)
+        push!(get!(() -> ScopedLoad[], loading, sl.load.value), sl)
     end
     GroupLoads(termed, keys, gathered, loading)
 end
@@ -250,9 +250,9 @@ function read_bytes(p::Plan, g::Group, found::GroupLoads, v)
     val = p.graph.values[v]
     found.termed && !(v in found.keys) || return value_bytes(val)
     v in found.gathered && return value_bytes(val)
-    ts = get(found.loading, v, Load[])
+    ts = get(found.loading, v, ScopedLoad[])
     isempty(ts) && return value_bytes(val)
-    elem_bytes(val) * min(storage_length(val), reached_elements(ts, val.dims, Domain(g.domain); run = sector_elements(val.bits)))
+    elem_bytes(val) * min(storage_length(val), reached_elements(ts, val.dims; run = sector_elements(val.bits)))
 end
 
 # The floor reads each value a member loads at every point of the domain,

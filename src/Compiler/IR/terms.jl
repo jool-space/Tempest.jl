@@ -3,7 +3,7 @@
 # literals, index expressions, the kernel's own reductions and the folds it
 # recomputes.
 
-public Term, Load, Lit, Ix, Apply, Stat, Recomputed, Cast, term_eltype, subterms, loads, reached_elements, sector_elements, SECTOR_BYTES, mentions,
+public Term, Load, ScopedLoad, Lit, Ix, Apply, Stat, Recomputed, Cast, term_eltype, subterms, loads, scoped_loads, reached_elements, sector_elements, SECTOR_BYTES, mentions,
     mentions_within, product_factors
 
 abstract type Term end
@@ -277,41 +277,68 @@ end
 
 loads(t::Term) = [s for s in subterms((t,); nested = true) if s isa Load]
 
+# A load paired with the domain over which its index expressions are evaluated
+# (for loads inside a `Recomputed` fold, the enclosing domain extended by the
+# fold's own reduced extents).
+struct ScopedLoad
+    load::Load
+    domain::Domain
+end
+
+# Every load in `roots`, paired with the domain it is read over.
+function scoped_loads(roots, domain::Tuple{Vararg{Int}})
+    found = ScopedLoad[]
+    function visit(ts, extents)
+        for s in subterms(ts)
+            if s isa Load
+                push!(found, ScopedLoad(s, Domain(extents)))
+            elseif s isa Recomputed
+                visit((s.body,), (extents..., s.extents...))
+            end
+        end
+    end
+    visit(roots, domain)
+    found
+end
+
 """
+    reached_elements(ts::AbstractVector{ScopedLoad}, dims; run = 1, shared = true)
     reached_elements(ts, dims, domain; run = 1, shared = true)
 
-The elements of a value of `dims` that loads `ts` of it reach over `domain`:
-along each axis, the span of the positions their indices take there, one
-where they are held, as a slice's index is, and no more than the positions
-each index visits, one for each point of the domain's axes it mentions. The
-axes a load gathers along are reached together, at the points of the
-domain's axes their indices mention, those an index they gather through
-mentions among them: a table's rows gathered at 64 tokens are 64, wherever
-in the table they lie. Those points are keys that repeat: of the positions
-the gathered axes span, those that as many keys drawn alike reach (see
-`distinct_keys`), when the blocks that read one key share it (`shared`), as
-a product's tiles do through the cache; otherwise every visit reads its own.
-Along the first axis, whose elements lie side by side, a position reached
-brings in `run` of them, the elements memory moves at once. Every element
-where an index mentions a variable past the domain's, as the body of a fold
-recomputed inside does.
+The elements of a value of `dims` that loads `ts` (either `ScopedLoad`s with
+their own domains, or bare `Load`s over `domain`) reach: along each axis, the
+span of the positions their indices take there, one where they are held, as a
+slice's index is, and no more than the positions each index visits, one for
+each point of the domain's axes it mentions. The axes a load gathers along are
+reached together, at the points of the domain's axes their indices mention,
+those an index they gather through mentions among them: a table's rows
+gathered at 64 tokens are 64, wherever in the table they lie. Those points are
+keys that repeat: of the positions the gathered axes span, those that as many
+keys drawn alike reach (see `distinct_keys`), when the blocks that read one
+key share it (`shared`), as a product's tiles do through the cache; otherwise
+every visit reads its own. Along the first axis, whose elements lie side by
+side, a position reached brings in `run` of them, the elements memory moves at
+once. Every element where an index mentions a variable past its domain's.
 """
-function reached_elements(ts, dims, d::Domain; run = 1, shared = true)
-    length(d) < 63 && all(t -> mentions_within(t, length(d)), ts) || return prod(dims; init = 1)
-    gathered = [k for k in eachindex(dims) if any(t -> !isempty(indirect_values(t.index[k])), ts)]
+function reached_elements(ts::AbstractVector{ScopedLoad}, dims; run = 1, shared = true)
+    all(x -> length(x.domain) < 63 && mentions_within(x.load, length(x.domain)), ts) || return prod(dims; init = 1)
+    gathered = [k for k in eachindex(dims) if any(x -> !isempty(indirect_values(x.load.index[k])), ts)]
     spans = map(eachindex(dims)) do k
-        ranges = [affine_range(t.index[k], d) for t in ts]
+        ranges = [affine_range(x.load.index[k], x.domain) for x in ts]
         min(Float64(dims[k]), Float64(maximum(last, ranges) - minimum(first, ranges) + 1))
     end
     brought(k) = k == 1 ? run : 1
-    reached_along(k) = Int(min(spans[k], brought(k) * sum(t -> visited_positions(t.index[k], d), ts; init = 0.0)))
+    reached_along(k) = Int(min(spans[k], brought(k) * sum(x -> visited_positions(x.load.index[k], x.domain), ts; init = 0.0)))
     direct = prod(reached_along, setdiff(eachindex(dims), gathered); init = 1)
     isempty(gathered) && return direct
     span = prod(k -> spans[k], gathered; init = 1.0)
-    points(t) = visited_positions(mapreduce(k -> variables(t.index[k]), |, gathered), d)
+    points(x) = visited_positions(mapreduce(k -> variables(x.load.index[k]), |, gathered), x.domain)
     visits = brought(first(gathered)) * sum(points, ts; init = 0.0)
     direct * round(Int, shared ? distinct_keys(span, visits) : visits)
 end
+
+reached_elements(ts, dims, d::Domain; run = 1, shared = true) =
+    reached_elements(ScopedLoad[ScopedLoad(t, d) for t in ts], dims; run, shared)
 
 # The positions of `span` that `n` keys drawn alike from it reach, on average:
 # Inkling's 16 tokens choose 8 of 128 experts each, 128 keys, and reach about

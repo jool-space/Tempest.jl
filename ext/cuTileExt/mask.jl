@@ -279,7 +279,9 @@ end
 # axis, or lies on another swept axis, or an integer it reads differs between
 # the block's lanes.
 function step_bounds(k, c::Context, e::Affine, p, @nospecialize(indices))
-    α = 0
+    order = [p; filter(!=(p), swept(c.s))]
+    counts = [cld(c.s.tiling[q].extent, c.s.tiling[q].tile) for q in order]
+    swept_coeff = Dict{Int, Int}()
     β = Any[:(Int32($(e.constant)))]
     for (atom, coefficient) in e.terms
         if atom isa Indirect
@@ -293,17 +295,33 @@ function step_bounds(k, c::Context, e::Affine, p, @nospecialize(indices))
         i === nothing && continue
         ax = c.s.tiling[i]
         ax.axes == [atom.n] || return nothing
-        if i == p
-            α += coefficient * ax.tile
-        elseif ax.reduced
-            return nothing
+        if ax.reduced
+            swept_coeff[i] = get(swept_coeff, i, 0) + coefficient
         else
             push!(β, :(Int32($(coefficient * ax.tile)) * ($(indices[i]) - Int32(1))))
         end
         # The lowest over the tile's lanes, 0 to tile − 1.
         coefficient < 0 && push!(β, :(Int32($(coefficient * (ax.tile - 1)))))
     end
-    (α, :(+($(β...))))
+    # Combine swept axes into one linear slope `α` along the flattened sweep
+    # order `[p; others]`: at step `t`, `block_q` is the mixed-radix digit of
+    # `t - 1` with stride `stride_q`, so `Σ (coeff_q * tile_q) * block_q` equals
+    # `α * (t - 1)` iff every active (`count_q > 1`) swept axis satisfies
+    # `coeff_q * tile_q == α * stride_q`.
+    α = nothing
+    stride = 1
+    for (q, cnt) in zip(order, counts)
+        if cnt > 1
+            step_delta = get(swept_coeff, q, 0) * c.s.tiling[q].tile
+            if α === nothing
+                α = step_delta
+            elseif step_delta != α * stride
+                return nothing
+            end
+        end
+        stride *= cnt
+    end
+    (something(α, 0), :(+($(β...))))
 end
 
 # An integer read at an index the grid binds, as an Int32 the block loads

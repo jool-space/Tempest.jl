@@ -160,7 +160,7 @@ function key_parts(d::Decider; measure = d.measure)
     g = d.graph
     packages = sort!(unique(filter(!isnothing, [package_module(package_name(i)) for i in implemented])); by = string)
     # Tempest's extensions loaded, whose methods are part of what claims and lowers.
-    extensions = sort!([string(nameof(m)) for m in Base.loaded_modules_array() if m !== ROOT && own_root(m)])
+    extensions = sort!([m for m in Base.loaded_modules_array() if m !== ROOT && own_root(m)]; by = string)
     device = measure === :dry ? nothing : device_name(d.target)
     # The device's reported rates, `d.rates`, are its identity, as a shipped
     # rates file states it (see `device_identity`); the record's times, and

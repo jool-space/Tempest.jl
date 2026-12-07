@@ -126,11 +126,21 @@ function step_indices(s::TileSchedule, @nospecialize(indices), t)
     p = sweep_axis(s)
     others = filter(!=(p), swept(s))
     isempty(others) && (ix[p] = t; return Tuple(ix))
-    counts = map(q -> cld(s.tiling[q].extent, s.tiling[q].tile), [p; others])
+    order = [p; others]
+    counts = map(q -> cld(s.tiling[q].extent, s.tiling[q].tile), order)
+    active = findall(>(1), counts)
+    isempty(active) && (foreach(q -> (ix[q] = :(Int32(1))), order); return Tuple(ix))
+    last_active = last(active)
     rest = :($t - Int32(1))
-    for (q, n) in zip([p; others], counts)
-        ix[q] = :(rem($rest, Int32($n)) + Int32(1))
-        rest = :(div($rest, Int32($n)))
+    for (j, (q, n)) in enumerate(zip(order, counts))
+        if n == 1
+            ix[q] = :(Int32(1))
+        elseif j == last_active
+            ix[q] = :($rest + Int32(1))
+        else
+            ix[q] = :(rem($rest, Int32($n)) + Int32(1))
+            rest = :(div($rest, Int32($n)))
+        end
     end
     Tuple(ix)
 end
@@ -566,31 +576,27 @@ its own extent.
 """
 function default_schedule(g::GroupView, A, B, C, reduced)
     n(axes) = prod(k -> g.domain[k], axes; init = 1)
-    t = default_tiles((n(A) * n(C), n(B)), reduced)
-    tiling = [TileAxis(collect(A), n(A), min(t.tile[1], nextpow(2, n(A))), reduced in (1, 3)),
-        TileAxis(collect(B), n(B), t.tile[2], reduced in (2, 3))]
+    a_axes, a_others = reduced == 1 ? first(swept_modes(g, A)) : (collect(A), Vector{Int}[])
+    b_axes, b_others = reduced == 2 ? first(swept_modes(g, B)) : (collect(B), Vector{Int}[])
+    swept_others = reduced == 1 ? a_others : b_others
+    outer = prod(n, swept_others; init = 1)
+    t = default_tiles((n(a_axes) * n(C), n(b_axes)), reduced; outer)
+    tiling = [TileAxis(a_axes, n(a_axes), min(t.tile[1], nextpow(2, n(a_axes))), reduced in (1, 3)),
+        TileAxis(b_axes, n(b_axes), t.tile[2], reduced in (2, 3))]
     isempty(C) || push!(tiling, TileAxis(collect(C), n(C), 1, false))
+    for ax in swept_others
+        push!(tiling, TileAxis(ax, n(ax), 1, true))
+    end
     TileSchedule(t.sketch, tiling, t.splits, t.occupancy, 0, :full)
 end
 
-# The addresses of the group's views: every load that does not gather, also in
-# the folds it recomputes, and every value it stores. Each subterm is visited
-# once (`subterms`), as a term reaches one along many paths: a loop's gradient
-# of 64 steps reaches its loads along 10^39 paths through 1153 subterms, and
-# a walk of each path did not end. Callers ask whether every address has a
-# property, which an address found once answers as one found on every path.
-function view_addresses(g::GroupView)
-    found = Affine[]
-    function visit(roots, extents)
-        for t in subterms(roots)
-            if t isa Load
-                gathers(t) || push!(found, address(g.values[t.value], t.index, Domain(extents)))
-            elseif t isa Recomputed
-                visit((t.body,), (extents..., t.extents...))
-            end
-        end
-    end
-    visit([t for m in members(g) for t in member_terms(g, m)], g.domain)
+# The addresses of the group's views: every load (except gathers unless asked),
+# also in the folds it recomputes, and every value it stores. Built on
+# `scoped_loads` so the subterm walk is written once.
+function view_addresses(g::GroupView; include_gathers::Bool = false)
+    found = Affine[address(g.values[sl.load.value], sl.load.index, sl.domain)
+        for sl in scoped_loads([t for m in members(g) for t in member_terms(g, m)], g.domain)
+        if include_gathers || !gathers(sl.load)]
     for m in members(g)
         g.values[m].stored && !g.values[m].keyed && push!(found, address(g.values[m], g.placement[m], Domain(g.domain)))
     end
@@ -641,6 +647,35 @@ function pieces(axes, addresses, domain, folds = ())
     n(piece) = prod(k -> domain[k], piece; init = 1)
     eligible = [i for (i, piece) in enumerate(found) if all(affine, piece)]
     (found, isempty(eligible) ? 0 : eligible[argmax(map(i -> n(found[i]), eligible))])
+end
+
+# Split a run of swept axes where a gathered load is affine along some axes and
+# gathered along others (such as a paged KV cache's `(slot, page)` axes): the
+# longest affine piece is tiled, and the rest are swept at tile one so `view_of`
+# emits block-offset strided tile loads instead of lane-by-lane gathers.
+# Gathered loads non-affine along every axis of `axes` (such as a clamped
+# relative-distance lookup) cannot benefit from splitting `axes` and are ignored.
+function split_gathered_axes(g::GroupView, axes)
+    length(axes) > 1 || return nothing
+    addrs = filter(e -> any(k -> coefficient(e, k) !== nothing, axes), view_addresses(g; include_gathers = true))
+    found, main = pieces(axes, addrs, g.domain)
+    main > 0 && length(found) > 1 && any(k -> any(e -> coefficient(e, k) === nothing, addrs), axes) || return nothing
+    (found[main], found[1:end .!= main])
+end
+
+# Candidate `(tiled, outer)` splits for a run of swept axes. A gathered split
+# comes first because leaving the gathered axis collapsed still passes
+# `loadable` via lane-by-lane gathers, whereas sweeping the gathered piece at
+# tile one emits block-offset strided tile loads (`View.dynamic`). Non-gathered
+# `pieces` come after keeping `axes` whole, as a fallback when collapsed axes
+# do not chain as one view.
+function swept_modes(g::GroupView, axes)
+    all_axes = collect(axes)
+    split = split_gathered_axes(g, all_axes)
+    split !== nothing && return [split, (all_axes, Vector{Int}[])]
+    found, main = pieces(all_axes, view_addresses(g), g.domain)
+    main > 0 && length(found) > 1 && return [(all_axes, Vector{Int}[]), (found[main], found[1:end .!= main])]
+    [(all_axes, Vector{Int}[])]
 end
 
 # Whether the generator can load every load of the group under a schedule,
@@ -768,7 +803,7 @@ const HELD_BYTES = 65536
 
 key_atoms(g::GroupView) = [a for r in g.reductions if g.values[r].keyed for e in g.placement[r] for a in indirect_atoms(e)]
 
-function default_tiles(extent, reduced)
+function default_tiles(extent, reduced; outer::Int = 1)
     a, b = extent
     if reduced == 0
         ta = min(nextpow(2, a), POINTWISE_ELEMENTS)
@@ -779,19 +814,21 @@ function default_tiles(extent, reduced)
         tb = min(max(1, FULL_TILE_ELEMENTS ÷ ta), nextpow(2, b))
         return (sketch = :full, tile = (ta, tb), splits = 1, occupancy = 8)
     elseif reduced == 1
-        if a <= RESIDENT_ROWS
+        if a <= RESIDENT_ROWS && outer == 1
             tile = resident_tile(a, b)
             values = prod(tile)
             occupancy = values <= PACKED_ELEMENTS ? 8 : values < RESIDENT_ROWS ? 4 : nothing
             return (sketch = :resident, tile, splits = 1, occupancy)
         end
-        tile = (STREAMED_ROWS, 1)
+        tile = (min(STREAMED_ROWS, nextpow(2, a)), 1)
         kept = b
         if kept < SPLIT_KEPT_BLOCKS[1]
-            splits = split_count(a, tile[1], kept)
+            steps = cld(a, tile[1]) * outer
+            splits = split_count(steps, 1, kept)
             while kept * splits < MINIMUM_BLOCKS && tile[1] > 256
                 tile = (tile[1] ÷ 2, 1)
-                splits = split_count(a, tile[1], kept)
+                steps = cld(a, tile[1]) * outer
+                splits = split_count(steps, 1, kept)
             end
             splits > 1 && return (sketch = :split, tile, splits, occupancy = 8)
         end
@@ -800,13 +837,13 @@ function default_tiles(extent, reduced)
         tile = (streamed_row_tile(a), min(STREAMED_ROW_COLUMNS, nextpow(2, b)))
         kept = cld(a, tile[1])
         if kept < SPLIT_KEPT_BLOCKS[2]
-            tile = (min(32, nextpow(2, a)), 32)
+            tile = (min(32, nextpow(2, a)), min(32, nextpow(2, b)))
             kept = cld(a, tile[1])
-            splits = split_count(b, tile[2], kept)
+            splits = split_count(cld(b, tile[2]) * outer, 1, kept)
             splits > 1 && return (sketch = :split, tile, splits, occupancy = 8)
             tile = (streamed_row_tile(a), min(STREAMED_ROW_COLUMNS, nextpow(2, b)))
         end
-        return (sketch = cld(b, tile[2]) == 1 ? :resident : :streamed, tile, splits = 1, occupancy = nothing)
+        return (sketch = cld(b, tile[2]) * outer == 1 ? :resident : :streamed, tile, splits = 1, occupancy = nothing)
     end
 end
 
@@ -886,19 +923,40 @@ const RECOMPUTING_TILES = ((32, 64), (64, 64), (32, 128), (64, 128))
 
 recomputing(g::GroupView) = any(m -> any(t -> t isa Recomputed, subterms(member_terms(g, m))), members(g))
 
+# Whether a group's reductions over `swept` may be split among blocks: every
+# reduction merges across splits (plain sums and exponential online-softmax
+# folds at phase 1) and no member recomputes a fold invariant along `swept`
+# (which every split would repeat, or post-sweep writes would recompute after
+# a separate merge launch).
+splittable(g::GroupView, swept) =
+    all(r -> g.phase[r] == 1 && g.values[r].fold isa Union{SumFold, Relative{Exponential}}, g.reductions) &&
+    !any(m -> any(s -> s isa Recomputed && !any(a -> mentions(s, a), swept), subterms(member_terms(g, m))), members(g))
+
 function recomputing_claims(target, g::GroupView, A, B, C, reduced)
     reduced in (1, 2) || return Claim[]
     n(axes) = prod(k -> g.domain[k], axes; init = 1)
     swept, kept = reduced == 1 ? (A, B) : (B, A)
-    found = Claim[]
-    for (ts, tk) in unique((min(ts, nextpow(2, n(swept))), min(tk, nextpow(2, n(kept)))) for (ts, tk) in RECOMPUTING_TILES)
-        axes = [TileAxis(collect(swept), n(swept), ts, true), TileAxis(collect(kept), n(kept), tk, false)]
-        tiling = reduced == 1 ? axes : reverse(axes)
-        isempty(C) || push!(tiling, TileAxis(collect(C), n(C), 1, false))
-        c = preferred(Context(g, TileSchedule(ts >= n(swept) ? :resident : :streamed, tiling, 1, nothing, 0, target.precision)), recomputing_fits)
-        c === nothing || push!(found, Claim(c.s))
+    may_split = splittable(g, swept)
+    for (swept_main, swept_others) in swept_modes(g, swept)
+        other_steps = prod(n, swept_others; init = 1)
+        found = Claim[]
+        for (ts, tk) in unique((min(ts, nextpow(2, n(swept_main))), min(tk, nextpow(2, n(kept)))) for (ts, tk) in RECOMPUTING_TILES)
+            axes = [TileAxis(swept_main, n(swept_main), ts, true), TileAxis(collect(kept), n(kept), tk, false)]
+            tiling = reduced == 1 ? axes : reverse(axes)
+            isempty(C) || push!(tiling, TileAxis(collect(C), n(C), 1, false))
+            for ax in swept_others
+                push!(tiling, TileAxis(ax, n(ax), 1, true))
+            end
+            total_steps = cld(n(swept_main), ts) * other_steps
+            kept_blocks = cld(n(kept), tk) * n(C)
+            splits = may_split && total_steps >= 4 && kept_blocks < SPLIT_KEPT_BLOCKS[2] ? split_count(total_steps, 1, kept_blocks) : 1
+            c = splits > 1 ? preferred(Context(g, TileSchedule(:split, tiling, splits, nothing, 0, target.precision)), recomputing_fits) : nothing
+            c === nothing && (c = preferred(Context(g, TileSchedule(total_steps == 1 ? :resident : :streamed, tiling, 1, nothing, 0, target.precision)), recomputing_fits))
+            c === nothing || push!(found, Claim(c.s))
+        end
+        isempty(found) || return found
     end
-    found
+    Claim[]
 end
 
 # Whether the generator can lower every term under a schedule, the folds it
@@ -1200,11 +1258,11 @@ end
 
 # The times loads `ts` of value `val` read each element they reach: through a
 # gather, each block reads its key apart from the others that do.
-function reads_apart(ts, val, domain)
-    any(gathers, ts) || return 1.0
+function reads_apart(ts::AbstractVector{ScopedLoad}, val)
+    any(sl -> gathers(sl.load), ts) || return 1.0
     run = sector_elements(val.bits)
-    reached = reached_elements(ts, val.dims, domain; run)
-    iszero(reached) ? 1.0 : reached_elements(ts, val.dims, domain; run, shared = false) / reached
+    reached = reached_elements(ts, val.dims; run)
+    iszero(reached) ? 1.0 : reached_elements(ts, val.dims; run, shared = false) / reached
 end
 
 # Whether load `t` gathers by keys that only `axes` of an `n`-axis domain
@@ -1314,17 +1372,17 @@ function estimated(::cuTileGenerator, claim::Claim, target, g::GroupView)
     # Each value's loads, with the member that loads it, found once: asked of
     # each buffer of each kernel, a pass over every load of the group each, a
     # group that sums many values priced in their number squared.
-    loading = Dict{Int, Vector{Tuple{Int, Load}}}()
-    for m in members(g), root in member_terms(g, m), t in loads(root)
-        push!(get!(() -> Tuple{Int, Load}[], loading, t.value), (m, t))
+    loading = Dict{Int, Vector{Tuple{Int, ScopedLoad}}}()
+    for m in members(g), sl in scoped_loads(member_terms(g, m), g.domain)
+        push!(get!(() -> Tuple{Int, ScopedLoad}[], loading, sl.load.value), (m, sl))
     end
-    loads_of(v) = get(loading, v, Tuple{Int, Load}[])
+    loads_of(v) = get(loading, v, Tuple{Int, ScopedLoad}[])
     recomputed_loads = Set{Load}(l for t in subterms(group_terms(g); nested = true) if t isa Recomputed
         for l in loads(t.body))
     function share(v)
         f = 0.0
-        for (m, t) in loads_of(v)
-            f = max(f, m in g.reductions && any(a -> mentions(t, a), swept_axes) ? live[m] : 1.0)
+        for (m, sl) in loads_of(v)
+            f = max(f, m in g.reductions && any(a -> mentions(sl.load, a), swept_axes) ? live[m] : 1.0)
         end
         f == 0.0 ? 1.0 : f
     end
@@ -1347,7 +1405,7 @@ function estimated(::cuTileGenerator, claim::Claim, target, g::GroupView)
     # were priced at 16.8 ms for reading the experts once and took 348, and
     # so priced were chosen over storing the gate and up product, 24.0.
     kept = [ax for ax in s.tiling if !ax.reduced]
-    rereading_loads(v) = s.sketch === :product ? [t for (_, t) in loads_of(v) if t in recomputed_loads] : [t for (_, t) in loads_of(v)]
+    rereading_loads(v) = s.sketch === :product ? [sl for (_, sl) in loads_of(v) if sl.load in recomputed_loads] : [sl for (_, sl) in loads_of(v)]
     # The blocks that read what one block reads through load `t`.
     function readers(t)
         along = prod(ax -> reading_blocks(t, ax, g.domain), kept; init = 1)
@@ -1358,8 +1416,8 @@ function estimated(::cuTileGenerator, claim::Claim, target, g::GroupView)
         # Its own: the product's `n` above is a variable of `estimated`, and
         # assigned here it would be shared, and boxed.
         local n = 1
-        for t in rereading_loads(v)
-            n = max(n, readers(t))
+        for sl in rereading_loads(v)
+            n = max(n, readers(sl.load))
         end
         n
     end
@@ -1369,13 +1427,12 @@ function estimated(::cuTileGenerator, claim::Claim, target, g::GroupView)
     # the edge; at most the whole value as often as its most read load is.
     # The whole value each time, a stencil's step was priced at 66.6 μs for
     # the 6.1 it took.
-    domain = Domain(g.domain)
-    reached_at(t) = reached_elements((t,), g.values[t.value].dims, domain; run = sector_elements(g.values[t.value].bits))
+    reached_at(sl::ScopedLoad) = reached_elements(ScopedLoad[sl], g.values[sl.load.value].dims; run = sector_elements(g.values[sl.load.value].bits))
     function rereads(v)
         local n = prod(g.values[v].dims; init = 1)
         again = 0.0
-        for t in unique(rereading_loads(v))
-            again += reached_at(t) / n * (readers(t) - 1)
+        for sl in unique(rereading_loads(v))
+            again += reached_at(sl) / n * (readers(sl.load) - 1)
         end
         min(again, times_read(v) - 1)
     end
@@ -1394,8 +1451,8 @@ function estimated(::cuTileGenerator, claim::Claim, target, g::GroupView)
     # is of the whole buffer, a step's slice of a value along the steps of
     # which it reads.
     function reach_of(v)
-        ts = [l for (_, l) in loads_of(v)]
-        isempty(ts) ? typemax(Int) : reached_elements(ts, g.values[v].dims, domain; run = sector_elements(g.values[v].bits))
+        ts = ScopedLoad[sl for (_, sl) in loads_of(v)]
+        isempty(ts) ? typemax(Int) : reached_elements(ts, g.values[v].dims; run = sector_elements(g.values[v].bits))
     end
     # Through a gather, each block reads its key's elements apart from the
     # others that do: Inkling's experts at 64 tokens, each (token, expert)
@@ -1414,7 +1471,7 @@ function estimated(::cuTileGenerator, claim::Claim, target, g::GroupView)
     # priced at 987 when every visit came from memory.
     per_block = s.sketch === :product ? [a for ax in s.tiling[4:end] if !ax.reduced for a in ax.axes] : nothing
     keyed_apart(t) = per_block === nothing || keyed_along(t, per_block, length(g.domain))
-    apart(v) = reads_apart([l for (_, l) in loads_of(v) if keyed_apart(l)], g.values[v], domain)
+    apart(v) = reads_apart(ScopedLoad[sl for (_, sl) in loads_of(v) if length(sl.domain) == length(g.domain) && keyed_apart(sl.load)], g.values[v])
     elements(k, a) = k.name != INITIAL_STATES && a.buffer isa Int && a.buffer in keyed ? combined(a.buffer) :
         a.buffer isa Int ? min(reachable(a, sector_elements(g.values[a.buffer].bits)), reach_of(a.buffer)) : reachable(a)
     map(enumerate(kernels)) do (i, kernel)

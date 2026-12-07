@@ -198,10 +198,12 @@ function unsplit_kernel(c::Context, workspaces, slots)
         classes === nothing || (k.name *= ", folds stepping by their masks")
         states = Dict{Int, Vector{Any}}()
         if classes === nothing
-            emit_tiles!(k, loop, c, roots, scope, at(t)...)
+            step_c = with_offsets(c)
+            resident || hoist_offsets!(k, loop, step_c, roots, at(t); known = s -> haskey(scope, s))
+            emit_tiles!(k, loop, step_c, roots, scope, at(t)...)
             for r in stepping
                 if haskey(accumulators, r)
-                    fold_step!(k, loop, c, r, sums[r], accumulators[r], scope, valid, at(t))
+                    fold_step!(k, loop, step_c, r, sums[r], accumulators[r], scope, valid, at(t))
                 else
                     f, A = fold_of(c, r), accumulator(c, r)
                     x = as_accumulator(loop, scope[c.g.terms[r]], A, term_eltype(c.g.terms[r], c.g), fold_shape(c, r))
@@ -209,7 +211,7 @@ function unsplit_kernel(c::Context, workspaces, slots)
                     states[r] = direct_state!(loop, f, A, x, valid1, dims === nothing ? p : Tuple(dims))
                 end
             end
-            foreach(r -> add_step!(k, loop, c, r, scope, at(t)), adding)
+            foreach(r -> add_step!(k, loop, step_c, r, scope, at(t)), adding)
         else
             class_steps!(k, loop, c, classes, sums, accumulators, scope, valid, at(t), t)
         end
@@ -314,10 +316,14 @@ end
 function class_steps!(k, loop, c::Context, classes, sums, accumulators, scope, valid, @nospecialize(indices), t)
     for (rs, (lo, hi)) in classes
         step, inner = Any[], merge(Dict{Term, Any}(), scope)
+        class_c = with_offsets(c)
         summed = filter(r -> haskey(sums, r), rs)
-        emit_tiles!(k, step, c, phase_roots(c, summed, sums), inner, indices...)
-        foreach(r -> fold_step!(k, step, c, r, sums[r], accumulators[r], inner, valid, indices), summed)
-        foreach(r -> add_step!(k, step, c, r, inner, indices), filter(r -> !haskey(sums, r), rs))
+        roots = phase_roots(class_c, summed, sums)
+        added_roots = [class_c.g.terms[r] for r in rs if !haskey(sums, r)]
+        hoist_offsets!(k, step, class_c, [roots; added_roots], indices; known = s -> haskey(inner, s))
+        emit_tiles!(k, step, class_c, roots, inner, indices...)
+        foreach(r -> fold_step!(k, step, class_c, r, sums[r], accumulators[r], inner, valid, indices), summed)
+        foreach(r -> add_step!(k, step, class_c, r, inner, indices), filter(r -> !haskey(sums, r), rs))
         push!(loop, :(if $lo <= $t && $t <= $hi
             $(step...)
         end))
@@ -633,7 +639,7 @@ end
 # One phase of a split schedule: blocks over the kept tiles and the splits,
 # each summing its chunk of the swept axis into partial states.
 function split_phase_kernel(c::Context, phase, earlier, workspaces, slots)
-    k = TileKernel("partial states", (); uses_occupancy = true)
+    k = TileKernel("partial states", (); uses_occupancy = true, uses_workers = true)
     st = k.body
     indices, grid, _, _ = block_indices!(st, c; limit = 2)
     push!(st, :(part = $(ct.bid)($(length(grid) + 1))))
@@ -656,8 +662,11 @@ function split_phase_kernel(c::Context, phase, earlier, workspaces, slots)
     scope = copy(names)
     classes = mask_classes(k, c, stepping, p, indices, sweeps(c.s))
     if classes === nothing
-        emit_tiles!(k, loop, c, phase_roots(c, stepping, sums), scope, at(t)...)
-        foreach(r -> fold_step!(k, loop, c, r, sums[r], accumulators[r], scope, valid, at(t)), stepping)
+        roots = phase_roots(c, stepping, sums)
+        step_c = with_offsets(c)
+        hoist_offsets!(k, loop, step_c, roots, at(t); known = s -> haskey(scope, s))
+        emit_tiles!(k, loop, step_c, roots, scope, at(t)...)
+        foreach(r -> fold_step!(k, loop, step_c, r, sums[r], accumulators[r], scope, valid, at(t)), stepping)
     else
         k.name *= ", folds stepping by their masks"
         class_steps!(k, loop, c, classes, sums, accumulators, scope, valid, at(t), t)
