@@ -20,6 +20,13 @@ using PrecompileTools: PrecompileTools, @setup_workload, @compile_workload
 # A tile array over no memory, enough to name a kernel: at its offset in a
 # buffer at `base`, as `tile_array` places one.
 function unbacked_tile_array(T, spec, base)
+    if spec.pack > 1
+        r = spec.pack
+        ptr = Ptr{UInt8}(base) + spec.offset ÷ r
+        sizes = (spec.sizes[1] ÷ r, spec.sizes[2:end]...)
+        strides = (1, (spec.strides[2:end] .÷ r)...)
+        return ct.TileArray(ptr, Int32.(sizes), Int32.(strides))
+    end
     S = kernel_eltype(T)
     ct.TileArray(Ptr{S}(base) + spec.offset * sizeof(S), Int32.(spec.sizes), Int32.(spec.strides))
 end

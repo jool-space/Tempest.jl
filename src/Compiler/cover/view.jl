@@ -67,5 +67,5 @@ function value_view(p::Plan, v, mask = masked(p.graph, v), obs = observed(p.grap
     scan = d isa Scan ? (; d.reverse, d.exclusive) : nothing
     into = d isa Keyed && d.into !== nothing ? stored_term(d.into) : nothing
     carried = d isa Carried ? (; d.axis, from = stored_term(d.from), d.reverse) : nothing
-    ValueView(val.eltype, val.dims, val.scalar, p.stored[v], fold, reduced, d isa Keyed, into, guard, scan, mask, obs, carried)
+    ValueView(val.eltype, val.dims, val.scalar, p.stored[v], fold, reduced, d isa Keyed, into, guard, scan, mask, obs, carried, val.bits)
 end

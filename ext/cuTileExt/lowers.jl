@@ -37,24 +37,46 @@ end
 
 Implement.lowers(::cuTileGenerator, ::CUDATarget, t, g) = lowered(t, g)
 
-# Whether every element of `kinds` is a literal or a tile-typed argument,
-# read by fields so nothing compiles per tuple type.
+# Whether every element of `kinds` is a literal or a tile-typed (or narrow-float)
+# argument, read by fields so nothing compiles per tuple type.
 Base.@nospecializeinfer function all_tile_kinds(@nospecialize(kinds))
     for i in 1:nfields(kinds)
         pair = getfield(kinds, i)
-        getfield(pair, 1) === :literal || getfield(pair, 2) <: TILE_TYPES || return false
+        if getfield(pair, 1) !== :literal
+            T = getfield(pair, 2)
+            T <: TILE_TYPES || narrow_float(T) || return false
+        end
     end
     true
 end
 
 # The `(f, kinds, R)` triple to trial for `t::Apply` in `g`, or `nothing` when
-# `t` needs no trial: lowered directly (`own`), applied to literals alone on
+# `t` needs no trial: lowered directly (`own`, except a `Cast` from a narrow
+# float whose lowering depends on the target SM), applied to literals alone on
 # the host, or over non-tile types that `expressible` rejects. A literal names
 # its type beside its placeholder so `2::Int64` and `2.0f0::Float32` do not
 # collide in `LOWERED` while hashing apart in the kernel cache.
 function lowering_query(t::Apply, g)
+    if t.f isa Cast && length(t.args) == 1
+        arg = only(t.args)
+        src = term_eltype(arg, g)
+        if narrow_float(src) && t.eltype <: TILE_TYPES
+            bits = arg isa Load ? g.values[arg.value].bits : 8 * sizeof(src)
+            kind = bits < 8 * sizeof(src) ? (:tile, src, bits) : (:tile, src)
+            return (t.f, (kind,), t.eltype)
+        end
+        return nothing
+    end
     (own(t.f) || all_elements(a -> a isa Lit, t.args)) && return nothing
-    kinds = map_elements(a -> a isa Lit ? (:literal, typeof(a.value), placeholder(a.value)) : (:tile, term_eltype(a, g)), t.args)
+    kinds = map_elements(t.args) do a
+        if a isa Lit
+            (:literal, typeof(a.value), placeholder(a.value))
+        else
+            T = term_eltype(a, g)
+            bits = a isa Load ? g.values[a.value].bits : 8 * sizeof(T)
+            bits < 8 * sizeof(T) ? (:tile, T, bits) : (:tile, T)
+        end
+    end
     all_tile_kinds(kinds) && t.eltype <: TILE_TYPES || return nothing
     (t.f, kinds, t.eltype)
 end
@@ -148,6 +170,7 @@ trial_storage(T) = T === Bool ? Int32 : T
 
 Base.@nospecializeinfer function trial_spec(@nospecialize(f), @nospecialize(kinds), @nospecialize(R))
     types = DataType[trial_storage(R)]
+    lengths = Int[TRIAL]
     params, body, args = Symbol[], Expr[], Any[]
     for i in 1:nfields(kinds)
         pair = getfield(kinds, i)
@@ -157,14 +180,24 @@ Base.@nospecializeinfer function trial_spec(@nospecialize(f), @nospecialize(kind
             continue
         end
         x = getfield(pair, 2)
+        bits = nfields(pair) >= 3 ? getfield(pair, 3) : 8 * sizeof(x)
         a, y = Symbol(:arg, i), Symbol(:t, i)
-        push!(types, trial_storage(x))
         push!(params, a)
-        load = :($(ct.load)($a; index = Int32(1), shape = ($TRIAL,)))
-        push!(body, :($y = $(x === Bool ? :($load .!= Int32(0)) : load)))
+        if bits < 8 * sizeof(x)
+            r = 8 ÷ bits
+            push!(types, UInt8)
+            push!(lengths, TRIAL ÷ r)
+            load = :($(ct.load)($a; index = Int32(1), shape = ($(TRIAL ÷ r),)))
+            push!(body, :($y = reinterpret($x, $load)))
+        else
+            push!(types, trial_storage(x))
+            push!(lengths, TRIAL)
+            load = :($(ct.load)($a; index = Int32(1), shape = ($TRIAL,)))
+            push!(body, :($y = $(x === Bool ? :($load .!= Int32(0)) : load)))
+        end
         push!(args, y)
     end
-    y = over_tiles(f, args)
+    y = f isa Cast ? converted_tile(R, only(args)) : over_tiles(f, args)
     R === Bool && (y = converted_tile(Int32, y))
     source = :(function (out, $(params...))
         $(body...)
@@ -174,7 +207,7 @@ Base.@nospecializeinfer function trial_spec(@nospecialize(f), @nospecialize(kind
     # Distinct 1 TiB-spaced unbacked pointers: zero GPU allocations and zero
     # aliasing, and the trial needs no GPU driver module upload since it never
     # launches.
-    arrays = Any[ct.TileArray(Ptr{T}(i << 40), (Int32(TRIAL),), (Int32(1),)) for (i, T) in enumerate(types)]
+    arrays = Any[ct.TileArray(Ptr{T}(i << 40), (Int32(n),), (Int32(1),)) for (i, (T, n)) in enumerate(zip(types, lengths))]
     (source, arrays)
 end
 

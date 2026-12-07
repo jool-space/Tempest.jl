@@ -162,7 +162,7 @@ const LINK = 7.7e9
 # rates: no latency, one line for every product (see `line!`).
 rates(::Target) = Rates(0.0, 2.0e10, 2.0e10, Inf, 1, NOISE)
 
-value_bytes(v::Value) = sizeof(v.eltype) * storage_length(v)
+value_bytes(v::Value) = cld(storage_length(v) * v.bits, 8)
 
 # A fold by key that starts from contents in storage is priced in place, as
 # XLA prices a dynamic-update-slice and a scatter (`HloCostAnalysis`): it moves
@@ -172,7 +172,7 @@ starts_from_storage(graph, v) = keyed(graph, v) && graph.values[v].definition.in
 
 function combined_bytes(val::Value)
     d = val.definition
-    (d.fold isa Overwrite ? 1 : 2) * sizeof(val.eltype) * prod(d.iteration::Tuple{Vararg{Int}}; init = 1)
+    (d.fold isa Overwrite ? 1 : 2) * cld(prod(d.iteration::Tuple{Vararg{Int}}; init = 1) * val.bits, 8)
 end
 
 # A recurrence's floor kernel: an item per position of its parallel axes,
@@ -193,7 +193,7 @@ end
 # subterm's are found once (`known`), as a term reaches one along many paths
 # (see `IR.revalued`).
 loaded_bytes(t::Term, graph, known) = get!(() -> loaded_bytes_parts(t, graph, known), known, t)
-loaded_bytes_parts(t::Load, graph, known) = Float64(sizeof(graph.values[t.value].eltype))
+loaded_bytes_parts(t::Load, graph, known) = elem_bytes(graph.values[t.value])
 loaded_bytes_parts(t::Recomputed, graph, known) = prod(Float64, t.extents; init = 1.0) * loaded_bytes(t.body, graph, known)
 loaded_bytes_parts(t::Apply, graph, known) = sum(a -> loaded_bytes(a, graph, known), t.args; init = 0.0)
 loaded_bytes_parts(t::Term, graph, known) = 0.0
@@ -252,7 +252,7 @@ function read_bytes(p::Plan, g::Group, found::GroupLoads, v)
     v in found.gathered && return value_bytes(val)
     ts = get(found.loading, v, Load[])
     isempty(ts) && return value_bytes(val)
-    sizeof(val.eltype) * min(storage_length(val), reached_elements(ts, val.dims, Domain(g.domain); run = sector_elements(val.eltype)))
+    elem_bytes(val) * min(storage_length(val), reached_elements(ts, val.dims, Domain(g.domain); run = sector_elements(val.bits)))
 end
 
 # The floor reads each value a member loads at every point of the domain,
@@ -278,7 +278,7 @@ floor_estimate(::RecurrenceKind, p::Plan, g::Group, split, lanes) = recurrence_f
 function floor_estimate(::Union{ReductionKind, ScanKind, PointwiseKind, CrossingKind}, p::Plan, g::Group, split, lanes)
     points = prod(g.domain; init = 1)
     loaded(m) = unique(l.value for t in member_terms(g, m) for l in loads(t))
-    per_point = sum(m -> sum(v -> sizeof(p.graph.values[v].eltype), loaded(m); init = 0), members(g); init = 0)
+    per_point = sum(m -> sum(v -> elem_bytes(p.graph.values[v]), loaded(m); init = 0.0), members(g); init = 0.0)
     bytes = Float64(points * per_point) + group_bytes(p, g)
     folds = unique(t for t in subterms(group_terms(g)) if t isa Recomputed)
     folded = unique(l.value for t in folds for l in loads(t.body))
@@ -302,13 +302,13 @@ end
 # each of its positions, a fold recomputed inside it at each of that fold's,
 # a value no load of which mentions `axis` read once by `lanes` points.
 refold_visits(t::Recomputed, graph, axis, lanes) =
-    max(0.0, fold_visits(t, graph, axis, lanes) - sum(v -> sizeof(graph.values[v].eltype), unique(l.value for l in loads(t.body)); init = 0))
+    max(0.0, fold_visits(t, graph, axis, lanes) - sum(v -> elem_bytes(graph.values[v]), unique(l.value for l in loads(t.body)); init = 0.0))
 
 function fold_visits(t::Recomputed, graph, axis, lanes)
     within = subterms((t.body,))
     direct = [l for l in within if l isa Load]
     shared(v) = axis === nothing || !any(l -> l.value == v && mentions(l, axis), direct)
-    read(v) = sizeof(graph.values[v].eltype) / (shared(v) ? lanes : 1)
+    read(v) = elem_bytes(graph.values[v]) / (shared(v) ? lanes : 1)
     prod(Float64, t.extents; init = 1.0) * (sum(read, unique(l.value for l in direct); init = 0.0) +
         sum(f -> fold_visits(f, graph, axis, lanes), (f for f in within if f isa Recomputed); init = 0.0))
 end

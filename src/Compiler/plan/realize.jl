@@ -122,14 +122,14 @@ function value_on!(p::Realizing, b, u, here)
     placed(p, u) || frontier(p, u) || return made_over!(p, b, u, here, identity_index(val.dims), Domain(val.dims))
     placed(p, u) && p.devices[u] == here && return b.ids[u]
     made!(p.there, (u, here)) do
-        p.anywhere[u] && return add!(b, remap(val.definition, rerouted!(p, b, operands(val.definition), here)), val.dims, val.eltype, val.scalar)
+        p.anywhere[u] && return add!(b, remap(val.definition, rerouted!(p, b, operands(val.definition), here)), val.dims, val.eltype, val.scalar, val.bits)
         frontier(p, u) && return realize!(p.realized[p.chain_of[u]], p, b, p.chains[p.chain_of[u]], here)
         crossed!(b, b.ids[u], val)
     end
 end
 
 # A crossing of new value `id`, of the extents and type of `val`.
-crossed!(b, id, val::Value) = add!(b, Crossed(Read(id, identity_index(val.dims))), val.dims, val.eltype, val.scalar)
+crossed!(b, id, val::Value) = add!(b, Crossed(Read(id, identity_index(val.dims))), val.dims, val.eltype, val.scalar, val.bits)
 
 # The new ids of the values operands `os` read, read on device `here`: each
 # value not computed there where it was placed as it is there (see

@@ -40,10 +40,12 @@ struct ValueView
     masked::Union{Nothing, Tuple{Vector{Affine}, Any}}
     observed::Union{Nothing, Vector{Affine}}
     carried::Union{Nothing, @NamedTuple{axis::Int, from::Term, reverse::Bool}}
+    bits::Int
     # Compiled once, whatever the rank of the value and the type of its terms.
     Base.@nospecializeinfer function ValueView(eltype, @nospecialize(dims), scalar, stored, @nospecialize(fold), @nospecialize(reduced), keyed,
-            @nospecialize(into), @nospecialize(guard), @nospecialize(scan), @nospecialize(masked), @nospecialize(observed), @nospecialize(carried))
-        new(eltype, dims, scalar, stored, fold, reduced, keyed, into, guard, scan, masked, observed, carried)
+            @nospecialize(into), @nospecialize(guard), @nospecialize(scan), @nospecialize(masked), @nospecialize(observed), @nospecialize(carried),
+            bits::Int = 8 * sizeof(eltype))
+        new(eltype, dims, scalar, stored, fold, reduced, keyed, into, guard, scan, masked, observed, carried, bits)
     end
 end
 
@@ -167,7 +169,9 @@ function structure_of(g::GroupView)
     function value_parts(x::ValueView)
         masked = x.masked === nothing ? nothing : Any[formulas(first(x.masked)), last(x.masked)]
         carried = x.carried === nothing ? nothing : Any[x.carried.axis, term(x.carried.from), x.carried.reverse]
-        Any[x.eltype, x.dims, x.scalar, x.stored, x.fold, x.reduced, x.keyed, term(x.into), term(x.guard), x.scan, masked, formulas(x.observed), carried]
+        parts = Any[x.eltype, x.dims, x.scalar, x.stored, x.fold, x.reduced, x.keyed, term(x.into), term(x.guard), x.scan, masked, formulas(x.observed), carried]
+        x.bits == 8 * sizeof(x.eltype) || push!(parts, x.bits)
+        parts
     end
     # Each value's view, in its number's order, which a view may extend; then
     # those nothing names, in the plan's order.
@@ -217,7 +221,7 @@ function canonical_view(g::GroupView)
         masked = x.masked === nothing ? nothing : (formulas(first(x.masked)), last(x.masked))
         carried = x.carried === nothing ? nothing : (; x.carried.axis, from = term(x.carried.from), x.carried.reverse)
         values[number(v)] = ValueView(x.eltype, x.dims, x.scalar, x.stored, x.fold, x.reduced, x.keyed,
-            term(x.into), term(x.guard), x.scan, masked, formulas(x.observed), carried)
+            term(x.into), term(x.guard), x.scan, masked, formulas(x.observed), carried, x.bits)
     end
     placement = Dict{Int, Union{Nothing, Tuple{Vararg{Affine}}}}(
         number(m) => g.placement[m] === nothing ? nothing : Tuple(revalued(e, number) for e in g.placement[m])

@@ -93,7 +93,7 @@ cta_register_bytes(workers) = something(workers, DEFAULT_WORKERS) * WARP_SIZE * 
 # A gathered load also materializes an Int32 lane index tile and a 64-bit
 # pointer per lane.
 load_lane_bytes(g::GroupView, t::Load) =
-    sizeof(g.values[t.value].eltype) + (gathers(t) ? sizeof(Int32) + sizeof(Ptr{Cvoid}) : 0)
+    value_elem_bytes(g.values[t.value]) + (gathers(t) ? sizeof(Int32) + sizeof(Ptr{Cvoid}) : 0)
 
 # Whether a product schedule lowers its main product to full-precision Float32
 # CUDA-core FFMA (rather than Tensor Core MMA for half types or TF32).

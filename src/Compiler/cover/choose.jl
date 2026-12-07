@@ -1022,6 +1022,7 @@ function buffers!(d::Decider, p::Plan, g::Group)
         val = p.graph.values[v]
         def = val.definition
         d.buffers[v] = def isa ConstantArray ? upload(d.target, vec(collect(def.data))) :
+            is_packed(val) ? zeroed!(allocate_storage(d.target, val)) :
             val.eltype <: Integer ? upload(d.target, held_integers(p.graph, v, val.eltype, storage_length(val))) :
             val.eltype <: AbstractFloat ? held_floats!(allocate(d.target, val.eltype, storage_length(val))) :
             zeroed!(allocate(d.target, val.eltype, storage_length(val)))

@@ -749,7 +749,7 @@ function inline_loops_mapped(p::Program)
                 results
             end[n.op.result]
         else
-            push!(nodes, Node(n.op, map(i -> new[i], n.inputs), n.dims, n.eltype, n.scalar))
+            push!(nodes, Node(n.op, map(i -> new[i], n.inputs), n.dims, n.eltype, n.scalar, n.bits, n.prototype))
             push!(orig_id, id)
             new[id] = length(nodes)
             id in p.backward && push!(backward, new[id])
@@ -871,7 +871,7 @@ function splice_step!(nodes, body::LoopBody, inputs)
             next = emit!(Map(*), (next, unit), n.dims, n.eltype)
         end
         push!(taken, get(alike, next, next))
-        nodes[c] = Node(Carry(next, body.reverse), n.inputs, n.dims, n.eltype, n.scalar)
+        nodes[c] = Node(Carry(next, body.reverse), n.inputs, n.dims, n.eltype, n.scalar, n.bits)
     end
     [at[r] for r in step.results]
 end
@@ -1054,13 +1054,14 @@ function lower(p::Program; detect_masked = nothing)
     # constant, whatever would compute it, and a fold over no elements is what
     # it starts from: so nothing computed ranges over an axis of extent zero,
     # and no kernel is asked for one.
-    Base.@nospecializeinfer function value!(@nospecialize(definition), @nospecialize(dims), @nospecialize(T); scalar::Bool = false)
+    Base.@nospecializeinfer function value!(@nospecialize(definition), @nospecialize(dims), @nospecialize(T);
+            scalar::Bool = false, bits::Int = 8 * sizeof(T))
         0 in dims && !(definition isa Union{Input, ConstantArray}) && (definition = none(T, dims))
         begun = started(values, definition, dims, T)
         begun === nothing || return begun
         whole = !scalar && definition isa Pointwise ? covering(values, definition, Domain(dims), T, found) : nothing
         whole === nothing || return ValueAccess(whole.value, whole.index)
-        v = Value(narrow(definition, dims), map(k -> dims[k], wide_axes(dims)), T, scalar)
+        v = Value(narrow(definition, dims), map(k -> dims[k], wide_axes(dims)), T, scalar, bits)
         id = get!(numbered, v) do
             push!(values, v)
             push!(backward, in_backward)
@@ -1068,7 +1069,7 @@ function lower(p::Program; detect_masked = nothing)
         end
         ValueAccess(id, wide_index(dims))
     end
-    value!(definition, n::Node) = value!(definition, n.dims, n.eltype; scalar = n.scalar)
+    value!(definition, n::Node) = value!(definition, n.dims, n.eltype; scalar = n.scalar, bits = n.bits)
     arguments = Int[]
     carried = Tuple{Int, Int}[]
     for (id, n) in enumerate(nodes)
@@ -1095,7 +1096,8 @@ function lower(p::Program; detect_masked = nothing)
         elseif op isa Map && (arithmetic = index_arithmetic(op.f, inputs, input_dims, n, d)) !== nothing
             arithmetic
         elseif op isa Map && (op.f === identity || (detect_masked === nothing && op.f === stopgrad) ||
-                (detect_masked !== nothing && op.f isa BoundedIndex)) && nodes[only(n.inputs)].eltype === n.eltype
+                (detect_masked !== nothing && op.f isa BoundedIndex)) &&
+                nodes[only(n.inputs)].eltype === n.eltype && nodes[only(n.inputs)].bits == n.bits
             # Filling out to a larger shape is a formula, as a layout is. A
             # stopped gradient is its input once the program is differentiated,
             # but stays opaque during masked-write recognition so derivatives
@@ -1151,5 +1153,7 @@ function lower(p::Program; detect_masked = nothing)
         [nodes[r].eltype for r in p.results],
         Pair{Int, String}[],
         backward,
+        ones(Int, length(values)),
+        Int[let n = nodes[r]; n.prototype !== nothing ? storage_bits(n.prototype) : n.bits end for r in p.results],
     )
 end

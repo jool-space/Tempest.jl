@@ -25,7 +25,7 @@ function materialize(o::Operand, dims, arrays, graph; scalar = false)
 end
 
 # An array in the shape of value `v`, whose domain has no axes of extent one.
-shaped(x, v::Value) = v.scalar ? x : reshape(x, v.dims)
+shaped(x, v::Value) = v.scalar ? x : (is_packed(v) ? reshape(collect(x), v.dims) : reshape(x, v.dims))
 
 evaluate_value(d::Input, v, arrays, graph, arguments) = shaped(arguments[d.argument], v)
 evaluate_value(d::ConstantArray, v, arrays, graph, arguments) = d.data

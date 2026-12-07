@@ -517,7 +517,7 @@ function with_stored_results(graph::IndexGraph)
     for (k, r) in enumerate(results)
         dims = graph.result_dims[k]
         # A value read whole, or a reshape of it, presents its storage as it is.
-        r isa Read && values[r.value].scalar == graph.result_scalar[k] && reads_storage(values[r.value], r.index, dims) && continue
+        r isa Read && values[r.value].scalar == graph.result_scalar[k] && values[r.value].bits == graph.result_bits[k] && reads_storage(values[r.value], r.index, dims) && continue
         copy, index = result_copy(graph, k, r)
         push!(values, copy)
         # A result's copy is made where what it copies lives; one that copies
@@ -526,14 +526,14 @@ function with_stored_results(graph::IndexGraph)
         results[k] = Read(length(values), index)
     end
     IndexGraph(values, graph.arguments, results, graph.result_dims, graph.result_scalar, graph.result_eltype, graph.rewrites,
-        vcat(graph.backward, falses(length(values) - length(graph.backward))), devices)
+        vcat(graph.backward, falses(length(values) - length(graph.backward))), devices, graph.result_bits)
 end
 
 # A value holding result `k`, read as `r`, as storage of the result's
 # extents, and the index the result reads it at.
 function result_copy(graph, k, r)
     dims = graph.result_dims[k]
-    (Value(narrow(Pointwise(identity, (r,)), dims), map(k -> dims[k], wide_axes(dims)), graph.result_eltype[k], graph.result_scalar[k]),
+    (Value(narrow(Pointwise(identity, (r,)), dims), map(k -> dims[k], wide_axes(dims)), graph.result_eltype[k], graph.result_scalar[k], graph.result_bits[k]),
         wide_index(dims))
 end
 
@@ -552,7 +552,7 @@ end
 # fold permutes the kept axes of its iteration; its reduced axes stay.
 function permuted(v::Value, p)
     dims = Tuple(v.dims[findfirst(==(j), p)] for j in eachindex(p))
-    Value(permuted(v.definition, p, dims), dims, v.eltype, v.scalar)
+    Value(permuted(v.definition, p, dims), dims, v.eltype, v.scalar, v.bits)
 end
 
 function permuted(d::Pointwise, p, dims)

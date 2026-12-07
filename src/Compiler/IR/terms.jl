@@ -321,8 +321,9 @@ distinct_keys(span, n) = span <= 1 ? min(span, n) : span * -expm1(n * log1p(-1 /
 "The bytes memory moves at once: a sector."
 const SECTOR_BYTES = 32
 
-"The elements of type `T` memory moves at once: a sector's (see `SECTOR_BYTES`)."
-sector_elements(::Type{T}) where {T} = max(1, SECTOR_BYTES ÷ sizeof(T))
+"The elements of width `bits` memory moves at once: a sector's (see `SECTOR_BYTES`)."
+sector_elements(bits::Int) = max(1, (SECTOR_BYTES * 8) ÷ bits)
+sector_elements(::Type{T}) where {T} = sector_elements(8 * sizeof(T))
 
 # The positions an index takes over domain `d` at most: one for each point
 # of the axes it mentions.

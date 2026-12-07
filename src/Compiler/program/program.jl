@@ -141,10 +141,44 @@ struct Node
     eltype::DataType
     # A Julia number rather than an array, as `sum(x)` returns one.
     scalar::Bool
+    # Bits per element in storage (`8 * sizeof(eltype)` when dense, smaller
+    # only for packed inputs and views of them).
+    bits::Int
+    # Zero-length prototype of the array eager Julia would produce when that
+    # array is bit-packed, else `nothing`. Carried on the node so passes that
+    # renumber nodes (`roll!`, `prune`, `mask_updates!`) preserve it.
+    prototype::Any
     # Compiled once, whatever the operation, its function and the node's
     # numbers of inputs and axes.
-    Base.@nospecializeinfer Node(@nospecialize(op), @nospecialize(inputs), @nospecialize(dims), eltype, scalar) =
-        new(op, inputs, dims, eltype, scalar)
+    Base.@nospecializeinfer Node(@nospecialize(op), @nospecialize(inputs), @nospecialize(dims), eltype, scalar,
+            bits::Int = 8 * sizeof(eltype), @nospecialize(prototype = nothing)) =
+        new(op, inputs, dims, eltype, scalar, bits, prototype)
+end
+
+# Effective packed bit width of node `n` (either stored packed or eagerly
+# packed), or `nothing` when dense.
+function packed_bits(n::Node)
+    is_packed(n) && return n.bits
+    n.prototype === nothing ? nothing : storage_bits(n.prototype)
+end
+
+# Which layouts of a packed node stay packed (matching the `storage_bits`
+# protocol): a `Select` stays packed iff axis 1 is `Colon` and the result is
+# non-scalar; a `Reshape` stays packed iff the new first dimension is a
+# multiple of the chunk length `pack_count(b)`, throwing `ArgumentError` when
+# it would split chunks.
+function layout_packing(n::Node, ::Type{Select}, I, dims)
+    packed_bits(n) === nothing && return (8 * sizeof(n.eltype), nothing)
+    !isempty(I) && first(I) isa Colon && !isempty(dims) ? (n.bits, n.prototype) : (8 * sizeof(n.eltype), nothing)
+end
+
+function layout_packing(n::Node, ::Type{Reshape}, dims)
+    b = packed_bits(n)
+    b === nothing && return (8 * sizeof(n.eltype), nothing)
+    L = pack_count(b)
+    !isempty(dims) && first(dims) % L == 0 ||
+        throw(ArgumentError("the first dimension of a packed $b-bit $(n.eltype) array with chunk length $L must be divisible by $L, got $(isempty(dims) ? 0 : first(dims)); reshape(copy(x), dims) reshapes the unpacked values"))
+    (n.bits, n.prototype)
 end
 
 mutable struct Tape
@@ -174,11 +208,12 @@ Tape() = Tape(Node[])
 Tape(nodes::Vector{Node}) = Tape(nodes, BitSet())
 Tape(nodes::Vector{Node}, backward::BitSet) = Tape(nodes, backward, Int[], 0, Any[], true, IdDict{Any, Int}())
 
-function record!(tape::Tape, @nospecialize(op), @nospecialize(inputs), @nospecialize(dims), @nospecialize(T); scalar = false)
+function record!(tape::Tape, @nospecialize(op), @nospecialize(inputs), @nospecialize(dims), @nospecialize(T);
+        scalar = false, bits::Int = 8 * sizeof(T), prototype = nothing)
     # A loop's step was recorded node by node.
     op isa Loop || !holds_handle(op) || throw(ArgumentError(HANDLE_AS_DATA))
     isconcretetype(T) || throw(ArgumentError("element type $T of a $(op_name(op)) is not concrete"))
-    push!(tape.nodes, Node(op, Tuple(inputs), Tuple(dims), T, scalar))
+    push!(tape.nodes, Node(op, Tuple(inputs), Tuple(dims), T, scalar, bits, prototype))
     length(tape.nodes)
 end
 
@@ -490,7 +525,7 @@ function prune(p::Program)
     nodes = Node[]
     for (id, n) in enumerate(p.nodes)
         keep[id] || continue
-        push!(nodes, Node(n.op, map(i -> new[i], n.inputs), n.dims, n.eltype, n.scalar))
+        push!(nodes, Node(n.op, map(i -> new[i], n.inputs), n.dims, n.eltype, n.scalar, n.bits, n.prototype))
         new[id] = length(nodes)
     end
     Program(nodes, map(i -> new[i], p.arguments), map(i -> new[i], p.results), p.input_structure, p.output_structure,

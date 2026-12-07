@@ -883,6 +883,13 @@ function schedule_kernels(c::Context, workspaces; held::Vector{Int} = Int[])
 end
 
 function tile_array(buffer::CuArray{T}, spec::ArgSpec) where {T}
+    if spec.pack > 1
+        r = spec.pack
+        ptr = reinterpret(Ptr{UInt8}, pointer(buffer)) + spec.offset ÷ r
+        sizes = (spec.sizes[1] ÷ r, spec.sizes[2:end]...)
+        strides = (1, (spec.strides[2:end] .÷ r)...)
+        return ct.TileArray(ptr, Int32.(sizes), Int32.(strides))
+    end
     S = kernel_eltype(T)
     ptr = reinterpret(Ptr{S}, pointer(buffer)) + spec.offset * sizeof(S)
     ct.TileArray(ptr, Int32.(spec.sizes), Int32.(spec.strides))

@@ -181,7 +181,7 @@ end
 # reads, which change in a session without ending it.
 # Functions are defined before a session is looked at: a function defined,
 # as a closure written at the top level is where it is reached, ends it.
-divided_mean = C.Template(x -> sum(x; dims = 1) ./ divisor; inputs = (X = (:r, :c),), outputs = (:Y,))
+divided_mean = C.Template(x -> sum(x; dims = 1) ./ divisor; inputs = (X = (:r, :c),), outputs = (:Y,), eltypes = (Float64, Float32))
 mean_of_six(x) = sum(x; dims = 1) ./ 6
 bound(t, f, a) = [get(C.match_template(t, 1, T.CPUTarget(), g), 1, nothing) for g in C.group_views(C.plan(C.rewrite(C.lower(trace(f, a)))))]
 

@@ -309,14 +309,14 @@ function mask_updates(nodes::Vector{Node}, backward::BitSet, lo::Int, required)
         end
     end
     if body_changed
-        nodes = Node[id >= lo && n.op isa Loop ? Node(Loop(rewritten_bodies[n.op.body], n.op.result), n.inputs, n.dims, n.eltype, n.scalar) : n
+        nodes = Node[id >= lo && n.op isa Loop ? Node(Loop(rewritten_bodies[n.op.body], n.op.result), n.inputs, n.dims, n.eltype, n.scalar, n.bits, n.prototype) : n
                      for (id, n) in enumerate(nodes)]
     end
     candidates = Int[id for id in lo:length(nodes) if unguarded_keyed_update(nodes[id])]
     isempty(candidates) && return (nodes, backward, collect(eachindex(nodes)))
     # Ask existing lowering to identify masked writes and their ifelse/branch.
     tmp_nodes = any(n -> n.op isa Placeholder, nodes) ?
-        Node[n.op isa Placeholder ? Node(Argument(), (), n.dims, n.eltype, n.scalar) : n for n in nodes] : nodes
+        Node[n.op isa Placeholder ? Node(Argument(), (), n.dims, n.eltype, n.scalar, n.bits, n.prototype) : n for n in nodes] : nodes
     tmp_args = Int[id for (id, n) in enumerate(tmp_nodes) if n.op isa Argument]
     tmp_results = unique(Int[required; candidates])
     detected = Dict{Int, Tuple{Int, Vector{Int}, Symbol, Bool}}()
@@ -347,7 +347,7 @@ function mask_updates(nodes::Vector{Node}, backward::BitSet, lo::Int, required)
         n = nodes[id]
         in_back = id in backward
         if !haskey(detected, id)
-            at[id] = emit!(Node(n.op, map(i -> at[i], n.inputs), n.dims, n.eltype, n.scalar), in_back)
+            at[id] = emit!(Node(n.op, map(i -> at[i], n.inputs), n.dims, n.eltype, n.scalar, n.bits, n.prototype), in_back)
             continue
         end
         ifelse_id, chain, branch, always_write = detected[id]
@@ -367,7 +367,7 @@ function mask_updates(nodes::Vector{Node}, backward::BitSet, lo::Int, required)
         new_v = replay_layout(val_at_if, chain, ifn.eltype, in_back)
         mapped_indices = map(i -> at[i], u.indices)
         if always_write
-            at[id] = emit!(Node(Update(n.op.indices, false), (at[u.contents], new_v, mapped_indices...), n.dims, n.eltype, n.scalar), in_back)
+            at[id] = emit!(Node(Update(n.op.indices, false), (at[u.contents], new_v, mapped_indices...), n.dims, n.eltype, n.scalar, n.bits, n.prototype), in_back)
         else
             c = at[cond_id]
             cn = out[c]
@@ -378,7 +378,7 @@ function mask_updates(nodes::Vector{Node}, backward::BitSet, lo::Int, required)
             guard_at_if = (cn.dims != ifn.dims || cn.scalar != ifn.scalar) ?
                 emit!(Node(Map(identity), (c,), ifn.dims, Bool, ifn.scalar), in_back) : c
             new_guard = replay_layout(guard_at_if, chain, Bool, in_back)
-            at[id] = emit!(Node(Update(n.op.indices, true), (at[u.contents], new_v, mapped_indices..., new_guard), n.dims, n.eltype, n.scalar), in_back)
+            at[id] = emit!(Node(Update(n.op.indices, true), (at[u.contents], new_v, mapped_indices..., new_guard), n.dims, n.eltype, n.scalar, n.bits, n.prototype), in_back)
         end
     end
     (out, out_back, at)
@@ -391,7 +391,7 @@ function mask_updates!(tape::Tape, lo::Int, required)
     place[1:(lo - 1)] .= 1:(lo - 1)
     for id in lo:length(masked_nodes)
         n = masked_nodes[id]
-        push!(tape.nodes, Node(n.op, map(x -> place[x], n.inputs), n.dims, n.eltype, n.scalar))
+        push!(tape.nodes, Node(n.op, map(x -> place[x], n.inputs), n.dims, n.eltype, n.scalar, n.bits, n.prototype))
         place[id] = length(tape.nodes)
         id in masked_backward && push!(tape.backward, place[id])
     end
