@@ -2,7 +2,7 @@
 # it is a formula over a domain, so its position in storage is one too. A value
 # here is anything with `dims` and `scalar`: a number is stored as one element.
 
-public storage_length, storage_bits, storage_leaf, from_storage_bits, address, group_stride
+public storage_length, storage_bits, storage_leaf, array_code, from_storage_bits, address, group_stride
 
 "The elements value `v` stores."
 storage_length(v) = v.scalar || isempty(v.dims) ? 1 : prod(v.dims)
@@ -35,6 +35,28 @@ bit-packed array package defines `storage_leaf(x)` to return its dense 1-D
 `UInt8` buffer (`Vector{UInt8}` or `CuVector{UInt8}`).
 """
 storage_leaf(x) = x
+
+"""
+    array_code(x::AbstractArray) -> Union{Nothing, Function}
+
+For a composite array whose values are computed from its fields by Julia array
+code, return that callable (e.g. `copy`); otherwise `nothing` (the default,
+meaning `x` is a single storage input).
+
+Bridge contract when `array_code(x)` is not `nothing`:
+- Every `AbstractArray{<:Number}` field of `x` is an input whose values may
+  change between calls; every other field (and any non-field type parameter) is
+  a constant of the compiled signature.
+- Tempest builds a copy of `x` around traced fields as `new` builds one, so
+  `x`'s constructors do not run; fields holding arrays need types that are
+  parameters of the struct.
+- Nested composite arrays are evaluated innermost first, so an inner composite
+  field arrives as a plain array (`TracedArray`); `array_code(x)` must not
+  depend on a field's wrapper type.
+- `array_code(x)` must return an array of the wrapper's `eltype` and `size`
+  computing `x`'s values, without reading `x`'s elements on the host.
+"""
+array_code(::AbstractArray) = nothing
 
 """
     from_storage_bits(::Type{T}, raw::UInt8) -> T

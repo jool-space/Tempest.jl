@@ -102,7 +102,7 @@ end
 Evaluate an index graph on the CPU, value by value.
 """
 function interpret(graph::IndexGraph, inputs...)
-    arguments = filter(is_input, leaves(inputs))
+    arguments = filter(is_input, input_leaves(inputs))
     arrays = Vector{Any}(undef, length(graph.values))
     regions = recurrence_regions(graph)
     id = 1

@@ -772,7 +772,7 @@ julia> outputs(execute!(ex))
 Base.@nospecializeinfer function bind!(ex::Executable, @nospecialize(inputs...))
     taken!(ex)
     refuse_devices(ex.target, inputs, input_paths)
-    bind_leaves!(ex, leaves(ex.program.input_structure), leaves(inputs), () -> input_paths(inputs))
+    bind_leaves!(ex, leaves(ex.program.input_structure), input_leaves(inputs), () -> input_paths(inputs))
 end
 
 function bind!(ex::Executable, bindings::Pair{<:Integer}...)
@@ -780,7 +780,7 @@ function bind!(ex::Executable, bindings::Pair{<:Integer}...)
     refuse_devices(ex.target, map(last, bindings), _ -> binding_paths(bindings))
     positions, xs = Any[], Any[]
     for (j, x) in bindings
-        here, given = leaves(ex.program.input_structure[j]), leaves(x)
+        here, given = leaves(ex.program.input_structure[j]), input_leaves(x)
         length(here) == length(given) || throw(ArgumentError("expected $(length(here)) inputs, got $(length(given))"))
         append!(positions, here)
         append!(xs, given)
@@ -909,7 +909,7 @@ Passed(ex::Executable) = (n = length(ex.argument_devices);
 # other devices than the plan's throw.
 Base.@nospecializeinfer function bound(ex::Executable, @nospecialize(inputs))
     p = ex.program
-    positions, xs = leaves(p.input_structure), leaves(inputs)
+    positions, xs = leaves(p.input_structure), input_leaves(inputs)
     length(positions) == length(xs) || throw(ArgumentError("expected $(length(positions)) inputs, got $(length(xs))"))
     b = Passed(ex)
     values = ex.plan.graph.values
@@ -1060,7 +1060,7 @@ read_on(device, @nospecialize(x)) = (d = device_of(x)) === nothing || device ===
 # several devices is not planned yet. Asked before anything reads the arrays.
 function refuse_devices(target, @nospecialize(inputs), paths)
     plans_across_devices(target) && return
-    xs = leaves(inputs)
+    xs = input_leaves(inputs)
     devices = Union{Nothing, Int}[device_of(storage_leaf(x)) for x in xs]
     placed = unique(filter(!isnothing, [device_of(target); devices]))
     length(placed) <= 1 && return

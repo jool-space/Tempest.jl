@@ -207,7 +207,7 @@ Base.@nospecializeinfer on_device(@nospecialize(f), target::Target) = on_device(
 Base.@nospecializeinfer on_device(@nospecialize(f), ::Target, device) = f()
 
 function default_target(inputs)
-    for leaf in leaves(inputs)
+    for leaf in input_leaves(inputs)
         t = target_for(storage_leaf(leaf))
         t === nothing || return t
     end
