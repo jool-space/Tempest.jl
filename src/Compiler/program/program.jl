@@ -385,7 +385,9 @@ nested(@nospecialize(x::Vector)) = !(eltype(x) <: Number) || holds_traced(x)
 nested(@nospecialize(x::AbstractArray)) =
     holds_traced(x) || !(x isa TracedArray) && !(eltype(x) <: Number) && holds_element(TracedArray, x)
 
-parts(x) = NamedTuple{fieldnames(typeof(x))}(ntuple(k -> getfield(x, k), fieldcount(typeof(x))))
+fields_of(x) = NamedTuple{fieldnames(typeof(x))}(ntuple(k -> getfield(x, k), fieldcount(typeof(x))))
+
+parts(x) = fields_of(x)
 parts(x::AbstractVector) = Tuple(x)
 parts(x::AbstractArray) = Tuple(collect(selectdim(x, ndims(x), k)) for k in axes(x, ndims(x)))
 
@@ -487,16 +489,18 @@ Base.@nospecializeinfer tangent(f, @nospecialize(x::Parts)) = tangent_of(x, tang
 tangent(f, @nospecialize(x)) = nested(x) ? tangent_of(x, tangent(f, parts(x))) : f(x)
 
 # A struct's tangent from its parts' is their named tuple; a vector's is a
-# vector of them, in a structure the record of one.
+# vector of them, in a structure the record of one. A composite array opened by
+# field (NamedTuple parts on an AbstractArray) has no per-field tangent here.
 tangent_of(@nospecialize(x), parts) = parts
 tangent_of(@nospecialize(x::Vector), elements) = construct(Vector{Any}, elements)
-tangent_of(@nospecialize(x::Parts{<:Vector}), elements) = Parts{Vector{Any}}(elements)
+tangent_of(@nospecialize(x::Parts{<:Vector}), elements::Tuple) = Parts{Vector{Any}}(elements)
+tangent_of(@nospecialize(x::Parts{<:AbstractArray}), @nospecialize(parts::NamedTuple)) =
+    throw(ArgumentError("differentiate does not support composite array argument $(nameof(typeof(x).parameters[1])); take the gradient inside a compiled function (e.g. `compile((a, ...) -> Tempest.withgradient(...), a, ...)`)"))
 
 # Argument walks: as `leaves`, `structure_of` and `rebuild`, opening composite
 # array arguments by field at the leaf step via `argument_fields`. Walks of
 # in-trace values (`leaves`, `structure_of`, `rebuild`) never open them.
-fields_of(x) = NamedTuple{fieldnames(typeof(x))}(ntuple(k -> getfield(x, k), fieldcount(typeof(x))))
-argument_fields(@nospecialize(x)) = nothing
+argument_fields(@nospecialize(x)) = x isa AbstractArray && array_code(x) !== nothing ? fields_of(x) : nothing
 
 Base.@nospecializeinfer input_leaves(@nospecialize(x)) = input_leaves!(Any[], x)
 Base.@nospecializeinfer function input_leaves!(out, @nospecialize(x::Union{Tuple, NamedTuple}))
@@ -526,6 +530,21 @@ function rebuild_inputs(f, @nospecialize(x))
     rebuild(x) do @nospecialize(y)
         fs = argument_fields(y)
         fs === nothing ? f(y) : construct(typeof(y), rebuild_inputs(f, fs))
+    end
+end
+
+# Replace every composite array argument with its `array_code` applied to a
+# copy built around its fields' values, innermost first.
+function array_values(@nospecialize(x))
+    rebuild(x) do @nospecialize(y)
+        fs = argument_fields(y)
+        fs === nothing && return y
+        w = construct(typeof(y), array_values(fs))
+        v = array_code(y)(w)
+        v isa AbstractArray && size(v) == size(w) && eltype(v) === eltype(w) ||
+            throw(ArgumentError("array_code for $(typeof(y)) must return an array of element type $(eltype(w)) and size $(size(w)), got " *
+                (v isa AbstractArray ? "$(typeof(v)) of element type $(eltype(v)) and size $(size(v))" : "$(typeof(v))")))
+        v
     end
 end
 

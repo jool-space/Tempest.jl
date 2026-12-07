@@ -1811,6 +1811,9 @@ function traced_on(tape, @nospecialize(f), @nospecialize(args...))
     traced = rebuild_inputs(stand_in, args)
     position = Dict(id => k for (k, id) in enumerate(arguments))
     input_structure = input_structure_of(t -> t isa Union{Traced, TracedArray} ? position[t.id] : nothing, traced)
+    traced = array_values(traced)
+    input_handles = Base.IdSet{Any}(inputs)
+    computed = Tuple{TracedArray, Int}[(x, x.id) for x in leaves(traced) if x isa TracedArray && !(x in input_handles)]
     # A draw from a generator is made as `f` runs, so the program holds the
     # numbers drawn as constants. Only the global generator's are seen: its
     # state moves.
@@ -1845,6 +1848,11 @@ function traced_on(tape, @nospecialize(f), @nospecialize(args...))
         # `withgradient` returned for it.
         haskey(tape.adjoints, leaf) && haskey(position, tape.adjoints[leaf]) && push!(gradients, length(results) => position[tape.adjoints[leaf]])
         length(results)
+    end
+    # A composite array argument's values were computed from its fields rather
+    # than backed by mutable storage, so any write into them is refused.
+    for (x, id) in computed
+        x.id == id || throw(ArgumentError("cannot write into a composite array argument: Tempest computes its values from its fields and does not write back into the argument's fields"))
     end
     # An input `f` wrote holds what it wrote when the program ends, as the
     # caller's array does when `f` runs untraced: a result that replaces it.
