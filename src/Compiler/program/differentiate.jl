@@ -712,9 +712,10 @@ function normal_shift!(tape, m, moves)
     at
 end
 
-# The shifts among `range` the loss does not depend on, and the nodes their
-# rules read anew, at the normal shift. A node between two shifts is read as
-# it is.
+# The shifts the pass reads — nodes of `range` and nodes before `range` that a
+# kept node of `range` reads — that the loss does not depend on, and the nodes
+# their rules read anew, at the normal shift. A node between two shifts is read
+# as it is.
 function cancelled_shifts!(tape, loss, range, keep)
     readers = [Int[] for _ in tape.nodes]
     for id in range
@@ -723,8 +724,8 @@ function cancelled_shifts!(tape, loss, range, keep)
     end
     shifts = BitSet()
     at = Dict{Int, Int}()
-    for m in range
-        keep[m] && m != loss && tape.nodes[m].eltype <: AbstractFloat || continue
+    for m in 1:last(range)
+        (m in range || !isempty(readers[m])) && keep[m] && m != loss && tape.nodes[m].eltype <: AbstractFloat || continue
         moves = moves_from(tape, loss, m, readers)
         moves === nothing && continue
         push!(shifts, m)
