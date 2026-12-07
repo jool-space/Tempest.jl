@@ -660,7 +660,8 @@ Base.@nospecializeinfer function match!(b::Passed, @nospecialize(e), @nospeciali
                 d === nothing || return within(d, "[$k]")
             end
         else
-            Base.typename(typeof(x)) === Base.typename(T) || return Mismatch(e, x, String[])
+            X = typeof(x)
+            (X === T || same_struct_kind(T, X)) || return Mismatch(e, x, String[])
             for k in 1:nfields(parts)
                 d = match!(b, getfield(parts, k), getfield(x, k))
                 d === nothing || return within(d, ".$(keys(parts)[k])")
@@ -670,6 +671,20 @@ Base.@nospecializeinfer function match!(b::Passed, @nospecialize(e), @nospeciali
         isequal(e, x) || return Mismatch(e, x, String[])
     end
     nothing
+end
+
+# Whether struct type `X` has the same kind as `T`: same typename, and every
+# parameter that is not a field's declared type (so not checked by field) equal.
+Base.@nospecializeinfer function same_struct_kind(@nospecialize(T), @nospecialize(X))
+    tn = Base.typename(T)
+    Base.typename(X) === tn || return false
+    B = Base.unwrap_unionall(tn.wrapper)
+    tp, xp = T.parameters, X.parameters
+    for j in 1:length(tp)
+        is_field_parameter(B, j) && continue
+        tp[j] === xp[j] || return false
+    end
+    true
 end
 
 # Whether `x` is the input `e` describes, placed among `b`'s arrays at its
@@ -709,7 +724,12 @@ Base.@nospecializeinfer leaf_paths!(out, @nospecialize(x), path) = nested(x) ? l
 describe(x::InputType) = is_packed(x.eltype, x.bits) ?
     string("a ", x.bits, "-bit packed ", x.eltype, " array of size ", x.dims) :
     string("a ", x.eltype, " array of size ", x.dims)
-describe(x::Parts{T}) where {T} = string("a ", nameof(T))
+function describe(x::Parts{T}) where {T}
+    B = Base.unwrap_unionall(Base.typename(T).wrapper)
+    params = [sprint(show, T.parameters[j]; context = :limit => true)
+        for j in 1:length(T.parameters) if !is_field_parameter(B, j)]
+    isempty(params) ? string("a ", nameof(T)) : string("a ", nameof(T), "{", join(params, ", "), "}")
+end
 describe(x::Parts{<:Vector}) = string("a vector of ", length(x.parts))
 describe(x::Tuple) = string("a tuple of ", length(x))
 describe(x::NamedTuple) = string("a named tuple of ", join(keys(x), ", "))
