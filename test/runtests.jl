@@ -59,7 +59,7 @@ end
 # earlier test on its worker happened to load.
 const init_code = quote
     using Tempest, Test, NNlib, CUDACore, Einops
-    import ChainRulesCore, SpecialFunctions, Statistics, cuBLAS, cuDNN, cuTile
+    import BitPacking, ChainRulesCore, Microscaling, SpecialFunctions, Statistics, cuBLAS, cuDNN, cuTile
     include($(joinpath(@__DIR__, "setup.jl")))
 end
 
