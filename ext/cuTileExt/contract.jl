@@ -303,23 +303,11 @@ function oriented_claims(target, g::GroupView, facts, M, N, K, B)
     # strided axis are swept in turn, the longest piece that is one tiled and
     # every other piece an index per step, as attention's backward sweeps
     # grouped heads.
-    plain_found, plain_main = pieces(K, view_addresses(g), g.domain)
-    split_k = split_gathered_axes(g, K)
     split_m = split_gathered_axes(g, M)
     split_n = split_gathered_axes(g, N)
     has_mn_gather = split_m !== nothing || split_n !== nothing
     mn_modes = has_mn_gather ? (:gathered, :collapsed, :uncollapsed) : (:collapsed, :uncollapsed)
-    k_modes = if split_k !== nothing
-        # Summed axes carrying a gather (such as a paged KV cache's page axis)
-        # swept in turn at tile 1 let `view_of` emit block-offset strided tile
-        # loads over the affine inner piece instead of lane-by-lane gathers.
-        [split_k, (K, Vector{Int}[])]
-    elseif plain_main == 0 || length(plain_found) == 1
-        [(K, Vector{Int}[])]
-    else
-        [(K, Vector{Int}[]), (plain_found[plain_main], plain_found[1:end .!= plain_main])]
-    end
-    for (Kt, others) in k_modes, mode in mn_modes
+    for (Kt, others) in swept_modes(g, K; plain = true), mode in mn_modes
         Mt, Nt, grid = if mode === :collapsed
             (M, N, isempty(B) ? Vector{Int}[] : [B])
         elseif mode === :gathered

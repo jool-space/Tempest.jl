@@ -576,10 +576,9 @@ its own extent.
 """
 function default_schedule(g::GroupView, A, B, C, reduced)
     n(axes) = prod(k -> g.domain[k], axes; init = 1)
-    split = reduced == 1 ? split_gathered_axes(g, collect(A)) : reduced == 2 ? split_gathered_axes(g, collect(B)) : nothing
-    swept_main, swept_others = split === nothing ? (Int[], Vector{Int}[]) : split
-    a_axes = split !== nothing && reduced == 1 ? swept_main : collect(A)
-    b_axes = split !== nothing && reduced == 2 ? swept_main : collect(B)
+    a_axes, a_others = reduced == 1 ? first(swept_modes(g, A)) : (collect(A), Vector{Int}[])
+    b_axes, b_others = reduced == 2 ? first(swept_modes(g, B)) : (collect(B), Vector{Int}[])
+    swept_others = reduced == 1 ? a_others : b_others
     outer = prod(n, swept_others; init = 1)
     t = default_tiles((n(a_axes) * n(C), n(b_axes)), reduced; outer)
     tiling = [TileAxis(a_axes, n(a_axes), min(t.tile[1], nextpow(2, n(a_axes))), reduced in (1, 3)),
@@ -662,6 +661,22 @@ function split_gathered_axes(g::GroupView, axes)
     found, main = pieces(axes, addrs, g.domain)
     main > 0 && length(found) > 1 && any(k -> any(e -> coefficient(e, k) === nothing, addrs), axes) || return nothing
     (found[main], found[1:end .!= main])
+end
+
+# Candidate `(tiled, outer)` splits for a run of swept axes, shared by
+# `default_schedule`, `recomputing_claims`, and `oriented_claims`: try a
+# gathered split first (outer axes swept at tile 1 for `View.dynamic`) and fall
+# back to keeping `axes` whole; with `plain = true` (products), also try
+# non-gathered `pieces` after whole `axes`.
+function swept_modes(g::GroupView, axes; plain::Bool = false)
+    all_axes = collect(axes)
+    split = split_gathered_axes(g, all_axes)
+    split !== nothing && return [split, (all_axes, Vector{Int}[])]
+    if plain
+        found, main = pieces(all_axes, view_addresses(g), g.domain)
+        main > 0 && length(found) > 1 && return [(all_axes, Vector{Int}[]), (found[main], found[1:end .!= main])]
+    end
+    [(all_axes, Vector{Int}[])]
 end
 
 # Whether the generator can load every load of the group under a schedule,
@@ -923,9 +938,7 @@ function recomputing_claims(target, g::GroupView, A, B, C, reduced)
     n(axes) = prod(k -> g.domain[k], axes; init = 1)
     swept, kept = reduced == 1 ? (A, B) : (B, A)
     may_split = splittable(g, swept)
-    split_swept = split_gathered_axes(g, collect(swept))
-    candidates = split_swept === nothing ? [(collect(swept), Vector{Int}[])] : [split_swept, (collect(swept), Vector{Int}[])]
-    for (swept_main, swept_others) in candidates
+    for (swept_main, swept_others) in swept_modes(g, swept)
         other_steps = prod(n, swept_others; init = 1)
         found = Claim[]
         for (ts, tk) in unique((min(ts, nextpow(2, n(swept_main))), min(tk, nextpow(2, n(kept)))) for (ts, tk) in RECOMPUTING_TILES)

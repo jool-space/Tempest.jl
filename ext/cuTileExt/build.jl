@@ -1021,8 +1021,7 @@ function build_claim(::cuTileGenerator, claim::Claim, target, g::GroupView, buff
         e = get!(EMITTED, key, Emitted(kernels, workspaces, Any[Tempest.Compiler.GeneratedSource(source(k)) for k in kernels], numbers), asked)
     end
     try
-        launch_kernels(e, order, buffers, claim.schedule, target; check_spill,
-            recomputing = claim.schedule.sketch === :product && has_recomputed_sweep(c))
+        launch_kernels(e, order, buffers, claim.schedule, target; check_spill)
     catch err
         err isa Implement.SpillFallback && record_spill!(g, claim.schedule)
         rethrow()
@@ -1031,7 +1030,7 @@ end
 
 # The kernels of `e` launched on the values of a group whose `numbering` is
 # `order`.
-function launch_kernels(e::Emitted, order, buffers, schedule, target; check_spill::Bool = true, recomputing::Bool = false)
+function launch_kernels(e::Emitted, order, buffers, schedule, target; check_spill::Bool = true)
     value(v) = order[e.numbers[v]]
     # Of each workspace's element type: a table of `Any`, filled by a loop, so
     # that it is made by code compiled once whatever the types.
@@ -1054,19 +1053,6 @@ function launch_kernels(e::Emitted, order, buffers, schedule, target; check_spil
             launch = tile_launch(f, arrays, k.grid, occupancy, workers)
             spilled = local_bytes(launch.fun)
         end
-        # A recomputing product at default worker warps (4) that spills past
-        # `SPILL_THRESHOLD` can often fit cleanly in 8 worker warps (doubling
-        # the CTA register file) without architecture-fitted static budget
-        # constants; try 8 before refusing the schedule.
-        widened = false
-        if spilled > SPILL_THRESHOLD && k.uses_workers && recomputing &&
-                occupancy === nothing && workers === nothing && named_options() === nothing
-            launch8 = tile_launch(f, arrays, k.grid, occupancy, 8)
-            spilled8 = local_bytes(launch8.fun)
-            if spilled8 < spilled
-                launch, spilled, widened = launch8, spilled8, true
-            end
-        end
         # Where each value's array starts among the parameters: after the
         # kernel function's captured values and the arrays before it.
         at = length(flatten!(Any[], f))
@@ -1079,16 +1065,12 @@ function launch_kernels(e::Emitted, order, buffers, schedule, target; check_spil
             end
             at += length(flatten!(Any[], a))
         end
-        (launch, places, spilled, widened)
+        (launch, places, spilled)
     end
-    shown = any(b -> b[4], built) ?
-        TileSchedule(schedule.sketch, schedule.tiling, schedule.splits, schedule.occupancy, schedule.swizzle, schedule.precision,
-            ProductOptions(8, schedule.options.transposes, schedule.options.inner)) :
-        schedule
-    result = (TileRun(first.(built), getindex.(built, 2), (scratch, buffers)), BuiltTiles(shown, e.kernels))
-    max_spill = maximum(b -> b[3], built; init = 0)
+    result = (TileRun(first.(built), getindex.(built, 2), (scratch, buffers)), BuiltTiles(schedule, e.kernels))
+    max_spill = maximum(last, built; init = 0)
     if max_spill > SPILL_THRESHOLD
-        worst = argmax(b -> b[3], built)
+        worst = built[argmax(last.(built))]
         regs = register_count(worst[1].fun)
         throw(Implement.SpillFallback("cuTile kernel spilled $max_spill bytes/thread to local memory ($regs registers/thread)", result, max_spill))
     end
