@@ -158,15 +158,29 @@ end
     @test SCALED_HOST_READS[] == 0
     @test nval ≈ ref_nval && nga isa Matrix{Float32} && nga ≈ ref_nga && ngb ≈ ref_ngb
 
-    # `differentiate(p)` and eager `withgradient` / `gradient` on host arrays refuse
-    # composite array arguments and point to taking the gradient inside a compiled function.
+    # Eager `withgradient` / `gradient` on host composite arrays returns the dense gradient
+    # without reading elements on the host; zero-array and scalar-only calls work too.
+    SCALED_HOST_READS[] = 0
+    eval_w, (ega_w, egb_w) = T.withgradient(loss, w, x)
+    @test SCALED_HOST_READS[] == 0
+    @test eval_w ≈ ref_val && ega_w isa Matrix{Float32} && ega_w ≈ ref_ga && egb_w ≈ ref_gb
+    SCALED_HOST_READS[] = 0
+    gga_w, ggb_w = T.gradient(loss, w, x)
+    @test SCALED_HOST_READS[] == 0
+    @test gga_w isa Matrix{Float32} && gga_w ≈ ref_ga && ggb_w ≈ ref_gb
+    SCALED_HOST_READS[] = 0
+    eval_n, (ega_n, egb_n) = T.withgradient(loss, nested_w, x)
+    @test SCALED_HOST_READS[] == 0
+    @test eval_n ≈ ref_nval && ega_n isa Matrix{Float32} && ega_n ≈ ref_nga && egb_n ≈ ref_ngb
+    @test T.withgradient(() -> 3.0) == (val = 3.0, grad = ())
+    @test T.withgradient(a -> 2a, 3.0) == (val = 6.0, grad = (nothing,))
+
+    # `differentiate(p)` keeps its refusal for composite array arguments.
     p = trace(a -> sum(abs2, a), w)
-    @test occursin("inside a compiled function", message(() -> differentiate(p)))
+    @test occursin("differentiate does not support composite array argument ScaledArray", message(() -> differentiate(p)))
     pn = trace(a -> sum(abs2, a), nested_w)
     @test occursin("differentiate does not support composite array argument ScaledArray",
         message(() -> differentiate(pn)))
-    @test occursin("inside a compiled function", message(() -> T.withgradient(loss, w, x)))
-    @test occursin("inside a compiled function", message(() -> T.gradient(loss, w, x)))
 
     # Wrong `array_code` declarations (wrong size, wrong eltype, non-array) are refused.
     @test occursin("must return an array of element type Float32 and size (6, 4)",

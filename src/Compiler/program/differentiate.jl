@@ -712,9 +712,10 @@ function normal_shift!(tape, m, moves)
     at
 end
 
-# The shifts among `range` the loss does not depend on, and the nodes their
-# rules read anew, at the normal shift. A node between two shifts is read as
-# it is.
+# The shifts the pass reads — nodes of `range` and nodes before `range` that a
+# kept node of `range` reads — that the loss does not depend on, and the nodes
+# their rules read anew, at the normal shift. A node between two shifts is read
+# as it is.
 function cancelled_shifts!(tape, loss, range, keep)
     readers = [Int[] for _ in tape.nodes]
     for id in range
@@ -723,8 +724,8 @@ function cancelled_shifts!(tape, loss, range, keep)
     end
     shifts = BitSet()
     at = Dict{Int, Int}()
-    for m in range
-        keep[m] && m != loss && tape.nodes[m].eltype <: AbstractFloat || continue
+    for m in 1:last(range)
+        (m in range || !isempty(readers[m])) && keep[m] && m != loss && tape.nodes[m].eltype <: AbstractFloat || continue
         moves = moves_from(tape, loss, m, readers)
         moves === nothing && continue
         push!(shifts, m)
@@ -881,7 +882,8 @@ gradient(@nospecialize(f), @nospecialize(args...)) = withgradient(f, args...).gr
 
 The value of `f(args...)`, a number, and its gradient with respect to each
 argument, as `gradient` returns it, as Zygote's `withgradient` does. On Julia
-arrays this is `interpret(differentiate(trace(f, args...)), args...)`.
+arrays it traces the same in-program differentiation and interprets the
+resulting program.
 
 In traced code it differentiates `f` where it is called, so a training step
 is a function like any other, traced and prepared as one program:
@@ -901,10 +903,13 @@ function withgradient(@nospecialize(f), @nospecialize(args...))
     # nothing (see `named`): read, it is refused.
     traced = filter(x -> x isa Union{Traced, TracedArray} && !stale(x), leaves((args, parts(f))))
     if isempty(traced)
-        value, gradients... = interpret(differentiate(trace(f, args...)), args...)
-        return (val = value, grad = gradients)
+        program = with_tape(tape -> first(traced_on(tape, (xs...) -> withgradient_on(tape, f, xs), args...)))
+        return interpret(program, args...)
     end
-    tape = first(traced).tape
+    withgradient_on(first(traced).tape, f, args)
+end
+
+function withgradient_on(tape::Tape, @nospecialize(f), @nospecialize(args))
     # Each floating-point array enters as a node of its own, whose cotangent
     # the pass collects: the node the stand-in starts at, before `f` writes it.
     entered = Tuple{TracedArray, Any, Int}[]
@@ -932,7 +937,7 @@ function withgradient(@nospecialize(f), @nospecialize(args...))
     # memory hold: these are moved to the rolled nodes, which follow the
     # function's as they were, so that a value the function left where it
     # outlives it, in a `Ref` say, is still what it was (see `roll!`).
-    held = [y for x in traced if x isa TracedArray for y in sharing(x)]
+    held = [y for x in leaves((args, parts(f))) if x isa TracedArray && !stale(x) for y in sharing(x)]
     arrays = [first.(entered); held]
     if isempty(tape.steps)
         place = roll!(tape, start, [value.id; map(y -> y.id, arrays)])

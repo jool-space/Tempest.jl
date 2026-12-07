@@ -192,6 +192,14 @@ end
     @test last(interpret(d, x)) ≈ last(T.gradient(x -> sum(T.logsumexp(x; dims = 1) .* w), x))
     @test compares(differentiate(trace(x -> (m = maximum(x; dims = 1); sum(m .+ log.(sum(exp.(x .- m); dims = 1))) + sum(m)), x)))
     @test T.gradient((x, b) -> sum(softmax_columns(x .+ b) .* t), x, b)[2] == zero(b)
+    # The same shift taken inside a compiled function, passed or closed over.
+    @test T.compile((x, b) -> T.gradient((a, s) -> sum(softmax_columns(a .+ s) .* t), x, b), x, b)(x, b)[2] == zero(b)
+    shifted_softmax(a, s) = (e = exp.(a .- s); sum((e ./ sum(e; dims = 1)) .* t))
+    p_closed = trace((x, b) -> T.gradient(a -> shifted_softmax(a, b), x)[1], x, b)
+    eager_closed = T.gradient(a -> shifted_softmax(a, b), x)[1]
+    @test !any(id -> id in p_closed.backward && p_closed.nodes[id].op isa C.Map && p_closed.nodes[id].op.f === (/), eachindex(p_closed.nodes))
+    @test interpret(p_closed, x, b) == eager_closed
+    @test T.compile((x, b) -> T.gradient(a -> shifted_softmax(a, b), x)[1], x, b)(x, b) ≈ eager_closed
 end
 
 # A Julia array a function closes over is a constant factor of the products it
