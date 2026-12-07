@@ -663,19 +663,18 @@ function split_gathered_axes(g::GroupView, axes)
     (found[main], found[1:end .!= main])
 end
 
-# Candidate `(tiled, outer)` splits for a run of swept axes, shared by
-# `default_schedule`, `recomputing_claims`, and `oriented_claims`: try a
-# gathered split first (outer axes swept at tile 1 for `View.dynamic`) and fall
-# back to keeping `axes` whole; with `plain = true` (products), also try
-# non-gathered `pieces` after whole `axes`.
-function swept_modes(g::GroupView, axes; plain::Bool = false)
+# Candidate `(tiled, outer)` splits for a run of swept axes. A gathered split
+# comes first because leaving the gathered axis collapsed still passes
+# `loadable` via lane-by-lane gathers, whereas sweeping the gathered piece at
+# tile one emits block-offset strided tile loads (`View.dynamic`). Non-gathered
+# `pieces` come after keeping `axes` whole, as a fallback when collapsed axes
+# do not chain as one view.
+function swept_modes(g::GroupView, axes)
     all_axes = collect(axes)
     split = split_gathered_axes(g, all_axes)
     split !== nothing && return [split, (all_axes, Vector{Int}[])]
-    if plain
-        found, main = pieces(all_axes, view_addresses(g), g.domain)
-        main > 0 && length(found) > 1 && return [(all_axes, Vector{Int}[]), (found[main], found[1:end .!= main])]
-    end
+    found, main = pieces(all_axes, view_addresses(g), g.domain)
+    main > 0 && length(found) > 1 && return [(all_axes, Vector{Int}[]), (found[main], found[1:end .!= main])]
     [(all_axes, Vector{Int}[])]
 end
 

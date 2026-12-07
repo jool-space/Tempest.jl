@@ -307,7 +307,7 @@ function oriented_claims(target, g::GroupView, facts, M, N, K, B)
     split_n = split_gathered_axes(g, N)
     has_mn_gather = split_m !== nothing || split_n !== nothing
     mn_modes = has_mn_gather ? (:gathered, :collapsed, :uncollapsed) : (:collapsed, :uncollapsed)
-    for (Kt, others) in swept_modes(g, K; plain = true), mode in mn_modes
+    for (Kt, others) in swept_modes(g, K), mode in mn_modes
         Mt, Nt, grid = if mode === :collapsed
             (M, N, isempty(B) ? Vector{Int}[] : [B])
         elseif mode === :gathered
