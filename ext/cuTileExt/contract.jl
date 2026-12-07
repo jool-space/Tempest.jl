@@ -84,12 +84,10 @@ const MAX_REGS_PER_THREAD = 255
 const SM_REGISTER_BYTES = 65536 * 4
 cta_register_bytes(workers) = something(workers, DEFAULT_WORKERS) * WARP_SIZE * MAX_REGS_PER_THREAD * 4
 
-# A gathered load materializes extra per-lane address state: an elementwise
-# gather holds both an Int32 lane index and a 64-bit pointer per lane, while a
-# dynamic-offset `View` (such as a paged KV block whose base offset is loaded
-# from a table at runtime) keeps live index/base registers alongside the tile.
+# An elementwise gathered load (not a block-offset strided `View`) also
+# materializes an Int32 lane index tile and a 64-bit pointer per lane.
 load_lane_bytes(c::Context, t::Load) =
-    value_elem_bytes(c.g.values[t.value]) + (gathers(t) ? (load_view(c, t.value, t.index) === nothing ? sizeof(Int32) + sizeof(Ptr{Cvoid}) : sizeof(Int32)) : 0)
+    value_elem_bytes(c.g.values[t.value]) + (gathers(t) && load_view(c, t.value, t.index) === nothing ? sizeof(Int32) + sizeof(Ptr{Cvoid}) : 0)
 
 # Whether a product schedule lowers its main product to full-precision Float32
 # CUDA-core FFMA (rather than Tensor Core MMA for half types or TF32).
@@ -115,9 +113,6 @@ has_recomputed_sweep(c::Context) =
 #   Tensor Core MMA, holding operand fragments in registers (~3/8 of the CTA
 #   register file at K ≤ 16, and 1/4 when K > 16 unrolls FFMA operands across
 #   the accumulator).
-# - Narrow half/TF32 recomputing sweeps (`min(M, N) < 16` with `K > 16`, such
-#   as GQA decode) pad both inner and outer `muladd` tiles to 16 and keep their
-#   operands in registers, tightening the sweep budget to 3/16 of the CTA file.
 # - On pre-Hopper architectures (Ampere/Ada, < sm_90, without TMA/WGMMA),
 #   `mma.sync` holds fragments in thread registers: sweeps recomputing a fold
 #   take the 3/8 sweep budget, and fused epilogues take half the CTA budget.
@@ -128,8 +123,6 @@ function product_register_limit(c::Context; sweep::Bool = true, pre_hopper::Bool
     limit = occ > 1 ? min(raw ÷ occ, SM_REGISTER_BYTES * w ÷ ((w + PRODUCER_WARPS) * occ)) : raw
     if sweep && product_full_precision(c)
         limit = c.s.tiling[2].tile > 16 ? limit ÷ 4 : (limit * 3) ÷ 8
-    elseif sweep && has_recomputed_sweep(c) && min(c.s.tiling[1].tile, c.s.tiling[3].tile) < 16 && c.s.tiling[2].tile > 16
-        limit = (limit * 3) ÷ 16
     elseif pre_hopper
         if sweep && has_recomputed_sweep(c)
             limit = (limit * 3) ÷ 8

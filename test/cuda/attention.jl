@@ -566,18 +566,20 @@ end
     slots_for(pos_h, bt = bt_h) = [pos_h[t, b] > 0 ? Int32((bt[fld1(pos_h[t, b], P), b] - 1) * P + mod1(pos_h[t, b], P)) : scratch_slot
         for t in axes(pos_h, 1), b in axes(pos_h, 2)]
 
-    for (label, Hq, Hkv, pos_h) in (
-        ("GQA decode", 8, 2, Int32[37 128 0 490]),
-        ("GQA prefill", 8, 2, hcat(Int32.(1:64), Int32.(1:64), vcat(Int32.(1:25), zeros(Int32, 39)), zeros(Int32, 64))),
-        ("MHA decode", 2, 2, Int32[37 128 0 490]),
+    Ext = Base.get_extension(Tempest, :cuTileExt)
+    for (label, dh, Hq, Hkv, pos_h) in (
+        ("GQA decode", Dh, 8, 2, Int32[37 128 0 490]),
+        ("GQA decode Dh=128", 128, 8, 2, Int32[37 128 0 490]),
+        ("GQA prefill", Dh, 8, 2, hcat(Int32.(1:64), Int32.(1:64), vcat(Int32.(1:25), zeros(Int32, 39)), zeros(Int32, 64))),
+        ("MHA decode", Dh, 2, 2, Int32[37 128 0 490]),
     )
         @testset "$label" begin
             Tlen = size(pos_h, 1)
-            K0 = BFloat16.(single(data(Dh, P * Np, Hkv; scale = 0.2)))
-            V0 = BFloat16.(single(data(Dh, P * Np, Hkv; scale = 0.2)))
-            q = BFloat16.(single(data(Dh, Hq, Tlen, B; scale = 0.1)))
-            k = BFloat16.(single(data(Dh, Hkv, Tlen, B; scale = 0.2)))
-            v = BFloat16.(single(data(Dh, Hkv, Tlen, B; scale = 0.2)))
+            K0 = BFloat16.(single(data(dh, P * Np, Hkv; scale = 0.2)))
+            V0 = BFloat16.(single(data(dh, P * Np, Hkv; scale = 0.2)))
+            q = BFloat16.(single(data(dh, Hq, Tlen, B; scale = 0.1)))
+            k = BFloat16.(single(data(dh, Hkv, Tlen, B; scale = 0.2)))
+            v = BFloat16.(single(data(dh, Hkv, Tlen, B; scale = 0.2)))
             sl_h = slots_for(pos_h)
             K_ref, V_ref = Float32.(K0), Float32.(V0)
             want = Ops.paged_attention!(K_ref, V_ref, Float32.(q), Float32.(k), Float32.(v), bt_h, sl_h, pos_h, P)
@@ -593,6 +595,7 @@ end
             @test length(ex.storage.donated) == 2 && isempty(ex.storage.staged)
             @test all(k -> !(k isa C.FloorKernels), ex.kernels)
             @test all(d -> d === nothing || isempty(d.failed), ex.decisions)
+            @test all(r -> !(r isa Ext.TileRun) || all(l -> Ext.local_bytes(l.fun) <= Ext.SPILL_THRESHOLD, r.launches), ex.launches)
             @test any(k -> occursin("online softmax", string(k)) && occursin("masked steps skipped", string(k)), ex.kernels)
             got = Array(prog(Kd, Vd, qd, kd, vd, btd, sld, posd))
             @test all(isfinite, got)
@@ -650,5 +653,40 @@ end
         got = Array(prog(Kd, Vd, args...))
         @test all(isfinite, got)
         @test agree([got], [want]; rtol = 2.0e-2)
+    end
+
+    # Two mask classes in one sweep (`class_steps!`) recomputing over the same
+    # paged KV pool: hoisted dynamic offsets stay scoped to each class's branch
+    # and never leak into sibling branches or post-loop code.
+    @testset "paged KV with multiple mask classes" begin
+        Hq, Hkv = 8, 2
+        function two_classes(K_pool, V_pool, q, bt, lo, hi)
+            Dh, total, Hkv = size(K_pool)
+            Np = total ÷ P
+            Mp = size(bt, 1)
+            K = reshape(K_pool, Dh, P, Np, Hkv)[:, :, bt, :]
+            V = reshape(V_pool, Dh, P, Np, Hkv)[:, :, bt, :]
+            kp = reshape(1:(P * Mp), P, Mp, 1, 1, 1)
+            s = C.contract(K, reshape(eltype(K).(q), Dh, Hq ÷ Hkv, Hkv, B),
+                (1, 2, 3, 4, 5), (1, 6, 5, 4), (2, 3, 6, 5, 4)) ./ sqrt(Float32(Dh))
+            s1 = ifelse.(kp .<= reshape(hi, 1, 1, 1, 1, B), s, typemin(eltype(s)))
+            s2 = ifelse.(kp .>= reshape(lo, 1, 1, 1, 1, B), s, typemin(eltype(s)))
+            o1 = C.contract(V, exp.(s1 .- T.logsumexp(s1; dims = (1, 2))),
+                (1, 2, 3, 4, 5), (2, 3, 6, 5, 4), (1, 6, 5, 4))
+            o2 = C.contract(V, exp.(s2 .- T.logsumexp(s2; dims = (1, 2))),
+                (1, 2, 3, 4, 5), (2, 3, 6, 5, 4), (1, 6, 5, 4))
+            reshape(o1 .+ o2, Dh, Hq, B)
+        end
+        K0 = BFloat16.(single(data(Dh, P * Np, Hkv; scale = 0.2)))
+        V0 = BFloat16.(single(data(Dh, P * Np, Hkv; scale = 0.2)))
+        q = BFloat16.(single(data(Dh, Hq, B; scale = 0.1)))
+        lo_h = Int32[200, 100, 300, 64]
+        hi_h = Int32[300, 400, 500, 256]
+        p = trace(two_classes, K0, V0, q, bt_h, lo_h, hi_h)
+        target = T.CUDATarget(T.cuTileGenerator())
+        ex = prepare(p, map(CuArray, (K0, V0, q, bt_h, lo_h, hi_h))...; target, recompute = streaming(p, target))
+        @test all(k -> !(k isa C.FloorKernels), ex.kernels)
+        @test any(k -> occursin("folds stepping by their masks", string(k)), ex.kernels)
+        @test agree(C.leaves(outputs(execute!(ex))), [interpret(p, K0, V0, q, bt_h, lo_h, hi_h)]; rtol = 2.0e-2)
     end
 end
