@@ -633,7 +633,7 @@ end
 # One phase of a split schedule: blocks over the kept tiles and the splits,
 # each summing its chunk of the swept axis into partial states.
 function split_phase_kernel(c::Context, phase, earlier, workspaces, slots)
-    k = TileKernel("partial states", (); uses_occupancy = true)
+    k = TileKernel("partial states", (); uses_occupancy = true, uses_workers = true)
     st = k.body
     indices, grid, _, _ = block_indices!(st, c; limit = 2)
     push!(st, :(part = $(ct.bid)($(length(grid) + 1))))
