@@ -211,8 +211,10 @@ struct Context
     s::TileSchedule
     held::Dict{Int, Tuple{Symbol, Vector{Int}, Tuple}}
     approx::Bool
+    offsets::Dict{Any, Symbol}
 end
-Context(g, s; approx::Bool = false) = Context(g, s, Dict{Int, Tuple{Symbol, Vector{Int}, Tuple}}(), approx)
+Context(g, s, held, approx) = Context(g, s, held, approx, Dict{Any, Symbol}())
+Context(g, s; approx::Bool = false) = Context(g, s, Dict{Int, Tuple{Symbol, Vector{Int}, Tuple}}(), approx, Dict{Any, Symbol}())
 
 tile(c::Context) = tiles(c.s)
 groups(c::Context) = groups(c.s)
@@ -450,6 +452,8 @@ end
 function offset_at(k, c::Context, v::View, @nospecialize(indices))
     v.dynamic === nothing && return nothing
     stepped = in_steps(v.dynamic, v.align)
+    key = (is_local(v), stepped)
+    haskey(c.offsets, key) && return c.offsets[key]
     :(Int32(1) + $(is_local(v) ? block_number(k, c, stepped, indices) : block_scalar(k, c, stepped, indices)))
 end
 
@@ -1170,7 +1174,7 @@ function fold_context(c::Context, t::Recomputed; lanes = INNER_TILE, chosen = la
     inner = [TileAxis([base + j], e, min(nextpow(2, e), lanes), true) for (j, e) in enumerate(t.extents)]
     s = c.s
     e = Context(GroupView(c.g.kind, (c.g.domain..., t.extents...), c.g.values),
-        TileSchedule(s.sketch, [s.tiling; inner], s.splits, s.occupancy, s.swizzle, s.precision), c.held, c.approx)
+        TileSchedule(s.sketch, [s.tiling; inner], s.splits, s.occupancy, s.swizzle, s.precision), c.held, c.approx, copy(c.offsets))
     chosen && return e
     f = c.g.values[t.value].fold
     if bilinear_over(e, f, t.body, length(s.tiling) + 1) !== nothing
@@ -1290,6 +1294,28 @@ Base.@nospecializeinfer function hoist_folds!(k, st, c::Context, @nospecialize(r
     end
 end
 
+# Block-level dynamic offsets of loads in `roots` that do not move along tile
+# axes `along` are computed once into `st` and recorded in `c.offsets`, so a
+# sweep step's inner folds and outer loads (such as paged K and V sharing one
+# `block_table` lookup) read each offset once.
+Base.@nospecializeinfer function hoist_offsets!(k, st, c::Context, @nospecialize(roots), @nospecialize(indices), along = (); parent::Union{Nothing, Context} = nothing)
+    axes = reduce(vcat, (c.s.tiling[q].axes for q in along); init = Int[])
+    for s in subterms(roots)
+        s isa Load || continue
+        v = load_view(c, s.value, s.index)
+        v isa View && v.dynamic !== nothing || continue
+        moves = is_local(v) ? any(q -> mentions(v.dynamic, q), along) : any(a -> mentions(v.dynamic, a), axes)
+        moves && continue
+        stepped = in_steps(v.dynamic, v.align)
+        key = (is_local(v), stepped)
+        haskey(c.offsets, key) && continue
+        sym = gensym(:off)
+        push!(st, :($sym = $(offset_at(k, c, v, indices))))
+        c.offsets[key] = sym
+        parent === nothing || (parent.offsets[key] = sym)
+    end
+end
+
 # A recomputed fold at block indices `indices`, as a tile over the tiling. One
 # that reads a tile the kernel holds along its reduced axis is unrolled, each
 # step reading its piece of the tile, as `extract` takes pieces known when the
@@ -1321,6 +1347,12 @@ Base.@nospecializeinfer function emit_fold!(k, st, c::Context, t::Recomputed, @n
     roots = unique(step_roots(e, f, t.body, sums))
     once = Dict{Term, Any}()
     hoist_folds!(k, st, e, roots, once, (indices..., Int32(1)), (p,))
+    # Hoist block-level dynamic offsets (such as a paged KV cache's page table
+    # lookup) that do not move along the inner fold's axis `p`, so the inner
+    # loop and enclosing step reuse one scalar offset instead of reloading it.
+    if steps > 1 && !unrolled
+        hoist_offsets!(k, st, e, roots, (indices..., Int32(1)), (p,); parent = c)
+    end
     shape = Base.setindex(spanned_shape(e, t.body), tp, p)
     direct = sums === nothing && steps == 1
     acc = sums !== nothing ? sum_accumulators!(st, e, f, t.body, sums, p, gensym(:acc)) : [gensym(:acc) for _ in fold_init(f, A)]

@@ -529,3 +529,126 @@ end
     @test agree([y], [y′]; rtol = 1.0e-4)
     @test isinf.(s) == isinf.(s′) && agree([s[isfinite.(s)]], [s′[isfinite.(s′)]]; rtol = 1.0e-4)
 end
+
+# Dense recomputing sweep with few kept blocks splits along the swept key axis
+# (#47), matching the interpreter across runtime sequence lengths.
+@testset "dense recomputing sweep splits when kept blocks are few" begin
+    function mha_decode(q, k, v, len)
+        s = Einops.@einsum(k, eltype(k).(q), "d h c b, d h t b -> c h t b") ./ sqrt(Float32(size(k, 1)))
+        s = ifelse.(axes(k, 3) .<= reshape(len, 1, 1, 1, :), s, typemin(eltype(s)))
+        Einops.@einsum(v, exp.(s .- T.logsumexp(s; dims = 1)), "d h c b, c h t b -> d h t b")
+    end
+    q = BFloat16.(single(data(64, 4, 1, 1; scale = 0.1)))
+    k = BFloat16.(single(data(64, 4, 512, 1; scale = 0.2)))
+    v = BFloat16.(single(data(64, 4, 512, 1; scale = 0.2)))
+    len = Int32[137]
+    p = trace(mha_decode, q, k, v, len)
+    target = T.CUDATarget(T.cuTileGenerator())
+    ex = prepare(p, map(CuArray, (q, k, v, len))...; target, recompute = streaming(p, target))
+    @test all(k -> !(k isa C.FloorKernels), ex.kernels)
+    @test any(k -> occursin("split", string(k)) && occursin("online softmax", string(k)) && occursin("masked steps skipped", string(k)), ex.kernels)
+    for m in (Int32[137], Int32[512], Int32[1])
+        bind!(ex, 4 => CuArray(m))
+        @test agree(C.leaves(outputs(execute!(ex))), [interpret(p, q, k, v, m)]; rtol = 2.0e-2)
+    end
+end
+
+# Paged KV attention over a shared 3D physical pool `(Dh, P * Np, Hkv)` reshaped
+# to `(Dh, P, Np, Hkv)` on read and indexed through `block_table::(Mp, B)`.
+# Splitting the gathered page axis out of `(s, p)` lets `view_of` emit block-
+# offset strided tile loads (`View.dynamic`) with `masked steps skipped` and
+# `online softmax`, donating the physical pool in place across GQA decode,
+# prefill, MHA (`G = 1`), and relative-bias + sink (Inkling-2) attention.
+@testset "paged KV attention on cuTile" begin
+    Dh, P, Mp, Np, B = 64, 32, 16, 128, 4
+    scratch_slot = Int32((Np - 1) * P + 1)
+    bt_h = reshape(Int32.(mod1.((1:(Mp * B)) .* 7 .+ 3, Np - 1)), Mp, B)
+    slots_for(pos_h, bt = bt_h) = [pos_h[t, b] > 0 ? Int32((bt[fld1(pos_h[t, b], P), b] - 1) * P + mod1(pos_h[t, b], P)) : scratch_slot
+        for t in axes(pos_h, 1), b in axes(pos_h, 2)]
+
+    for (label, Hq, Hkv, pos_h) in (
+        ("GQA decode", 8, 2, Int32[37 128 0 490]),
+        ("GQA prefill", 8, 2, hcat(Int32.(1:64), Int32.(1:64), vcat(Int32.(1:25), zeros(Int32, 39)), zeros(Int32, 64))),
+        ("MHA decode", 2, 2, Int32[37 128 0 490]),
+    )
+        @testset "$label" begin
+            Tlen = size(pos_h, 1)
+            K0 = BFloat16.(single(data(Dh, P * Np, Hkv; scale = 0.2)))
+            V0 = BFloat16.(single(data(Dh, P * Np, Hkv; scale = 0.2)))
+            q = BFloat16.(single(data(Dh, Hq, Tlen, B; scale = 0.1)))
+            k = BFloat16.(single(data(Dh, Hkv, Tlen, B; scale = 0.2)))
+            v = BFloat16.(single(data(Dh, Hkv, Tlen, B; scale = 0.2)))
+            sl_h = slots_for(pos_h)
+            K_ref, V_ref = Float32.(K0), Float32.(V0)
+            want = Ops.paged_attention!(K_ref, V_ref, Float32.(q), Float32.(k), Float32.(v), bt_h, sl_h, pos_h, P)
+            K_ref_bf, V_ref_bf = copy(K0), copy(V0)
+            Ops.write_paged_kv!(K_ref_bf, k, sl_h)
+            Ops.write_paged_kv!(V_ref_bf, v, sl_h)
+
+            Kd, Vd = CuArray(K0), CuArray(V0)
+            qd, kd, vd, btd, sld, posd = map(CuArray, (q, k, v, bt_h, sl_h, pos_h))
+            prog = T.compile((K, V, q, k, v, bt, sl, pos) -> Ops.paged_attention!(K, V, q, k, v, bt, sl, pos, P),
+                Kd, Vd, qd, kd, vd, btd, sld, posd)
+            ex = prog.executable
+            @test length(ex.storage.donated) == 2 && isempty(ex.storage.staged)
+            @test all(k -> !(k isa C.FloorKernels), ex.kernels)
+            @test all(d -> d === nothing || isempty(d.failed), ex.decisions)
+            @test any(k -> occursin("online softmax", string(k)) && occursin("masked steps skipped", string(k)), ex.kernels)
+            got = Array(prog(Kd, Vd, qd, kd, vd, btd, sld, posd))
+            @test all(isfinite, got)
+            @test agree([got], [want]; rtol = 2.0e-2)
+            # Active slots written match reference; unused pool pages untouched.
+            @test Array(Kd)[:, 1:(P * (Np - 1)), :] == K_ref_bf[:, 1:(P * (Np - 1)), :]
+            @test Array(Vd)[:, 1:(P * (Np - 1)), :] == V_ref_bf[:, 1:(P * (Np - 1)), :]
+        end
+    end
+
+    # Single-page context (Mp = 1, P = 32): every swept axis has one tile
+    # (`step_indices` with no active swept axis) and still produces exact output.
+    @testset "single-page context" begin
+        Hq, Hkv = 8, 2
+        bt1 = bt_h[1:1, :]
+        pos_h = Int32[5 32 0 17]
+        sl_h = slots_for(pos_h, bt1)
+        K0 = BFloat16.(single(data(Dh, P * Np, Hkv; scale = 0.2)))
+        V0 = BFloat16.(single(data(Dh, P * Np, Hkv; scale = 0.2)))
+        q = BFloat16.(single(data(Dh, Hq, 1, B; scale = 0.1)))
+        k = BFloat16.(single(data(Dh, Hkv, 1, B; scale = 0.2)))
+        v = BFloat16.(single(data(Dh, Hkv, 1, B; scale = 0.2)))
+        want = Ops.paged_attention!(Float32.(K0), Float32.(V0), Float32.(q), Float32.(k), Float32.(v), bt1, sl_h, pos_h, P)
+        Kd, Vd = CuArray(K0), CuArray(V0)
+        args = map(CuArray, (q, k, v, bt1, sl_h, pos_h))
+        prog = T.compile((K, V, q, k, v, bt, sl, pos) -> Ops.paged_attention!(K, V, q, k, v, bt, sl, pos, P), Kd, Vd, args...)
+        @test all(k -> !(k isa C.FloorKernels), prog.executable.kernels)
+        @test agree([Array(prog(Kd, Vd, args...))], [want]; rtol = 2.0e-2)
+    end
+
+    @testset "relative bias + sink decode" begin
+        Hq, Hkv, d_rel, ext = 8, 2, 16, 32
+        pos_h = Int32[37 128 0 490]
+        sl_h = slots_for(pos_h)
+        K0 = BFloat16.(single(data(Dh, P * Np, Hkv; scale = 0.2)))
+        V0 = BFloat16.(single(data(Dh, P * Np, Hkv; scale = 0.2)))
+        q = BFloat16.(single(data(Dh, Hq, 1, B; scale = 0.1)))
+        k = BFloat16.(single(data(Dh, Hkv, 1, B; scale = 0.2)))
+        v = BFloat16.(single(data(Dh, Hkv, 1, B; scale = 0.2)))
+        r = BFloat16.(single(data(d_rel, Hq, 1, B; scale = 0.1)))
+        proj = BFloat16.(single(data(ext, d_rel; scale = 0.1)))
+        sink = single(data(1, Hq, 1, B; scale = 0.5))
+        K_ref, V_ref = Float32.(K0), Float32.(V0)
+        want = Ops.paged_attention_rel!(K_ref, V_ref, Float32.(q), Float32.(k), Float32.(v), Float32.(r), Float32.(proj), sink, bt_h, sl_h, pos_h, P)
+
+        Kd, Vd = CuArray(K0), CuArray(V0)
+        args = map(CuArray, (q, k, v, r, proj, sink, bt_h, sl_h, pos_h))
+        prog = T.compile((K, V, q, k, v, r, proj, sink, bt, sl, pos) -> Ops.paged_attention_rel!(K, V, q, k, v, r, proj, sink, bt, sl, pos, P),
+            Kd, Vd, args...)
+        ex = prog.executable
+        @test length(ex.storage.donated) == 2 && isempty(ex.storage.staged)
+        @test all(k -> !(k isa C.FloorKernels), ex.kernels)
+        @test all(d -> d === nothing || isempty(d.failed), ex.decisions)
+        @test any(k -> occursin("online softmax", string(k)) && occursin("masked steps skipped", string(k)), ex.kernels)
+        got = Array(prog(Kd, Vd, args...))
+        @test all(isfinite, got)
+        @test agree([got], [want]; rtol = 2.0e-2)
+    end
+end

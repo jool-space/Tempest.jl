@@ -198,10 +198,12 @@ function unsplit_kernel(c::Context, workspaces, slots)
         classes === nothing || (k.name *= ", folds stepping by their masks")
         states = Dict{Int, Vector{Any}}()
         if classes === nothing
-            emit_tiles!(k, loop, c, roots, scope, at(t)...)
+            step_c = Context(c.g, c.s, c.held, c.approx)
+            resident || hoist_offsets!(k, loop, step_c, roots, at(t))
+            emit_tiles!(k, loop, step_c, roots, scope, at(t)...)
             for r in stepping
                 if haskey(accumulators, r)
-                    fold_step!(k, loop, c, r, sums[r], accumulators[r], scope, valid, at(t))
+                    fold_step!(k, loop, step_c, r, sums[r], accumulators[r], scope, valid, at(t))
                 else
                     f, A = fold_of(c, r), accumulator(c, r)
                     x = as_accumulator(loop, scope[c.g.terms[r]], A, term_eltype(c.g.terms[r], c.g), fold_shape(c, r))
@@ -209,7 +211,7 @@ function unsplit_kernel(c::Context, workspaces, slots)
                     states[r] = direct_state!(loop, f, A, x, valid1, dims === nothing ? p : Tuple(dims))
                 end
             end
-            foreach(r -> add_step!(k, loop, c, r, scope, at(t)), adding)
+            foreach(r -> add_step!(k, loop, step_c, r, scope, at(t)), adding)
         else
             class_steps!(k, loop, c, classes, sums, accumulators, scope, valid, at(t), t)
         end
@@ -656,8 +658,11 @@ function split_phase_kernel(c::Context, phase, earlier, workspaces, slots)
     scope = copy(names)
     classes = mask_classes(k, c, stepping, p, indices, sweeps(c.s))
     if classes === nothing
-        emit_tiles!(k, loop, c, phase_roots(c, stepping, sums), scope, at(t)...)
-        foreach(r -> fold_step!(k, loop, c, r, sums[r], accumulators[r], scope, valid, at(t)), stepping)
+        roots = phase_roots(c, stepping, sums)
+        step_c = Context(c.g, c.s, c.held, c.approx)
+        hoist_offsets!(k, loop, step_c, roots, at(t))
+        emit_tiles!(k, loop, step_c, roots, scope, at(t)...)
+        foreach(r -> fold_step!(k, loop, step_c, r, sums[r], accumulators[r], scope, valid, at(t)), stepping)
     else
         k.name *= ", folds stepping by their masks"
         class_steps!(k, loop, c, classes, sums, accumulators, scope, valid, at(t), t)

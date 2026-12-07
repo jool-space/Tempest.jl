@@ -42,8 +42,8 @@ function attention_checks(q, k, v, causal)
 end
 
 # Labels: d features, g query heads per kv head, h kv heads, m queries,
-# b batch, n keys.
-const D_, G_, H_, M_, B_, N_ = 1, 2, 3, 4, 5, 6
+# b batch, n keys, s slot in page, p page, e relative-bias features.
+const D_, G_, H_, M_, B_, N_, S_, P_, E_ = 1, 2, 3, 4, 5, 6, 7, 8, 9
 
 grouped(x, kv) = reshape(x, size(x, 1), size(x, 2) ÷ kv, kv, size(x, 3), size(x, 4))
 
@@ -73,6 +73,79 @@ function attention_forward(q, k, v; causal, scale)
     o = Tempest.Compiler.contract(v, exp.(s .- lse), (D_, H_, N_, B_), (N_, G_, H_, M_, B_), (D_, G_, H_, M_, B_))
     sizeof(eltype(q)) < 4 && (o = eltype(q).(o))
     (o = reshape(o, size(v, 1), size(q, 2), size(q, 3), size(q, 4)), lse = reshape(lse, 1, size(q, 2), size(q, 3), size(q, 4)))
+end
+
+"""
+    write_paged_kv!(pool, x, slots)
+
+Write `x` `(features, kv_heads, tokens, batch)` into a 3D paged KV pool
+`(features, page_size * num_pages, kv_heads)` at flat 1-based `slots` `(tokens, batch)`.
+"""
+function write_paged_kv!(pool, x, slots)
+    xc = eltype(pool) === eltype(x) ? x : eltype(pool).(x)
+    pool[:, vec(slots), :] = reshape(permutedims(xc, (1, 3, 4, 2)), size(xc, 1), :, size(xc, 2))
+    pool
+end
+
+"""
+    paged_attention!(K_pool, V_pool, q, k, v, block_table, slots, positions, page_size)
+
+Causal grouped-query attention over shared 3D physical KV pools, updating them
+in place at `slots` and reading each sequence's pages through `block_table`.
+Padded queries (`positions == 0`) output zero.
+"""
+function paged_attention!(K_pool, V_pool, q, k, v, block_table, slots, positions, page_size::Int)
+    Dh, total, Hkv = size(K_pool)
+    Np = total ÷ page_size
+    Mp = size(block_table, 1)
+    write_paged_kv!(K_pool, k, slots)
+    write_paged_kv!(V_pool, v, slots)
+    K = reshape(K_pool, Dh, page_size, Np, Hkv)[:, :, block_table, :]
+    V = reshape(V_pool, Dh, page_size, Np, Hkv)[:, :, block_table, :]
+    scores = Tempest.Compiler.contract(K, grouped(eltype(K).(q), Hkv),
+        (D_, S_, P_, B_, H_), (D_, G_, H_, M_, B_), (S_, P_, G_, H_, M_, B_)) ./ sqrt(Float32(Dh))
+    seen = reshape(1:(page_size * Mp), page_size, Mp) .<= reshape(positions, 1, 1, 1, 1, size(positions, 1), size(positions, 2))
+    scores = ifelse.(seen, scores, typemin(eltype(scores)))
+    m = maximum(scores; dims = (1, 2))
+    w = exp.(scores .- m)
+    w = w ./ sum(w; dims = (1, 2))
+    o = Tempest.Compiler.contract(V, w, (D_, S_, P_, B_, H_), (S_, P_, G_, H_, M_, B_), (D_, G_, H_, M_, B_))
+    o = reshape(o, Dh, size(q, 2), size(q, 3), size(q, 4))
+    ifelse.(reshape(positions .> 0, 1, 1, size(positions, 1), size(positions, 2)), o, zero(eltype(o)))
+end
+
+"""
+    paged_attention_rel!(K_pool, V_pool, q, k, v, r, proj, sink, block_table, slots, positions, page_size)
+
+Paged causal attention with learned relative-position bias and per-head softmax
+sink (as in Inkling-2).
+"""
+function paged_attention_rel!(K_pool, V_pool, q, k, v, r, proj, sink, block_table, slots, positions, page_size::Int)
+    Dh, total, Hkv = size(K_pool)
+    Np = total ÷ page_size
+    Mp = size(block_table, 1)
+    write_paged_kv!(K_pool, k, slots)
+    write_paged_kv!(V_pool, v, slots)
+    K = reshape(K_pool, Dh, page_size, Np, Hkv)[:, :, block_table, :]
+    V = reshape(V_pool, Dh, page_size, Np, Hkv)[:, :, block_table, :]
+    key_pos = reshape(1:(page_size * Mp), page_size, Mp)
+    distance = reshape(positions, 1, 1, size(positions, 1), size(positions, 2)) .- key_pos
+    extent = size(proj, 1)
+    profiles = proj[clamp.(distance, 0, extent - 1) .+ 1, :]
+    bias = Tempest.Compiler.contract(profiles, grouped(r, Hkv),
+        (S_, P_, M_, B_, E_), (E_, G_, H_, M_, B_), (S_, P_, G_, H_, M_, B_))
+    bias = ifelse.(reshape(distance .< extent, page_size, Mp, 1, 1, size(positions, 1), size(positions, 2)), Float32.(bias), 0.0f0)
+    scores = Tempest.Compiler.contract(K, grouped(eltype(K).(q), Hkv),
+        (D_, S_, P_, B_, H_), (D_, G_, H_, M_, B_), (S_, P_, G_, H_, M_, B_)) ./ sqrt(Float32(Dh)) .+ bias
+    seen = key_pos .<= reshape(positions, 1, 1, 1, 1, size(positions, 1), size(positions, 2))
+    scores = ifelse.(seen, scores, typemin(eltype(scores)))
+    lse = Tempest.logsumexp(scores; dims = (1, 2))
+    o = Tempest.Compiler.contract(V, exp.(scores .- lse), (D_, S_, P_, B_, H_), (S_, P_, G_, H_, M_, B_), (D_, G_, H_, M_, B_))
+    o = reshape(o, Dh, size(q, 2), size(q, 3), size(q, 4))
+    x = reshape(lse, 1, size(q, 2), size(q, 3), size(q, 4)) .- sink
+    ex = exp.(.-abs.(x))
+    scale = ifelse.(x .>= zero(eltype(x)), one(eltype(x)), ex) ./ (one(eltype(x)) .+ ex)
+    ifelse.(reshape(positions .> 0, 1, 1, size(positions, 1), size(positions, 2)), o .* scale, zero(eltype(o)))
 end
 
 # Dropout as plain array code: a pointwise function of the element, the seed

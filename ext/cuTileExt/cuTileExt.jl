@@ -126,11 +126,21 @@ function step_indices(s::TileSchedule, @nospecialize(indices), t)
     p = sweep_axis(s)
     others = filter(!=(p), swept(s))
     isempty(others) && (ix[p] = t; return Tuple(ix))
-    counts = map(q -> cld(s.tiling[q].extent, s.tiling[q].tile), [p; others])
+    order = [p; others]
+    counts = map(q -> cld(s.tiling[q].extent, s.tiling[q].tile), order)
+    active = findall(>(1), counts)
+    isempty(active) && (foreach(q -> (ix[q] = :(Int32(1))), order); return Tuple(ix))
+    last_active = last(active)
     rest = :($t - Int32(1))
-    for (q, n) in zip([p; others], counts)
-        ix[q] = :(rem($rest, Int32($n)) + Int32(1))
-        rest = :(div($rest, Int32($n)))
+    for (j, (q, n)) in enumerate(zip(order, counts))
+        if n == 1
+            ix[q] = :(Int32(1))
+        elseif j == last_active
+            ix[q] = :($rest + Int32(1))
+        else
+            ix[q] = :(rem($rest, Int32($n)) + Int32(1))
+            rest = :(div($rest, Int32($n)))
+        end
     end
     Tuple(ix)
 end
@@ -566,20 +576,28 @@ its own extent.
 """
 function default_schedule(g::GroupView, A, B, C, reduced)
     n(axes) = prod(k -> g.domain[k], axes; init = 1)
-    t = default_tiles((n(A) * n(C), n(B)), reduced)
-    tiling = [TileAxis(collect(A), n(A), min(t.tile[1], nextpow(2, n(A))), reduced in (1, 3)),
-        TileAxis(collect(B), n(B), t.tile[2], reduced in (2, 3))]
+    split = reduced == 1 ? split_gathered_axes(g, collect(A)) : reduced == 2 ? split_gathered_axes(g, collect(B)) : nothing
+    swept_main, swept_others = split === nothing ? (Int[], Vector{Int}[]) : split
+    a_axes = split !== nothing && reduced == 1 ? swept_main : collect(A)
+    b_axes = split !== nothing && reduced == 2 ? swept_main : collect(B)
+    outer = prod(n, swept_others; init = 1)
+    t = default_tiles((n(a_axes) * n(C), n(b_axes)), reduced; outer)
+    tiling = [TileAxis(a_axes, n(a_axes), min(t.tile[1], nextpow(2, n(a_axes))), reduced in (1, 3)),
+        TileAxis(b_axes, n(b_axes), t.tile[2], reduced in (2, 3))]
     isempty(C) || push!(tiling, TileAxis(collect(C), n(C), 1, false))
+    for ax in swept_others
+        push!(tiling, TileAxis(ax, n(ax), 1, true))
+    end
     TileSchedule(t.sketch, tiling, t.splits, t.occupancy, 0, :full)
 end
 
-# The addresses of the group's views: every load that does not gather, also in
-# the folds it recomputes, and every value it stores. Built on `scoped_loads`
-# so the subterm walk is written once.
-function view_addresses(g::GroupView)
+# The addresses of the group's views: every load (except gathers unless asked),
+# also in the folds it recomputes, and every value it stores. Built on
+# `scoped_loads` so the subterm walk is written once.
+function view_addresses(g::GroupView; include_gathers::Bool = false)
     found = Affine[address(g.values[sl.load.value], sl.load.index, sl.domain)
         for sl in scoped_loads([t for m in members(g) for t in member_terms(g, m)], g.domain)
-        if !gathers(sl.load)]
+        if include_gathers || !gathers(sl.load)]
     for m in members(g)
         g.values[m].stored && !g.values[m].keyed && push!(found, address(g.values[m], g.placement[m], Domain(g.domain)))
     end
@@ -630,6 +648,20 @@ function pieces(axes, addresses, domain, folds = ())
     n(piece) = prod(k -> domain[k], piece; init = 1)
     eligible = [i for (i, piece) in enumerate(found) if all(affine, piece)]
     (found, isempty(eligible) ? 0 : eligible[argmax(map(i -> n(found[i]), eligible))])
+end
+
+# Split a run of swept axes where a gathered load is affine along some axes and
+# gathered along others (such as a paged KV cache's `(slot, page)` axes): the
+# longest affine piece is tiled, and the rest are swept at tile one so `view_of`
+# emits block-offset strided tile loads instead of lane-by-lane gathers.
+# Gathered loads non-affine along every axis of `axes` (such as a clamped
+# relative-distance lookup) cannot benefit from splitting `axes` and are ignored.
+function split_gathered_axes(g::GroupView, axes)
+    length(axes) > 1 || return nothing
+    addrs = filter(e -> any(k -> coefficient(e, k) !== nothing, axes), view_addresses(g; include_gathers = true))
+    found, main = pieces(axes, addrs, g.domain)
+    main > 0 && length(found) > 1 && any(k -> any(e -> coefficient(e, k) === nothing, addrs), axes) || return nothing
+    (found[main], found[1:end .!= main])
 end
 
 # Whether the generator can load every load of the group under a schedule,
@@ -757,7 +789,7 @@ const HELD_BYTES = 65536
 
 key_atoms(g::GroupView) = [a for r in g.reductions if g.values[r].keyed for e in g.placement[r] for a in indirect_atoms(e)]
 
-function default_tiles(extent, reduced)
+function default_tiles(extent, reduced; outer::Int = 1)
     a, b = extent
     if reduced == 0
         ta = min(nextpow(2, a), POINTWISE_ELEMENTS)
@@ -768,19 +800,21 @@ function default_tiles(extent, reduced)
         tb = min(max(1, FULL_TILE_ELEMENTS ÷ ta), nextpow(2, b))
         return (sketch = :full, tile = (ta, tb), splits = 1, occupancy = 8)
     elseif reduced == 1
-        if a <= RESIDENT_ROWS
+        if a <= RESIDENT_ROWS && outer == 1
             tile = resident_tile(a, b)
             values = prod(tile)
             occupancy = values <= PACKED_ELEMENTS ? 8 : values < RESIDENT_ROWS ? 4 : nothing
             return (sketch = :resident, tile, splits = 1, occupancy)
         end
-        tile = (STREAMED_ROWS, 1)
+        tile = (min(STREAMED_ROWS, nextpow(2, a)), 1)
         kept = b
         if kept < SPLIT_KEPT_BLOCKS[1]
-            splits = split_count(a, tile[1], kept)
+            steps = cld(a, tile[1]) * outer
+            splits = split_count(steps, 1, kept)
             while kept * splits < MINIMUM_BLOCKS && tile[1] > 256
                 tile = (tile[1] ÷ 2, 1)
-                splits = split_count(a, tile[1], kept)
+                steps = cld(a, tile[1]) * outer
+                splits = split_count(steps, 1, kept)
             end
             splits > 1 && return (sketch = :split, tile, splits, occupancy = 8)
         end
@@ -789,13 +823,13 @@ function default_tiles(extent, reduced)
         tile = (streamed_row_tile(a), min(STREAMED_ROW_COLUMNS, nextpow(2, b)))
         kept = cld(a, tile[1])
         if kept < SPLIT_KEPT_BLOCKS[2]
-            tile = (min(32, nextpow(2, a)), 32)
+            tile = (min(32, nextpow(2, a)), min(32, nextpow(2, b)))
             kept = cld(a, tile[1])
-            splits = split_count(b, tile[2], kept)
+            splits = split_count(cld(b, tile[2]) * outer, 1, kept)
             splits > 1 && return (sketch = :split, tile, splits, occupancy = 8)
             tile = (streamed_row_tile(a), min(STREAMED_ROW_COLUMNS, nextpow(2, b)))
         end
-        return (sketch = cld(b, tile[2]) == 1 ? :resident : :streamed, tile, splits = 1, occupancy = nothing)
+        return (sketch = cld(b, tile[2]) * outer == 1 ? :resident : :streamed, tile, splits = 1, occupancy = nothing)
     end
 end
 
@@ -875,19 +909,42 @@ const RECOMPUTING_TILES = ((32, 64), (64, 64), (32, 128), (64, 128))
 
 recomputing(g::GroupView) = any(m -> any(t -> t isa Recomputed, subterms(member_terms(g, m))), members(g))
 
+# Whether a group's reductions over `swept` may be split among blocks: every
+# reduction merges across splits (plain sums and exponential online-softmax
+# folds at phase 1) and no member recomputes a fold invariant along `swept`
+# (which every split would repeat, or post-sweep writes would recompute after
+# a separate merge launch).
+splittable(g::GroupView, swept) =
+    all(r -> g.phase[r] == 1 && g.values[r].fold isa Union{SumFold, Relative{Exponential}}, g.reductions) &&
+    !any(m -> any(s -> s isa Recomputed && !any(a -> mentions(s, a), swept), subterms(member_terms(g, m))), members(g))
+
 function recomputing_claims(target, g::GroupView, A, B, C, reduced)
     reduced in (1, 2) || return Claim[]
     n(axes) = prod(k -> g.domain[k], axes; init = 1)
     swept, kept = reduced == 1 ? (A, B) : (B, A)
-    found = Claim[]
-    for (ts, tk) in unique((min(ts, nextpow(2, n(swept))), min(tk, nextpow(2, n(kept)))) for (ts, tk) in RECOMPUTING_TILES)
-        axes = [TileAxis(collect(swept), n(swept), ts, true), TileAxis(collect(kept), n(kept), tk, false)]
-        tiling = reduced == 1 ? axes : reverse(axes)
-        isempty(C) || push!(tiling, TileAxis(collect(C), n(C), 1, false))
-        c = preferred(Context(g, TileSchedule(ts >= n(swept) ? :resident : :streamed, tiling, 1, nothing, 0, target.precision)), recomputing_fits)
-        c === nothing || push!(found, Claim(c.s))
+    may_split = splittable(g, swept)
+    split_swept = split_gathered_axes(g, collect(swept))
+    candidates = split_swept === nothing ? [(collect(swept), Vector{Int}[])] : [split_swept, (collect(swept), Vector{Int}[])]
+    for (swept_main, swept_others) in candidates
+        other_steps = prod(n, swept_others; init = 1)
+        found = Claim[]
+        for (ts, tk) in unique((min(ts, nextpow(2, n(swept_main))), min(tk, nextpow(2, n(kept)))) for (ts, tk) in RECOMPUTING_TILES)
+            axes = [TileAxis(swept_main, n(swept_main), ts, true), TileAxis(collect(kept), n(kept), tk, false)]
+            tiling = reduced == 1 ? axes : reverse(axes)
+            isempty(C) || push!(tiling, TileAxis(collect(C), n(C), 1, false))
+            for ax in swept_others
+                push!(tiling, TileAxis(ax, n(ax), 1, true))
+            end
+            total_steps = cld(n(swept_main), ts) * other_steps
+            kept_blocks = cld(n(kept), tk) * n(C)
+            splits = may_split && total_steps >= 4 && kept_blocks < SPLIT_KEPT_BLOCKS[2] ? split_count(total_steps, 1, kept_blocks) : 1
+            c = splits > 1 ? preferred(Context(g, TileSchedule(:split, tiling, splits, nothing, 0, target.precision)), recomputing_fits) : nothing
+            c === nothing && (c = preferred(Context(g, TileSchedule(total_steps == 1 ? :resident : :streamed, tiling, 1, nothing, 0, target.precision)), recomputing_fits))
+            c === nothing || push!(found, Claim(c.s))
+        end
+        isempty(found) || return found
     end
-    found
+    Claim[]
 end
 
 # Whether the generator can lower every term under a schedule, the folds it
