@@ -634,6 +634,32 @@ end
         ex_flipped2 = @test_logs prepare(p, x; target = target_dyn, measure = :none)
         @test only(ex_flipped2.decisions).choice.claim === :small && SPILL_BUILDS == [:small]
     end
+    # 2d. A decision stands unless its own build failed or changed the record:
+    #     an `:estimated` choice that builds clean while the record has gained
+    #     times that would make `choose` name another option builds once,
+    #     returns `x` unchanged, and triggers no second plan.
+    withenv("TEMPEST_CACHE" => mktempdir()) do
+        SPILL_BYTES_MAP[:big] = 0
+        SPILL_BYTES_MAP[:small] = 0
+        s = C.setup(p; target = target_dyn, measure = :none)
+        decided = C.decide!(s)
+        dec = only(decided.decisions)
+        @test dec.choice.claim === :big && dec.how === :estimated
+        o_big = only(o for o in dec.options if o.claim === :big)
+        o_small = only(o for o in dec.options if o.claim === :small)
+        # Advance the record ahead of `decided` (as bounded `SETTLES` can leave it).
+        s.decider.record[o_big.key] = 5.0e-5
+        s.decider.record[o_small.key] = 1.0e-5
+        @test dec.options[first(C.choose(s.decider, dec.options))].claim === :small
+        empty!(SPILL_BUILDS)
+        counts_before = C.reached_counts()
+        ex_stand = @test_logs C.prepared(s, decided, x)
+        counts_after = C.reached_counts()
+        @test SPILL_BUILDS == [:big]
+        @test only(ex_stand.decisions) === dec
+        @test counts_after.covered == counts_before.covered
+        @test isapprox(only(C.leaves(outputs(execute!(ex_stand)))), ref; rtol = 1.0e-12)
+    end
     # 3. Unmeasured: both claims fail to build -> falls back cleanly to floor.
     target_fail = T.CPUTarget(SpillChoice{:all_fail}())
     ex3 = @test_logs (:warn, r"failed to build") match_mode = :any prepare(p, x; target = target_fail)

@@ -874,10 +874,7 @@ end
 # claim, because claims hold value ids.
 function choose(d::Decider, os)
     best = first(os)
-    if length(os) == 1
-        best.implementation === nothing || recorded_spill(d, best)
-        return (1, :only, get(d.record, best.key, nothing))
-    end
+    length(os) == 1 && return (1, :only, get(d.record, best.key, nothing))
     if isempty(measured_ranks(d, os))
         k = unmeasured_choice(d, os, 1)
         return (k, :estimated, get(d.record, os[k].key, nothing))
@@ -1225,9 +1222,13 @@ function build_group(d::Decider, p::Plan, g::Group, x, buffers, r::Resources)
         end
         if built !== nothing
             built_by_key[o.key] = built
-            # A choice made by time has already judged its spill.
-            o === x.choice && x.how === :measured && return (built..., x)
-            record_spill!(d, o, Base.invokelatest(spill_bytes, first(built)))
+            # A choice made by time has already judged its spill, and a lone
+            # option has none to yield to; otherwise a decision stands unless
+            # its build changed the record.
+            if (o === x.choice && (x.how === :measured || x.how === :only)) ||
+               !record_spill!(d, o, Base.invokelatest(spill_bytes, first(built)))
+                return (built..., o === x.choice ? x : Decision(o, x.options, :instead, nothing, failures(d, p, g)))
+            end
         end
         remaining = isempty(failed) ? x.options : filter(c -> !(c.key in failed), x.options)
         isempty(remaining) && break
