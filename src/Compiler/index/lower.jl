@@ -1154,6 +1154,6 @@ function lower(p::Program; detect_masked = nothing)
         Pair{Int, String}[],
         backward,
         ones(Int, length(values)),
-        Int[let n = nodes[r]; n.prototype !== nothing ? storage_bits(n.prototype) : n.bits end for r in p.results],
+        Int[let n = nodes[r]; something(n.prototype_bits, n.bits) end for r in p.results],
     )
 end

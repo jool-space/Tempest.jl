@@ -21,7 +21,7 @@ function dotted(e)
     e isa Expr && e.head === :. || return nothing
     # `using A.B: c` spells paths with symbols, code with quoted ones.
     all(a -> a isa Symbol, e.args) && return collect(Symbol, e.args)
-    length(e.args) == 2 && e.args[2] isa QuoteNode || return nothing
+    length(e.args) == 2 && e.args[2] isa QuoteNode && e.args[2].value isa Symbol || return nothing
     front = dotted(e.args[1])
     front === nothing ? nothing : push!(front, e.args[2].value)
 end
@@ -90,6 +90,44 @@ end
     @test private_names(sources(name)) == String[]
 end
 
+const PROTOCOL_NAMES = Set((:storage_bits, :storage_leaf, :array_code))
+
+# Direct calls to the open array-protocol functions in `files`, as `"relpath:name"`:
+# callers under `src/` must go through the latest-world wrappers in `IR/layout.jl`
+# so declaring a protocol method voids none of Tempest's precompiled code.
+function direct_protocol_calls(files; root = ROOT)
+    found = String[]
+    function walk(e, rel)
+        e isa Expr || return
+        if e.head === :call && !isempty(e.args)
+            p = dotted(e.args[1])
+            p !== nothing && last(p) in PROTOCOL_NAMES && push!(found, string(rel, ":", last(p)))
+        end
+        foreach(a -> walk(a, rel), e.args)
+    end
+    for f in files
+        walk(Meta.parseall(read(f, String); filename = f), relpath(f, root))
+    end
+    sort!(unique!(found))
+end
+
+function src_files_outside_layout()
+    layout = normpath(joinpath(ROOT, "src", "Compiler", "IR", "layout.jl"))
+    files = String[]
+    for (dir, _, names) in walkdir(joinpath(ROOT, "src"))
+        for n in names
+            endswith(n, ".jl") || continue
+            p = normpath(joinpath(dir, n))
+            p == layout || push!(files, p)
+        end
+    end
+    sort!(files)
+end
+
+@testset "array protocol calls go through latest-world wrappers" begin
+    @test direct_protocol_calls(src_files_outside_layout()) == String[]
+end
+
 # The check sees through aliases, constant ones too, and through `import` and
 # `using` lists.
 @testset "what the check finds" begin
@@ -101,4 +139,6 @@ end
     @test private_names(source("using Tempest.Compiler: Plan, Decider")) == ["Tempest.Compiler.Decider"]
     @test private_names(source("import Tempest.Compiler.Implement: claims, COMPILING")) == ["Tempest.Compiler.Implement.COMPILING"]
     @test private_names(source("using Tempest: CUDATarget; using Tempest.Compiler.Implement")) == String[]
+    @test map(s -> last(split(s, ':')), direct_protocol_calls(source("storage_bits(x); IR.storage_leaf(x); C.IR.array_code(x); latest_storage_bits(x)"))) ==
+        ["array_code", "storage_bits", "storage_leaf"]
 end

@@ -58,6 +58,15 @@ Bridge contract when `array_code(x)` is not `nothing`:
 """
 array_code(::AbstractArray) = nothing
 
+# Extension boundaries: called in the latest world so Tempest's precompiled
+# code is not invalidated when a package or extension declares a method, as
+# `needs` and `loaded_implementations` do for the Implementation protocol.
+# `@noinline` keeps `@nospecialize(x)` unnarrowed at `invokelatest`, avoiding
+# a dynamic dispatch on the wrapper when a caller has checked `x isa AbstractArray`.
+@noinline latest_storage_bits(@nospecialize(x)) = Base.invokelatest(storage_bits, x)::Int
+@noinline latest_storage_leaf(@nospecialize(x)) = Base.invokelatest(storage_leaf, x)
+@noinline latest_array_code(@nospecialize(x)) = Base.invokelatest(array_code, x)
+
 """
     from_storage_bits(::Type{T}, raw::UInt8) -> T
 
