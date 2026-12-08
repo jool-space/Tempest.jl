@@ -5,14 +5,6 @@
 using BitPacking
 using Microfloats
 
-# Storage protocol and broadcast bridge for BitPacking.NarrowArray (intended to
-# ship from BitPacking's Tempest extension; kept here until it lands there).
-C.IR.storage_bits(x::NarrowArray{T}) where {T} = BitPacking.bitwidth(T)
-C.IR.storage_leaf(x::NarrowArray) = vec(reinterpret(UInt8, parent(x)))
-Base.BroadcastStyle(::BitPacking.NarrowStyle, s::C.TracedStyle) = s
-Broadcast.broadcasted(::Narrow{T}, x::Union{C.TracedArray, Broadcast.Broadcasted{C.TracedStyle}}) where {T} =
-    throw(ArgumentError("packed $(BitPacking.bitwidth(T))-bit $T outputs (Narrow($T)) are not supported; bit-packed arrays are read-only"))
-
 gpu_narrow(x::NarrowArray) = NarrowArray(CuArray(parent(x)))
 
 # Counting wrapper to verify `storage_leaf` is unwrapped once per call.
