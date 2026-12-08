@@ -73,8 +73,9 @@ end
 """
 What was chosen for a group, how, and the time measured for it, if any; and
 the claims on it that failed to build, which are no options. A choice made
-`:instead` of one that failed to build as the program was prepared is the
-next option that built, the floor last.
+`:instead` of the planned one as the program was prepared is another option
+that ran in its place (after the choice failed to build or spilled registers),
+the floor last.
 """
 struct Decision
     choice::Choice
@@ -99,7 +100,7 @@ function Base.show(io::IO, d::Decision)
     d.measured === nothing || print(io, ", measured ", round(1.0e6 * d.measured; sigdigits = 3), " μs")
     d.how === :measured && print(io, "; chosen by measurement among ", length(d.options))
     d.how === :estimated && length(d.options) > 1 && print(io, "; chosen by estimate among ", length(d.options))
-    d.how === :instead && print(io, "; in place of the choice, which failed to build")
+    d.how === :instead && print(io, isempty(d.failed) ? "; in place of the choice, which spilled registers" : "; in place of the choice, which failed to build")
 end
 
 """
@@ -831,21 +832,23 @@ price_all!(d::Decider, p::Plan) = price_all!(d, [(p, g) for g in p.groups])
 
 # A claim's recorded local-memory spill, kept in the tuning record beside its
 # time under `"spill " * key` (the same `key \t Float64` table, never colliding
-# with a timed claim key, which begins with a precision tag). Writing it notes
-# no change when the same byte count is already held, so a settled preparation
-# replaying a least-spilling choice writes nothing to the record.
+# with a timed claim key, which begins with a precision tag). Writing records
+# what the last build saw (correcting a stale spill to `0.0` or a new byte
+# count) while noting no change when the same byte count is already held or a
+# clean build has no prior entry.
 spill_key(key::String) = "spill " * key
 recorded_spill(d::Decider, o::Choice) = get(d.record, spill_key(o.key), 0.0)
 
 function record_spill!(d::Decider, o::Choice, spill::Int)
     k = spill_key(o.key)
-    get(d.record, k, nothing) == Float64(spill) && return false
+    prev = get(d.record, k, nothing)
+    spill == 0 && (prev === nothing || prev == 0.0) && return false
+    prev == Float64(spill) && return false
     keep!(d.record, d.record_path, k, spill)
     true
 end
 
-# The option `build_group` runs under the unmeasured spill rule, given the
-# spills the record already holds: starting from `base` and scanning the other
+# The unmeasured spill rule: starting from `base` and scanning the other
 # options in order before the floor, the first claim with no recorded spill,
 # else the least-spilling claim within a close call of the current fallback.
 function unmeasured_choice(d::Decider, os, base::Int)
@@ -867,11 +870,14 @@ end
 # `search!`): the rank of the best estimate, unless a measurement beats its
 # time beyond the noise, among every option the record holds a time for; how
 # it was made; and the time measured, if any. Where no measurement decides it,
-# recorded spills steer the choice as `build_group` would. A rank and not a
+# recorded spills steer the choice (`unmeasured_choice`). A rank and not a
 # claim, because claims hold value ids.
 function choose(d::Decider, os)
     best = first(os)
-    length(os) == 1 && return (1, :only, get(d.record, best.key, nothing))
+    if length(os) == 1
+        best.implementation === nothing || recorded_spill(d, best)
+        return (1, :only, get(d.record, best.key, nothing))
+    end
     if isempty(measured_ranks(d, os))
         k = unmeasured_choice(d, os, 1)
         return (k, :estimated, get(d.record, os[k].key, nothing))
@@ -1185,10 +1191,12 @@ end
 
 """
 A group's kernels, built on `buffers` with the executable's resources `r`,
-and the decision that runs them: its choice, or, when that fails to build,
-the next option that builds, the floor last, a decision made `:instead`.
-The decider keeps each claim that fails (see `fail!`), so that the cover
-plans the program again without it (see `prepare`).
+and the decision that runs them: its choice, or, when that fails to build or
+spills registers, another option chosen by `choose` on the updated record and
+failures, the floor last, a decision made `:instead`. The decider keeps each
+claim that fails (see `fail!`) and records each unmeasured build's spill (see
+`record_spill!`), so that the cover plans the program again on what the build
+showed (see `prepare`).
 """
 function build_group(d::Decider, p::Plan, g::Group, x, buffers, r::Resources)
     # A recurrence no claim takes runs a step at a time where its step is a
@@ -1199,15 +1207,12 @@ function build_group(d::Decider, p::Plan, g::Group, x, buffers, r::Resources)
         isempty(g.reductions) || error("a recurrence with sums riding its steps runs only a step at a time")
     end
     (x === nothing || x.choice.implementation === nothing) && return (floor_run(g.kind, d.target, p, g, buffers)..., x)
-    fallback = nothing
-    wrote_spill = false
-    for o in [x.choice; filter(!=(x.choice), x.options)]
-        o.implementation === nothing && break
-        # An option already known to spill no less than the current fallback
-        # cannot beat it; skip without rebuilding it.
-        if o !== x.choice && fallback !== nothing
-            s = recorded_spill(d, o)
-            s > 0.0 && !(close_call(o.estimate, fallback[2].estimate) && s < fallback[1]) && continue
+    built_by_key = Dict{String, Any}()
+    failed = Set{String}()
+    o = x.choice
+    while o.implementation !== nothing
+        if haskey(built_by_key, o.key)
+            return (built_by_key[o.key]..., o === x.choice ? x : Decision(o, x.options, :instead, nothing, failures(d, p, g)))
         end
         built = try
             build_choice(d.target, p, g, o, buffers, r)
@@ -1215,27 +1220,19 @@ function build_group(d::Decider, p::Plan, g::Group, x, buffers, r::Resources)
             err isa InterruptException && rethrow()
             fail!(d, p, g, o, err)
             @warn "a claim failed to build; the next option runs the kernel, and the program is planned again without it" implementation = label(o.implementation) claim = o.claim exception = err maxlog = 1 _id = Symbol(o.key)
+            push!(failed, o.key)
             nothing
         end
-        built === nothing && continue
-        # A choice made by time has already judged its spill.
-        if !(o === x.choice && x.how === :measured)
-            spill = Base.invokelatest(spill_bytes, first(built))
-            if spill > 0
-                if fallback === nothing || (close_call(o.estimate, fallback[2].estimate) && spill < fallback[1])
-                    fallback = (spill, o, built)
-                end
-                wrote_spill |= record_spill!(d, o, spill)
-                continue
-            end
+        if built !== nothing
+            built_by_key[o.key] = built
+            # A choice made by time has already judged its spill.
+            o === x.choice && x.how === :measured && return (built..., x)
+            record_spill!(d, o, Base.invokelatest(spill_bytes, first(built)))
         end
-        return (built..., o === x.choice ? x : Decision(o, x.options, :instead, nothing, failures(d, p, g)))
-    end
-    if fallback !== nothing
-        _, o, built = fallback
-        # Returning `:instead` when a different option won or a new spill was
-        # recorded re-runs the cover so it settles on the recorded spills.
-        return (built..., (o === x.choice && !wrote_spill) ? x : Decision(o, x.options, :instead, nothing, failures(d, p, g)))
+        remaining = isempty(failed) ? x.options : filter(c -> !(c.key in failed), x.options)
+        isempty(remaining) && break
+        k, _, _ = choose(d, remaining)
+        o = remaining[k]
     end
     floor = choice(d, p, g, group_view(p, g), nothing, nothing)
     (floor_run(g.kind, d.target, p, g, buffers)..., Decision(floor, x.options, :instead, nothing, failures(d, p, g)))
