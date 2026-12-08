@@ -429,10 +429,11 @@ C.Implement.spill_bytes(s::SpillingLaunch) = s.bytes
 
 struct SpillChoice{Mode} <: C.Implementation end
 C.claims(::SpillChoice, ::T.CPUTarget, g) = g.kind === :pointwise ? [:big, :small] : []
-C.estimate(::SpillChoice, claim, target, g) = [C.Work(0.0)]
+C.estimate(::SpillChoice{Mode}, claim, target, g) where {Mode} =
+    Mode === :one_clean_far && claim === :small ? [C.Work(1.0e8)] : [C.Work(0.0)]
 function C.build_claim(::SpillChoice{Mode}, claim, target, g, buffers, _) where {Mode}
     launch, desc = g.reference(target, buffers)
-    if Mode === :one_clean
+    if Mode === :one_clean || Mode === :one_clean_far
         bytes = claim === :big ? 256 : 0
         return (SpillingLaunch(launch, bytes, 1.0e-5), desc)
     elseif Mode === :all_spill
@@ -494,6 +495,38 @@ end
         @test only(dec2.decisions).choice.claim === :big
         @test only(dec2.decisions).how === :measured
         @test C.settled(dec2.reached, d2).settled
+    end
+    # 5. Unmeasured (`:none`) with record holding times for both a spilling
+    #    best-by-estimate claim and a clean second claim (not a close call):
+    #    choose() returns `:estimated` with `measured !== nothing`, and
+    #    build_group still enforces the unmeasured spill rule (runs `:small`).
+    target_far = T.CPUTarget(SpillChoice{:one_clean_far}())
+    withenv("TEMPEST_CACHE" => mktempdir()) do
+        d_probe = C.Decider(target_far, graph; measure = :none)
+        p_far = C.plan(graph)
+        g_far = only(p_far.groups)
+        os_far = C.options!(d_probe, p_far, g_far)
+        o_big = only(o for o in os_far if o.claim === :big)
+        o_small = only(o for o in os_far if o.claim === :small)
+        rec_path = C.record_path(target_far)
+        C.save_record(rec_path, o_big.key, o_big.estimate)
+        C.save_record(rec_path, o_small.key, o_small.estimate)
+        d_rec = C.Decider(target_far, graph; measure = :none)
+        dec_rec = C.decide(d_rec, p_far, g_far)
+        @test dec_rec.choice.claim === :big && dec_rec.how === :estimated && dec_rec.measured !== nothing
+        ex_rec = @test_logs (:warn, r"spilled registers") match_mode = :any prepare(p, x; target = target_far, measure = :none)
+        @test only(ex_rec.decisions).choice.claim === :small
+        @test isapprox(only(C.leaves(outputs(execute!(ex_rec)))), ref; rtol = 1.0e-12)
+    end
+    # 6. Calibration (`build_reference`) reads `spill_bytes`: skips a spilling
+    #    claim when a clean one is offered, and falls back to least-spilling
+    #    when every offered claim spills.
+    withenv("TEMPEST_CACHE" => mktempdir()) do
+        d_cal = C.Decider(T.CPUTarget(), graph; measure = :none)
+        ref_clean = C.build_reference(d_cal, [SpillChoice{:one_clean}()], x -> exp.(x) .+ 1, x; offered = true)
+        @test length(ref_clean.launches) == 1 && C.Implement.spill_bytes(only(ref_clean.launches)[2]) == 0
+        ref_spill = C.build_reference(d_cal, [SpillChoice{:all_spill}()], x -> exp.(x) .+ 1, x; offered = true)
+        @test length(ref_spill.launches) == 1 && C.Implement.spill_bytes(only(ref_spill.launches)[2]) == 32
     end
 end
 

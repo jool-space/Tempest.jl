@@ -1170,7 +1170,8 @@ function build_group(d::Decider, p::Plan, g::Group, x, buffers, r::Resources)
             nothing
         end
         built === nothing && continue
-        if !(o === x.choice && x.measured !== nothing)
+        # A choice made by time has already judged its spill.
+        if !(o === x.choice && x.how === :measured)
             spill = Base.invokelatest(spill_bytes, first(built))
             if spill > 0
                 if fallback === nothing || (close_call(o.estimate, fallback[2].estimate) && spill < fallback[1])
