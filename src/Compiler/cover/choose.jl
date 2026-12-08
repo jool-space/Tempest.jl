@@ -829,19 +829,60 @@ end
 
 price_all!(d::Decider, p::Plan) = price_all!(d, [(p, g) for g in p.groups])
 
+# A claim's recorded local-memory spill, kept in the tuning record beside its
+# time under `"spill " * key` (the same `key \t Float64` table, never colliding
+# with a timed claim key, which begins with a precision tag). Writing it notes
+# no change when the same byte count is already held, so a settled preparation
+# replaying a least-spilling choice writes nothing to the record.
+spill_key(key::String) = "spill " * key
+recorded_spill(d::Decider, o::Choice) = get(d.record, spill_key(o.key), 0.0)
+
+function record_spill!(d::Decider, o::Choice, spill::Int)
+    k = spill_key(o.key)
+    get(d.record, k, nothing) == Float64(spill) && return false
+    keep!(d.record, d.record_path, k, spill)
+    true
+end
+
+# The option `build_group` runs under the unmeasured spill rule, given the
+# spills the record already holds: starting from `base` and scanning the other
+# options in order before the floor, the first claim with no recorded spill,
+# else the least-spilling claim within a close call of the current fallback.
+function unmeasured_choice(d::Decider, os, base::Int)
+    fallback = nothing
+    for step in eachindex(os)
+        k = step == 1 ? base : (step <= base ? step - 1 : step)
+        o = os[k]
+        o.implementation === nothing && break
+        s = recorded_spill(d, o)
+        s == 0.0 && return k
+        if fallback === nothing || (close_call(o.estimate, os[fallback[2]].estimate) && s < fallback[1])
+            fallback = (s, k)
+        end
+    end
+    fallback === nothing ? base : fallback[2]
+end
+
 # The choice among options `os`, sorted by estimate and searched (see
 # `search!`): the rank of the best estimate, unless a measurement beats its
 # time beyond the noise, among every option the record holds a time for; how
-# it was made; and the time measured, if any. A rank and not a claim, because
-# claims hold value ids.
+# it was made; and the time measured, if any. Where no measurement decides it,
+# recorded spills steer the choice as `build_group` would. A rank and not a
+# claim, because claims hold value ids.
 function choose(d::Decider, os)
     best = first(os)
     length(os) == 1 && return (1, :only, get(d.record, best.key, nothing))
-    isempty(measured_ranks(d, os)) && return (1, :estimated, get(d.record, best.key, nothing))
+    if isempty(measured_ranks(d, os))
+        k = unmeasured_choice(d, os, 1)
+        return (k, :estimated, get(d.record, os[k].key, nothing))
+    end
     ranks = [k for (k, o) in enumerate(os) if haskey(d.record, o.key)]
     # The best estimate unmeasured among the first claims and the variants
     # that stand beside them (see `standing`).
-    1 in ranks || return (something(findfirst(o -> o.order <= 1, os), 1), :estimated, nothing)
+    if !(1 in ranks)
+        base = something(findfirst(o -> o.order <= 1, os), 1)
+        return (unmeasured_choice(d, os, base), :estimated, nothing)
+    end
     times = [d.record[os[k].key] for k in ranks]
     k = argmin(times)
     k = times[k] < (1 - d.rates.noise) * times[1] ? k : 1
@@ -1159,8 +1200,15 @@ function build_group(d::Decider, p::Plan, g::Group, x, buffers, r::Resources)
     end
     (x === nothing || x.choice.implementation === nothing) && return (floor_run(g.kind, d.target, p, g, buffers)..., x)
     fallback = nothing
+    wrote_spill = false
     for o in [x.choice; filter(!=(x.choice), x.options)]
         o.implementation === nothing && break
+        # An option already known to spill no less than the current fallback
+        # cannot beat it; skip without rebuilding it.
+        if o !== x.choice && fallback !== nothing
+            s = recorded_spill(d, o)
+            s > 0.0 && !(close_call(o.estimate, fallback[2].estimate) && s < fallback[1]) && continue
+        end
         built = try
             build_choice(d.target, p, g, o, buffers, r)
         catch err
@@ -1177,8 +1225,7 @@ function build_group(d::Decider, p::Plan, g::Group, x, buffers, r::Resources)
                 if fallback === nothing || (close_call(o.estimate, fallback[2].estimate) && spill < fallback[1])
                     fallback = (spill, o, built)
                 end
-                fail!(d, p, g, o, ErrorException("kernel spilled $spill bytes/thread to local memory"))
-                @warn "a claim spilled registers; trying the next option" implementation = label(o.implementation) claim = o.claim spill_bytes = spill maxlog = 1 _id = Symbol(o.key)
+                wrote_spill |= record_spill!(d, o, spill)
                 continue
             end
         end
@@ -1186,8 +1233,9 @@ function build_group(d::Decider, p::Plan, g::Group, x, buffers, r::Resources)
     end
     if fallback !== nothing
         _, o, built = fallback
-        delete!(d.failed, o.key)
-        return (built..., o === x.choice ? x : Decision(o, x.options, :estimated, nothing, failures(d, p, g)))
+        # Returning `:instead` when a different option won or a new spill was
+        # recorded re-runs the cover so it settles on the recorded spills.
+        return (built..., (o === x.choice && !wrote_spill) ? x : Decision(o, x.options, :instead, nothing, failures(d, p, g)))
     end
     floor = choice(d, p, g, group_view(p, g), nothing, nothing)
     (floor_run(g.kind, d.target, p, g, buffers)..., Decision(floor, x.options, :instead, nothing, failures(d, p, g)))
