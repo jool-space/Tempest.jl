@@ -148,19 +148,20 @@ struct Node
     # array is bit-packed, else `nothing`. Carried on the node so passes that
     # renumber nodes (`roll!`, `prune`, `mask_updates!`) preserve it.
     prototype::Any
+    # Bits per element of `prototype` when present, else `nothing`. Recorded once
+    # here so `packed_bits` and `lower` read it without querying `storage_bits`.
+    prototype_bits::Union{Nothing, Int}
     # Compiled once, whatever the operation, its function and the node's
     # numbers of inputs and axes.
     Base.@nospecializeinfer Node(@nospecialize(op), @nospecialize(inputs), @nospecialize(dims), eltype, scalar,
             bits::Int = 8 * sizeof(eltype), @nospecialize(prototype = nothing)) =
-        new(op, inputs, dims, eltype, scalar, bits, prototype)
+        new(op, inputs, dims, eltype, scalar, bits, prototype,
+            prototype === nothing ? nothing : latest_storage_bits(prototype))
 end
 
 # Effective packed bit width of node `n` (either stored packed or eagerly
 # packed), or `nothing` when dense.
-function packed_bits(n::Node)
-    is_packed(n) && return n.bits
-    n.prototype === nothing ? nothing : storage_bits(n.prototype)
-end
+packed_bits(n::Node) = is_packed(n) ? n.bits : n.prototype_bits
 
 # Which layouts of a packed node stay packed (matching the `storage_bits`
 # protocol): a `Select` stays packed iff axis 1 is `Colon` and the result is
@@ -500,7 +501,7 @@ tangent_of(@nospecialize(x::Parts{<:AbstractArray}), @nospecialize(parts::NamedT
 # Argument walks: as `leaves`, `structure_of` and `rebuild`, opening composite
 # array arguments by field at the leaf step via `argument_fields`. Walks of
 # in-trace values (`leaves`, `structure_of`, `rebuild`) never open them.
-argument_fields(@nospecialize(x)) = x isa AbstractArray && array_code(x) !== nothing ? fields_of(x) : nothing
+argument_fields(@nospecialize(x)) = x isa AbstractArray && latest_array_code(x) !== nothing ? fields_of(x) : nothing
 
 Base.@nospecializeinfer input_leaves(@nospecialize(x)) = input_leaves!(Any[], x)
 Base.@nospecializeinfer function input_leaves!(out, @nospecialize(x::Union{Tuple, NamedTuple}))
@@ -540,7 +541,7 @@ function array_values(@nospecialize(x))
         fs = argument_fields(y)
         fs === nothing && return y
         w = construct(typeof(y), array_values(fs))
-        v = array_code(y)(w)
+        v = latest_array_code(y)(w)
         v isa AbstractArray && size(v) == size(w) && eltype(v) === eltype(w) ||
             throw(ArgumentError("array_code for $(typeof(y)) must return an array of element type $(eltype(w)) and size $(size(w)), got " *
                 (v isa AbstractArray ? "$(typeof(v)) of element type $(eltype(v)) and size $(size(v))" : "$(typeof(v))")))

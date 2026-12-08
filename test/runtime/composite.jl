@@ -255,3 +255,21 @@ if CUDA_FUNCTIONAL
         @test sprint(C.explain, ex_wrap.plan) == sprint(C.explain, ex_dir.plan)
     end
 end
+
+mutable struct CountingBits{T, N} <: AbstractArray{T, N}
+    data::Array{T, N}
+    bits_calls::Int
+end
+CountingBits(data::Array{T, N}) where {T, N} = CountingBits{T, N}(data, 0)
+Base.size(x::CountingBits) = size(x.data)
+Base.getindex(x::CountingBits, i...) = getindex(x.data, i...)
+C.IR.storage_bits(x::CountingBits) = (x.bits_calls += 1; 8 * sizeof(eltype(x.data)))
+C.IR.storage_leaf(x::CountingBits) = x.data
+
+@testset "placed! asks storage_bits once per input array" begin
+    a = CountingBits(Float32[1, 2, 3, 4])
+    c = compile(v -> sum(abs2, v), a)
+    a.bits_calls = 0
+    C.bound(c, (c.f, a))
+    @test a.bits_calls == 1
+end

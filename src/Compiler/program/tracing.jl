@@ -153,7 +153,7 @@ function collect_broadcast_prototypes!(protos, @nospecialize(bc::Broadcast.Broad
             p = node(arg).prototype
             p === nothing || push!(protos, p)
         elseif arg isa AbstractArray
-            is_packed(eltype(arg), storage_bits(arg)) && push!(protos, empty_prototype(arg))
+            is_packed(eltype(arg), latest_storage_bits(arg)) && push!(protos, empty_prototype(arg))
         end
     end
 end
@@ -170,7 +170,7 @@ function broadcast_result_prototype(@nospecialize(bc::Broadcast.Broadcasted), ta
     collect_broadcast_prototypes!(protos, bc, tape)
     isempty(protos) && return nothing
     res = broadcast(YieldEltype{R}(), protos...)
-    is_packed(R, storage_bits(res)) ? res : nothing
+    is_packed(R, latest_storage_bits(res)) ? res : nothing
 end
 
 constant!(tape::Tape, x::Number) = record!(tape, Constant(x), (), (), typeof(x); scalar = true)
@@ -178,9 +178,9 @@ function constant!(tape::Tape, x::AbstractArray{<:Number})
     holds_traced(x) && throw(ArgumentError(HOST_CONTAINER))
     push!(tape.met, x)
     T = eltype(x)
-    b = storage_bits(x)
+    b = latest_storage_bits(x)
     packed = is_packed(T, b)
-    data = packed ? unpack_host(T, b, collect(UInt8, storage_leaf(x)), size(x)) : collect(x)
+    data = packed ? unpack_host(T, b, collect(UInt8, latest_storage_leaf(x)), size(x)) : collect(x)
     prototype = packed ? empty_prototype(x) : nothing
     record!(tape, Constant(data), (), size(x), T; prototype)
 end
@@ -612,7 +612,7 @@ function filled(tape, id, dims; prototype = nothing)
         on = tape.nodes[orig]
         if !is_packed(on) && prototype === nothing && on.prototype === nothing
             return orig
-        elseif prototype !== nothing && on.prototype !== nothing && storage_bits(prototype) == storage_bits(on.prototype)
+        elseif prototype !== nothing && on.prototype_bits !== nothing && latest_storage_bits(prototype) == on.prototype_bits
             return orig
         end
         return record!(tape, Map(identity), (orig,), dims, n.eltype; prototype)
@@ -1804,7 +1804,7 @@ function traced_on(tape, @nospecialize(f), @nospecialize(args...))
         is_input(leaf) || return leaf
         T = eltype(leaf)
         dims = size(leaf)
-        b = leaf isa Shape ? 8 * sizeof(T) : storage_bits(leaf)
+        b = leaf isa Shape ? 8 * sizeof(T) : latest_storage_bits(leaf)
         packed = is_packed(T, b)
         packed && storage_bytes(T, b, prod(dims; init = 1))
         id = record!(tape, Argument(), (), dims, T; bits = b, prototype = packed ? empty_prototype(leaf) : nothing)

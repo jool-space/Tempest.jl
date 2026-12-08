@@ -580,7 +580,7 @@ function signature(call, positions)
     i = 0
     input_structure_of(call) do @nospecialize(x)
         i += 1
-        is_input(x) ? InputType(eltype(x), size(x), positions[i], storage_bits(x)) : x
+        is_input(x) ? InputType(eltype(x), size(x), positions[i], latest_storage_bits(x)) : x
     end
 end
 
@@ -624,7 +624,7 @@ differs(d::Mismatch, name) = string(name, join(reverse(d.path)), " is ", describ
 
 # A part of a call as a signature would have it, its inputs no argument's,
 # to describe it.
-signature_of(@nospecialize(x)) = input_structure_of(y -> is_input(y) ? InputType(eltype(y), size(y), 0, storage_bits(y)) : y, x)
+signature_of(@nospecialize(x)) = input_structure_of(y -> is_input(y) ? InputType(eltype(y), size(y), 0, latest_storage_bits(y)) : y, x)
 
 # Leaf by leaf, `x`, a part of a call, against `e`, the signature's part
 # there: each input is placed among `b`'s arrays at its argument, and the
@@ -690,8 +690,8 @@ end
 # Whether `x` is the input `e` describes, placed among `b`'s arrays at its
 # argument if it is: one call a leaf, one body whatever its type (see `locate!`).
 function placed!(b::Passed, e::InputType, @nospecialize(x))
-    is_input(x) && argument_fields(x) === nothing && eltype(x) === e.eltype && size(x) === e.dims && storage_bits(x) == e.bits || return false
-    place!(b, e.argument, storage_array(x, e.eltype, e.bits, prod(e.dims; init = 1)))
+    is_input(x) && argument_fields(x) === nothing && eltype(x) === e.eltype && size(x) === e.dims && latest_storage_bits(x) == e.bits || return false
+    place!(b, e.argument, unwrap_storage(x, e.eltype, e.bits, prod(e.dims; init = 1)))
     true
 end
 

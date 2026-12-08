@@ -446,7 +446,7 @@ Base.@nospecializeinfer function planned(prep::Setup, decided, @nospecialize(inp
     referenced = Vector{Any}(nothing, n)
     xs = argument_leaves(program, inputs)
     for j in by_reference, k in leaves(program.input_structure[j])
-        k === nothing || (referenced[k] = haskey(input, k) ? storage_array(xs[k], values[input[k]]) : storage_leaf(xs[k]))
+        k === nothing || (referenced[k] = haskey(input, k) ? storage_array(xs[k], values[input[k]]) : latest_storage_leaf(xs[k]))
     end
     # Results in an argument's storage, and folds by key over the contents they
     # start from, take that storage, in the order values are computed: each
@@ -800,7 +800,7 @@ Base.@nospecializeinfer function bind_leaves!(ex::Executable, positions, xs, @no
         k = positions[j]
         k === nothing && continue
         id = ex.argument_values[k]
-        raws[j] = id > 0 ? storage_array(xs[j], values[id]) : storage_leaf(xs[j])
+        raws[j] = id > 0 ? storage_array(xs[j], values[id]) : latest_storage_leaf(xs[j])
         push!(given, j)
     end
     misplaced = [positions[j] for j in given if !read_on(ex.argument_devices[positions[j]], raws[j])]
@@ -916,7 +916,7 @@ Base.@nospecializeinfer function bound(ex::Executable, @nospecialize(inputs))
     for (k, x) in zip(positions, xs)
         k === nothing && continue
         id = ex.argument_values[k]
-        place!(b, k, id > 0 ? storage_array(x, values[id]) : storage_leaf(x))
+        place!(b, k, id > 0 ? storage_array(x, values[id]) : latest_storage_leaf(x))
     end
     isempty(b.elsewhere) || refuse_elsewhere(ex, b, positions, inputs, input_paths)
     located!(b, ex, inputs, input_paths, "the program")
@@ -1061,7 +1061,7 @@ read_on(device, @nospecialize(x)) = (d = device_of(x)) === nothing || device ===
 function refuse_devices(target, @nospecialize(inputs), paths)
     plans_across_devices(target) && return
     xs = input_leaves(inputs)
-    devices = Union{Nothing, Int}[device_of(storage_leaf(x)) for x in xs]
+    devices = Union{Nothing, Int}[device_of(latest_storage_leaf(x)) for x in xs]
     placed = unique(filter(!isnothing, [device_of(target); devices]))
     length(placed) <= 1 && return
     names = paths(inputs)

@@ -167,7 +167,7 @@ at_home(t::CUDATarget, device::Int) = t.device == device ? t :
 
 # Where the arguments of `program` among `inputs` are, on `target`.
 function argument_devices(target::Target, program, @nospecialize(inputs))
-    found = map(x -> device_of(storage_leaf(x)), argument_leaves(program, inputs))
+    found = map(x -> device_of(latest_storage_leaf(x)), argument_leaves(program, inputs))
     devices = Union{Nothing, Int}[device_of(target)]
     append!(devices, filter(!isnothing, found))
     unique!(devices)
@@ -208,7 +208,7 @@ Base.@nospecializeinfer on_device(@nospecialize(f), ::Target, device) = f()
 
 function default_target(inputs)
     for leaf in input_leaves(inputs)
-        t = target_for(storage_leaf(leaf))
+        t = target_for(latest_storage_leaf(leaf))
         t === nothing || return t
     end
     CPUTarget()
@@ -219,16 +219,21 @@ end
 allocate_storage(target::Target, v) = allocate(target, storage_eltype(v), storage_count(v))
 
 # Unwrap input leaf `x` to its physical storage buffer once via `storage_leaf`,
-# verifying its bit width matches `bits` (and byte length when bit-packed).
-function storage_array(@nospecialize(x), ::Type{T}, bits::Int, n::Int) where {T}
-    got = storage_bits(x)
-    got == bits || throw(ArgumentError("expected $(bits)-bit $T input, got $(got)-bit $(typeof(x))"))
-    raw = storage_leaf(x)
+# verifying its byte length when bit-packed (caller has checked `storage_bits`).
+function unwrap_storage(@nospecialize(x), ::Type{T}, bits::Int, n::Int) where {T}
+    raw = latest_storage_leaf(x)
     if is_packed(T, bits)
         eltype(raw) === UInt8 && length(raw) == storage_bytes(T, bits, n) ||
             throw(ArgumentError("packed $(bits)-bit $T input of $n elements needs a UInt8 storage_leaf of $(storage_bytes(T, bits, n)) bytes, got $(typeof(raw)) of length $(length(raw))"))
     end
     raw
+end
+
+# Verify input leaf `x`'s bit width matches `bits`, then unwrap its storage buffer.
+function storage_array(@nospecialize(x), ::Type{T}, bits::Int, n::Int) where {T}
+    got = latest_storage_bits(x)
+    got == bits || throw(ArgumentError("expected $(bits)-bit $T input, got $(got)-bit $(typeof(x))"))
+    unwrap_storage(x, T, bits, n)
 end
 storage_array(@nospecialize(x), v) = storage_array(x, v.eltype, v.bits, storage_length(v))
 
