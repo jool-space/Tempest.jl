@@ -344,16 +344,13 @@ function build_reference(d::Decider, among, f, args...; recomputing = false, flo
         fallback = nothing
         added = false
         for c in (offered ? offer(i, d.target, view) : Iterators.take(Base.invokelatest(claims, i, d.target, view), 1))
-            built = try
-                Base.invokelatest(build_claim, i, c, d.target, view, buffers!(timing, p, g), resources!(d.resources, i))
-            catch err
-                if err isa Implement.SpillFallback
-                    if err.built !== nothing && (fallback === nothing || err.bytes < fallback[1])
-                        fallback = (err.bytes, c, err.built)
-                    end
-                    continue
+            built = Base.invokelatest(build_claim, i, c, d.target, view, buffers!(timing, p, g), resources!(d.resources, i))
+            spill = Base.invokelatest(spill_bytes, first(built))
+            if spill > 0
+                if fallback === nothing || spill < fallback[1]
+                    fallback = (spill, c, built)
                 end
-                rethrow()
+                continue
             end
             push!(launches, (package_name(i), first(built), Base.invokelatest(estimate, i, c, d.target, view)))
             added = true

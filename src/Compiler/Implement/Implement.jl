@@ -11,7 +11,7 @@ module Implement
 using Republic: @republic
 @republic republic=false inherit=:public using ..IR
 
-public Implementation, Work, Reread, SpillFallback, package_of, loaded, claims, variants, estimate, resources, build_claim, repoints, repoint!, candidates,
+public Implementation, Work, Reread, package_of, loaded, claims, variants, estimate, resources, build_claim, spill_bytes, repoints, repoint!, candidates,
     record_name, recomputes_folds, in_place, lowers, compiling, recurrence_axes
 
 include("groups.jl")
@@ -26,22 +26,6 @@ threads there are: what they keep between calls, as a trial compilation or a
 library's graph, they keep in a table a lock guards.
 """
 abstract type Implementation end
-
-"""
-    SpillFallback(reason, built, bytes)
-
-Thrown by `build_claim` when a compiled kernel spills registers to local memory
-(`bytes > 0`) and should be refused in favor of any non-spilling option, while
-keeping `built` (or `nothing` if ruled out before compiling) available as the
-least-spilling fallback if every claim on the group spills.
-"""
-struct SpillFallback <: Exception
-    reason::String
-    built::Any
-    bytes::Int
-end
-
-Base.showerror(io::IO, e::SpillFallback) = print(io, e.reason)
 
 """
     Reread(bytes, held, among)
@@ -181,6 +165,16 @@ or stores, and `resources` what `resources(implementation, target)` made for
 the executable the launch is built for.
 """
 function build_claim end
+
+"""
+    spill_bytes(launch) -> Int
+
+Local-memory bytes per thread a built launch spills above its generator's
+allowance, or zero when it does not spill (the default). Under measurement,
+time decides and a spilling launch is timed like any other; unmeasured, any
+launch reporting zero beats one that spills, else the least-spilling runs.
+"""
+spill_bytes(launch) = 0
 
 """
     repoints(launch) -> Bool

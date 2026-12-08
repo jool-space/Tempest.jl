@@ -595,7 +595,7 @@ end
             @test all(k -> !(k isa C.FloorKernels), ex.kernels)
             if dh == 128
                 # 128×4×32 at 4 warps spills past SPILL_THRESHOLD (168 B) and
-                # falls back via SpillFallback; flips once #148 lands.
+                # falls back as least-spilling; flips once #148 lands.
                 @test_broken all(d -> d === nothing || isempty(d.failed), ex.decisions)
             else
                 @test all(d -> d === nothing || isempty(d.failed), ex.decisions)

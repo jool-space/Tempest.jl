@@ -940,73 +940,18 @@ const EMITTED = Tempest.Compiler.SessionTable{Tuple{Vector{Any}, Vector{Any}, Ve
 # share one generated Julia function and one inferred `MethodInstance`.
 emitted_key(s::TileSchedule) = schedule_key(without_hints(s))
 
-# Schedules that spilled to local memory in this session, keyed by group
-# structure and non-tile schedule parameters (including occupancy): each entry
-# is `(tiles, workers)`, ruling out any schedule with the same parameters whose
-# tiles are strictly larger and with no more worker warps.
-struct SpillList
-    lock::ReentrantLock
-    entries::Vector{Tuple{Vector{Int}, Int}}
-end
-
-SpillList() = SpillList(ReentrantLock(), Tuple{Vector{Int}, Int}[])
-
-const SPILLED = Tempest.Compiler.SessionTable{Vector{Any}, SpillList}()
-
-function spill_key(g::GroupView, s::TileSchedule)
-    Any[derived(g), s.sketch, Any[(Tuple(ax.axes), ax.extent, ax.reduced, ax.chunk) for ax in s.tiling],
-        s.splits, s.occupancy, s.swizzle, s.precision, s.options.transposes, s.options.inner]
-end
-
-spill_entry(s::TileSchedule) = (Int[ax.tile for ax in s.tiling], something(s.options.workers, DEFAULT_WORKERS))
-
-function spilled_already(g::GroupView, s::TileSchedule)
-    list = get(SPILLED, spill_key(g, s), nothing)
-    list === nothing && return false
-    tiles, workers = spill_entry(s)
-    # Only dominate strictly larger tiles (so the exact same schedule can still
-    # supply its cached `built` as a least-spilling fallback if every claim
-    # spills). For a product, a depth below 32 (e.g. K=16) can lower to a
-    # different pipeline schedule than K>=32, so only dominate larger K when
-    # stiles[2] >= 32.
-    product = s.sketch === :product
-    @lock list.lock any(list.entries) do (stiles, sworkers)
-        length(tiles) == length(stiles) &&
-            workers <= sworkers &&
-            any(i -> tiles[i] > stiles[i], eachindex(tiles)) &&
-            all(eachindex(tiles)) do i
-                product && i == 2 && stiles[i] < 32 ? tiles[i] == stiles[i] : tiles[i] >= stiles[i]
-            end
-    end
-end
-
-# Local-memory bytes/thread above which a built kernel is refused as a register
-# spill. Small frames (≤ 96 B/thread, e.g. 32–72 B from tileiras scratch slots,
+# Local-memory bytes/thread above which a built kernel reports a register spill.
+# Small frames (≤ 96 B/thread, e.g. 32–72 B from tileiras scratch slots,
 # sin/gather ABI, or minor prologue/epilogue spills) are common on small tiles
 # and often run faster than forcing a smaller tile or extra worker warps
 # (Float32 full-precision 64×128×16 at 72 B is 1.6× faster on 1024³ than
 # zero-spill 64×64×16); true inner-loop register spills are ≥ 120–1672 B/thread.
 const SPILL_THRESHOLD = 96
 
-# Minimum product output tile area (M×N lanes) whose spill monotonically implies
-# strictly larger tiles will spill: below 1024 lanes (e.g. 8×32 or 16×16),
-# tileiras can unroll aggressively and spill where larger tiles do not.
-const SPILL_MONOTONE_AREA = 1024
-
-function record_spill!(g::GroupView, s::TileSchedule)
-    s.sketch === :product && s.tiling[1].tile * s.tiling[3].tile < SPILL_MONOTONE_AREA && return nothing
-    list = get!(() -> SpillList(), SPILLED, spill_key(g, s))
-    entry = spill_entry(s)
-    @lock list.lock (entry in list.entries || push!(list.entries, entry))
-    nothing
-end
-
 # A fold by key in the storage of the contents it starts from (see
 # `Tempest.Compiler.storage`) starts from them there.
 function build_claim(::cuTileGenerator, claim::Claim, target, g::GroupView, buffers, _)
     check_spill = !(claim.schedule.sketch === :product && named_tile() !== nothing)
-    check_spill && spilled_already(g, claim.schedule) &&
-        throw(Implement.SpillFallback("cuTile kernel ruled out: a smaller tile of this schedule spilled to local memory", nothing, 0))
     approx = Tempest.Compiler.permits_rewrites(target)
     c = Context(g, claim.schedule; approx)
     held = filter(r -> g.values[r].into isa Load && Tempest.Compiler.same_storage(buffers[g.values[r].into.value], buffers[r]), keyed_folds(c))
@@ -1020,12 +965,7 @@ function build_claim(::cuTileGenerator, claim::Claim, target, g::GroupView, buff
         kernels = schedule_kernels(c, workspaces; held)
         e = get!(EMITTED, key, Emitted(kernels, workspaces, Any[Tempest.Compiler.GeneratedSource(source(k)) for k in kernels], numbers), asked)
     end
-    try
-        launch_kernels(e, order, buffers, claim.schedule, target; check_spill)
-    catch err
-        err isa Implement.SpillFallback && record_spill!(g, claim.schedule)
-        rethrow()
-    end
+    launch_kernels(e, order, buffers, claim.schedule, target; check_spill)
 end
 
 # The kernels of `e` launched on the values of a group whose `numbering` is
@@ -1067,14 +1007,9 @@ function launch_kernels(e::Emitted, order, buffers, schedule, target; check_spil
         end
         (launch, places, spilled)
     end
-    result = (TileRun(first.(built), getindex.(built, 2), (scratch, buffers)), BuiltTiles(schedule, e.kernels))
     max_spill = maximum(last, built; init = 0)
-    if max_spill > SPILL_THRESHOLD
-        worst = built[argmax(last.(built))]
-        regs = register_count(worst[1].fun)
-        throw(Implement.SpillFallback("cuTile kernel spilled $max_spill bytes/thread to local memory ($regs registers/thread)", result, max_spill))
-    end
-    result
+    spill = max_spill > SPILL_THRESHOLD ? max_spill : 0
+    (TileRun(first.(built), getindex.(built, 2), (scratch, buffers), spill), BuiltTiles(schedule, e.kernels))
 end
 
 """
@@ -1089,15 +1024,17 @@ struct Place
     align::UInt
 end
 
-"The launches of a claim's kernels, in order, the places of the values' arrays among each one's parameters, and what they read kept alive."
+"The launches of a claim's kernels, in order, the places of the values' arrays among each one's parameters, what they read kept alive, and any register spill above `SPILL_THRESHOLD`."
 struct TileRun
     launches::Vector{TileLaunch}
     places::Vector{Vector{Place}}
     keep::Any
+    spill::Int
 end
 
 (r::TileRun)() = (foreach(l -> l(), r.launches); nothing)
 
+Tempest.Compiler.Implement.spill_bytes(r::TileRun) = r.spill
 Tempest.Compiler.Implement.repoints(::TileRun) = true
 
 function Tempest.Compiler.Implement.repoint!(r::TileRun, value, buffer)
