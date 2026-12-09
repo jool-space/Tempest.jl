@@ -96,4 +96,51 @@ end
         @test isapprox(val_gpu, ref_val; rtol = 2.0e-3)
         @test agree((Array(gA_gpu), Array(gX_gpu)), (ref_gA, ref_gX); rtol = 2.0e-3)
     end
+
+    @testset "whole-block division view" begin
+        ext = Base.get_extension(Tempest, :cuTileExt)
+        K, M, N, B = 256, 128, 32, 16
+        w_dense = Float4_E2M1FN[reinterpret(Float4_E2M1FN, UInt8((i * 5 + j * 3) & 0x0f)) for i in 1:K, j in 1:M]
+        w_host = NarrowMatrix{Float4_E2M1FN}(w_dense)
+        bs_host = Float8_E4M3FN[Float8_E4M3FN(0.25f0 + 0.125f0 * ((i + 3j) % 8)) for i in 1:(K ÷ B), j in 1:M]
+        x_host = BFloat16s.BFloat16.(data(K, N; scale = 0.1))
+
+        bsa_host = BlockScaledArray{BFloat16}(bs_host, w_host)
+        bsa_gpu = BlockScaledArray{BFloat16}(CuArray(bs_host), gpu_narrow(w_host))
+        gx = CuArray(x_host)
+
+        ex = prepare(trace(gemm, bsa_gpu, gx), bsa_gpu, gx; target = tgt)
+        out = Array(outputs(execute!(ex)))
+        ref = BFloat16s.BFloat16.(transpose(Float32.(copy(bsa_host))) * Float32.(x_host))
+        @test agree((Float32.(out),), (Float32.(ref),); rtol = 2.0e-2)
+
+        if sm100
+            @test length(ex.kernels) == 1 && !(ex.kernels[1] isa C.FloorKernels)
+            g = only(C.group_views(ex))
+            s = ex.decisions[1].choice.claim.schedule
+            ctx = ext.Context(g, s; approx = C.permits_rewrites(tgt))
+            # The block-scale load uses a 2-D promoted view with no dynamic offset.
+            bscale_id = only(id for id in eachindex(g.values) if g.values[id].eltype === Float8_E4M3FN)
+            bscale_load = only(l for t in ext.group_terms(g) for l in ext.loads(t) if l.value == bscale_id)
+            v = ext.load_view(ctx, bscale_load.value, bscale_load.index)
+            @test v isa ext.View && v.dynamic === nothing
+            sp = ext.value_spec(ctx, v)
+            @test sp.sizes == (K ÷ B, M) && sp.strides == (1, K ÷ B)
+            # Sub-block tile (tile_K = 8 < B = 16) keeps dynamic offset instead of promoting.
+            sub_tiling = [ax.reduced ? ext.TileAxis(ax.axes, ax.extent, 8, ax.reduced) : ax for ax in s.tiling]
+            v_sub = ext.local_view(g, bscale_load.value, bscale_load.index, sub_tiling)
+            @test v_sub isa ext.View && v_sub.dynamic !== nothing
+            # Generated Tile IR has a 2-D f8E4M3FN tensor_view (no dynamic-offset 3rd axis).
+            ws = Dict{Any, ext.Workspace}()
+            k = first(ext.schedule_kernels(ctx, ws))
+            arrays = ext.unbacked_arguments(g, k, ws)
+            f_gen = C.generated(ext.source(k))
+            tt = Tuple{map(Core.Typeof, arrays)...}
+            ir = Base.invokelatest(f_gen, tt) do fn, argtypes
+                sprint(io -> cuTile.code_tiled(io, fn, argtypes))
+            end
+            @test occursin("tensor_view<?x?xf8E4M3FN", ir)
+            @test !occursin("tensor_view<?x?x?xf8E4M3FN", ir)
+        end
+    end
 end

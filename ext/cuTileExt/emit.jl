@@ -69,7 +69,7 @@ function spec(v::View; pack::Int = 1)
     spanned = Factor[f for ax in v.axes for f in ax if f.stride != 0]
     isempty(spanned) && return ArgSpec(v.value, v.offset, (1, tail_sizes...), (1, tail_strides...), pack)
     order = sortperm(Int[f.stride for f in spanned])
-    ArgSpec(v.value, v.offset, (Tuple(spanned[k].extent for k in order)..., tail_sizes...),
+    ArgSpec(v.value, v.offset, (Tuple(spanned[k].extent * spanned[k].blocks for k in order)..., tail_sizes...),
         (Tuple(spanned[k].stride for k in order)..., tail_strides...), pack)
 end
 
@@ -91,7 +91,7 @@ Base.@nospecializeinfer function load_nd(sym, v::View, @nospecialize(tiles), @no
             f.stride == 0 && continue
             push!(strides, f.stride)
             push!(extents, local_v ? f.extent : tiles[i])
-            push!(factor_indices, local_v ? :(Int32(1)) : indices[i])
+            push!(factor_indices, local_v && f.blocks == 1 ? :(Int32(1)) : indices[i])
         end
     end
     order = sortperm(strides)

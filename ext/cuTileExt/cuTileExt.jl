@@ -195,14 +195,23 @@ end
 One factor of a view along a tile axis: `extent` positions stepping by `stride`
 buffer elements (zero where broadcast along this factor). For a whole-group
 view (`!v.tile_local`), `extent` is the group's bound (clamped where the view
-ends early; see `view_limits`), indexed across blocks; for a tile-at-a-time
-view (`v.tile_local`), `extent` is the factor's lane count inside a tile,
-indexed at `1` while the block's offset is carried by `v.dynamic`.
+ends early; see `view_limits`), indexed across blocks (`blocks == 1`); for a
+tile-at-a-time view (`v.tile_local`), `extent` is the factor's lane count
+inside a tile, stepping directly across `blocks` tiles along its tile axis when
+`blocks > 1` (buffer extent `extent * blocks`), or indexed at `1` while the
+block's offset is carried by `v.dynamic` when `blocks == 1`.
+
+Note: `blocks == 1` carries two meanings here (a whole-group bound when
+`!v.tile_local`, or an unpromoted single-tile factor when `v.tile_local`); a
+single unified `Factor` form that removes `tile_local` is left as a follow-up.
 """
 struct Factor
     extent::Int
     stride::Int
+    blocks::Int
 end
+
+Factor(extent::Int, stride::Int) = Factor(extent, stride, 1)
 
 """
 A load or store: a value's buffer as a strided view over tile axes, each tile
@@ -472,13 +481,34 @@ function local_view(g::GroupView, v, index, tiling)
         end
     end
     any(<(0), strides) && return nothing
-    dynamic = Affine(e.constant, Tuple(rest))
-    lo, hi = affine_range(dynamic, d)
-    lo >= 0 && hi < typemax(Int32) || return nothing
-    axes = ntuple(G) do i
-        Tuple(Factor(p, strides[idx]) for (idx, (grp, p)) in enumerate(lane_specs) if grp == i)
+    # When a tile spans whole blocks along axis `i` (block step `Var(i) => p * s`
+    # matches a unique nonzero-stride factor `(p, s)` on axis `i`), promote that
+    # factor to step across blocks directly instead of through `v.dynamic`.
+    blocks = ones(Int, length(lane_specs))
+    kept = Pair{Any, Int}[]
+    for (atom, c) in rest
+        if atom isa Var && 1 <= atom.n <= G && block_extents[atom.n] > 1 && c > 0
+            matches = [idx for (idx, (grp, p)) in enumerate(lane_specs)
+                       if grp == atom.n && strides[idx] > 0 && p * strides[idx] == c]
+            if length(matches) == 1 && blocks[only(matches)] == 1
+                blocks[only(matches)] = block_extents[atom.n]
+                continue
+            end
+        end
+        push!(kept, atom => c)
     end
-    View(v, 0, axes, dynamic, hi + 1, ntuple(_ -> 0, G); tile_local = true)
+    if isempty(kept) && e.constant >= 0
+        offset, dynamic, reach = e.constant, nothing, 0
+    else
+        dynamic = Affine(e.constant, Tuple(kept))
+        lo, hi = affine_range(dynamic, d)
+        lo >= 0 && hi < typemax(Int32) || return nothing
+        offset, reach = 0, hi + 1
+    end
+    axes = ntuple(G) do i
+        Tuple(Factor(p, strides[idx], blocks[idx]) for (idx, (grp, p)) in enumerate(lane_specs) if grp == i)
+    end
+    View(v, offset, axes, dynamic, reach, ntuple(_ -> 0, G); tile_local = true)
 end
 
 const TILE_TYPES = Union{Float32, Float16, BFloat16, Bool, Int32, Int64}
@@ -771,7 +801,7 @@ function run_bytes(c, t::Load, v)
                 f.stride == run || continue
                 n = factor_lanes(v, c, i, f)
                 run *= n
-                grown = n > 1 && (is_local(v) || n == f.extent)
+                grown = n > 1 && (is_local(v) && f.blocks == 1 || n == f.extent)
                 matched = true
                 break
             end
