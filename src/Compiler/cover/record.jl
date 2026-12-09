@@ -1,4 +1,5 @@
-# The tuning record: measured seconds by claim, and the rates file beside it,
+# The tuning record: measured seconds by claim key, and local-memory spill
+# bytes beside them under `"spill " * key`; and the rates file beside it,
 # one of each per device and toolchain.
 
 using Scratch: @get_scratch!

@@ -593,13 +593,7 @@ end
             ex = prog.executable
             @test length(ex.storage.donated) == 2 && isempty(ex.storage.staged)
             @test all(k -> !(k isa C.FloorKernels), ex.kernels)
-            if dh == 128
-                # 128×4×32 at 4 warps spills past SPILL_THRESHOLD (168 B) and
-                # falls back as least-spilling; flips once #148 lands.
-                @test_broken all(d -> d === nothing || isempty(d.failed), ex.decisions)
-            else
-                @test all(d -> d === nothing || isempty(d.failed), ex.decisions)
-            end
+            @test all(d -> d === nothing || isempty(d.failed), ex.decisions)
             @test any(k -> occursin("online softmax", string(k)) && occursin("masked steps skipped", string(k)), ex.kernels)
             got = Array(prog(Kd, Vd, qd, kd, vd, btd, sld, posd))
             @test all(isfinite, got)

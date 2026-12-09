@@ -365,12 +365,15 @@ Base.@nospecializeinfer function prepared(s::Setup, decided, @nospecialize(input
     # (see `build_group`). The last plan's buffers are let go first. Without
     # `build`, implementations compile nothing as they claim (`compiling`).
     ex = running(s, verify) do
+        before = decided.reached.settled ? decided.reached.record : evidence(d.record)
         ex = phase(() -> planned(s, decided, inputs, by_reference, point), :planned)
         for _ in 2:PLANS
-            any(x -> x !== nothing && x.how === :instead, ex.decisions) || break
+            any(x -> x !== nothing && x.how === :instead, ex.decisions) || !holds(d.record, before) || break
             ex = nothing
             forget_decisions!(d)
-            ex = phase(() -> planned(s, decide!(s; verify), inputs, by_reference, point), :planned)
+            decided = decide!(s; verify)
+            before = decided.reached.settled ? decided.reached.record : evidence(d.record)
+            ex = phase(() -> planned(s, decided, inputs, by_reference, point), :planned)
         end
         # Decisions the cover reached are kept, for a preparation of the
         # same program to replay (see `reach!`); those replayed are kept already.

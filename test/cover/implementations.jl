@@ -427,11 +427,15 @@ end
 (s::SpillingLaunch)() = s.run()
 C.Implement.spill_bytes(s::SpillingLaunch) = s.bytes
 
+const SPILL_BUILDS = Symbol[]
+const SPILL_BYTES_MAP = Dict{Symbol, Int}()
+
 struct SpillChoice{Mode} <: C.Implementation end
 C.claims(::SpillChoice, ::T.CPUTarget, g) = g.kind === :pointwise ? [:big, :small] : []
 C.estimate(::SpillChoice{Mode}, claim, target, g) where {Mode} =
     Mode === :one_clean_far && claim === :small ? [C.Work(1.0e8)] : [C.Work(0.0)]
 function C.build_claim(::SpillChoice{Mode}, claim, target, g, buffers, _) where {Mode}
+    push!(SPILL_BUILDS, claim)
     launch, desc = g.reference(target, buffers)
     if Mode === :one_clean || Mode === :one_clean_far
         bytes = claim === :big ? 256 : 0
@@ -441,32 +445,235 @@ function C.build_claim(::SpillChoice{Mode}, claim, target, g, buffers, _) where 
         bytes = claim === :big ? 256 : 32
         secs = claim === :big ? 1.0e-5 : 5.0e-5
         return (SpillingLaunch(launch, bytes, secs), desc)
+    elseif Mode === :first_least_spill
+        # `:big` (first by estimate) spills less (32 < 256) than `:small`.
+        bytes = claim === :big ? 32 : 256
+        secs = claim === :big ? 1.0e-5 : 5.0e-5
+        return (SpillingLaunch(launch, bytes, secs), desc)
+    elseif Mode === :dynamic
+        return (SpillingLaunch(launch, get(SPILL_BYTES_MAP, claim, 0), 1.0e-5), desc)
     else
         error("$claim failed to build")
     end
+end
+
+# Stand-in where `choose` selects `base != 1`: `:timed` (`order = 1`) has a
+# recorded time so `price_variants!` expands its `order = 2` variant `:fast_var`
+# at rank 1 (cheapest estimate, unmeasured), leaving `order = 1` `:base_claim`
+# at rank 2 (`base = 2`).
+struct BaseNotRankOne{Mode} <: C.Implementation end
+C.claims(::BaseNotRankOne, ::T.CPUTarget, g) = g.kind === :pointwise ? [:base_claim, :timed] : []
+C.variants(::BaseNotRankOne, ::T.CPUTarget, g, claim) = claim === :timed ? [:fast_var] : []
+C.estimate(::BaseNotRankOne, claim, target, g) =
+    claim === :fast_var ? [C.Work(1.0e3)] : claim === :base_claim ? [C.Work(1.1e3)] : [C.Work(1.2e3)]
+function C.build_claim(::BaseNotRankOne{Mode}, claim, target, g, buffers, _) where {Mode}
+    push!(SPILL_BUILDS, claim)
+    launch, desc = g.reference(target, buffers)
+    bytes = if Mode === :var_clean
+        claim === :fast_var ? 0 : claim === :base_claim ? 256 : 128
+    else
+        claim === :base_claim ? 256 : claim === :fast_var ? 64 : 32
+    end
+    (SpillingLaunch(launch, bytes, 1.0e-5), desc)
 end
 
 @testset "spill_bytes picks clean or least-spilling unmeasured, and fastest measured" begin
     x = data(8, 8)
     p = trace(x -> exp.(x) .+ 1, x)
     ref = interpret(p, x)
-    # 1. Unmeasured: `:big` spills, `:small` is clean -> picks `:small` without splitting.
-    ex1 = @test_logs (:warn, r"spilled registers") match_mode = :any prepare(p, x; target = T.CPUTarget(SpillChoice{:one_clean}()))
-    @test length(ex1.plan.groups) == 1
-    @test only(ex1.decisions).choice.claim === :small
-    @test isapprox(only(C.leaves(outputs(execute!(ex1)))), ref; rtol = 1.0e-12)
-    # 2. Unmeasured: both claims spill -> picks least-spilling (`:small`, 32 < 256).
-    ex2 = @test_logs (:warn, r"spilled registers") match_mode = :any prepare(p, x; target = T.CPUTarget(SpillChoice{:all_spill}()))
-    @test only(ex2.decisions).choice.claim === :small
-    @test isapprox(only(C.leaves(outputs(execute!(ex2)))), ref; rtol = 1.0e-12)
+    graph = C.rewrite(C.lower(p))
+    # 1 & 2. Unmeasured spill is an outcome, not a build failure:
+    # - `:one_clean`: `:big` spills 256, `:small` is clean -> `:small` wins.
+    # - `:all_spill`: `:big` spills 256, `:small` spills 32 -> `:small` wins.
+    # - `:first_least_spill`: `:big` spills 32, `:small` spills 256 -> `:big` wins.
+    # Each prepares with zero warnings and empty `failed`, settles on its
+    # recorded spills, and replays in a fresh decider without building the loser.
+    for (mode, winner, loser) in ((:one_clean, :small, :big), (:all_spill, :small, :big), (:first_least_spill, :big, :small))
+        target = T.CPUTarget(SpillChoice{mode}())
+        withenv("TEMPEST_CACHE" => mktempdir()) do
+            empty!(SPILL_BUILDS)
+            ex1 = @test_logs prepare(p, x; target, measure = :none)
+            @test length(ex1.plan.groups) == 1
+            @test only(ex1.decisions).choice.claim === winner
+            @test isempty(only(ex1.decisions).failed)
+            @test isapprox(only(C.leaves(outputs(execute!(ex1)))), ref; rtol = 1.0e-12)
+            # Second preparation in a fresh cache reader builds only the winner, zero warnings.
+            empty!(SPILL_BUILDS)
+            ex2 = @test_logs prepare(p, x; target, measure = :none)
+            @test only(ex2.decisions).choice.claim === winner
+            @test isempty(only(ex2.decisions).failed)
+            @test SPILL_BUILDS == [winner] && !(loser in SPILL_BUILDS)
+            @test isapprox(only(C.leaves(outputs(execute!(ex2)))), ref; rtol = 1.0e-12)
+        end
+        # Settling and on-disk replay (`store_reached` -> `replayable` -> `replay`
+        # -> `build_group`) with a fresh cache: Pass 1 records spills, Pass 2
+        # settles, and a fresh decider replays without covering or building the loser.
+        withenv("TEMPEST_CACHE" => mktempdir()) do
+            key = "spill-standin-$mode"
+            d1 = C.Decider(target, graph; measure = :none)
+            bufs = Any[C.allocate_storage(target, v) for v in graph.values]
+            dec = C.covered!(d1, key; settle = true)
+            before = C.evidence(d1.record)
+            _, _, built_dec = @test_logs C.build_group(d1, dec.plan, only(dec.plan.groups), only(dec.decisions), bufs, C.Resources(target))
+            @test isempty(d1.failed) && !C.holds(d1.record, before)
+            if winner === :big
+                # Honest decision: planned choice stood, so `how` stays `:estimated` (not `:instead`).
+                @test built_dec.how === :estimated
+            else
+                @test built_dec.how === :instead
+                @test occursin("spilled registers", sprint(show, built_dec)) && !occursin("failed to build", sprint(show, built_dec))
+            end
+            # Pass 2 settles on the spills written in Pass 1 and builds only the winner.
+            C.forget_decisions!(d1)
+            empty!(SPILL_BUILDS)
+            dec2 = C.covered!(d1, key; settle = true)
+            before2 = C.evidence(d1.record)
+            @test only(dec2.decisions).choice.claim === winner
+            _, _, built_dec2 = @test_logs C.build_group(d1, dec2.plan, only(dec2.plan.groups), only(dec2.decisions), bufs, C.Resources(target))
+            @test built_dec2.choice.claim === winner && built_dec2.how === :estimated && C.holds(d1.record, before2)
+            @test SPILL_BUILDS == [winner] && isempty(d1.failed)
+            kept = C.settled(dec2.reached, d1)
+            @test kept.settled
+            C.store_reached(kept)
+            # Fresh decider replays from disk without covering, matches crosscheck,
+            # and builds only the winner (zero builds of the loser, zero warnings).
+            d2 = C.Decider(target, graph; measure = :none)
+            stored = C.load_reached(key)
+            @test stored !== nothing && stored.settled && C.holds(d2.record, stored.record) && C.holds(d2.calibration, stored.calibration)
+            replayed = C.replay(d2, stored)
+            @test replayed !== nothing && only(replayed.decisions).choice.claim === winner
+            empty!(SPILL_BUILDS)
+            _, _, built_rep = @test_logs C.build_group(d2, replayed.plan, only(replayed.plan.groups), only(replayed.decisions), bufs, C.Resources(target))
+            @test built_rep.choice.claim === winner && built_rep.how === :estimated
+            @test SPILL_BUILDS == [winner] && !(loser in SPILL_BUILDS)
+            @test !C.written(d2.record) && isempty(d2.failed) && C.holds(d2.record, stored.record)
+            # Crosscheck agrees with the replayed decision.
+            d3 = C.Decider(target, graph; measure = :none)
+            @test C.differs(stored, C.covered!(d3, key; settle = true).reached) === nothing
+        end
+    end
+    # 2b. Unmeasured spill when `base != 1` (record holds a time for `:timed`,
+    #     leaving its `order = 2` variant `:fast_var` at rank 1 without a time
+    #     and `order = 1` `:base_claim` at rank 2): settles and replays without
+    #     building any loser.
+    for (mode, winner) in ((:var_clean, :fast_var), (:all_spill, :timed))
+        target_b = T.CPUTarget(BaseNotRankOne{mode}())
+        withenv("TEMPEST_CACHE" => mktempdir()) do
+            d0 = C.Decider(target_b, graph; measure = :none)
+            p0 = C.plan(graph)
+            g0 = only(p0.groups)
+            o_timed = only(o for o in C.options!(d0, p0, g0) if o.claim === :timed)
+            C.save_record(C.record_path(target_b), o_timed.key, 1.0e-5)
+            # Confirm initial choice is `base = 2` (`:base_claim`, not rank 1 `:fast_var`).
+            d_chk = C.Decider(target_b, graph; measure = :none)
+            dec_chk = C.decide(d_chk, p0, g0)
+            os_chk = dec_chk.options
+            @test os_chk[1].claim === :fast_var && os_chk[1].order > 1 && os_chk[2].claim === :base_claim && os_chk[2].order == 1
+            @test findfirst(o -> o.order <= 1, os_chk) == 2
+            @test dec_chk.choice.claim === :base_claim
+            # End-to-end prepare settles, and second prepare builds only the winner.
+            empty!(SPILL_BUILDS)
+            ex_b1 = @test_logs prepare(p, x; target = target_b, measure = :none)
+            @test only(ex_b1.decisions).choice.claim === winner && isempty(only(ex_b1.decisions).failed)
+            @test isapprox(only(C.leaves(outputs(execute!(ex_b1)))), ref; rtol = 1.0e-12)
+            empty!(SPILL_BUILDS)
+            ex_b2 = @test_logs prepare(p, x; target = target_b, measure = :none)
+            @test only(ex_b2.decisions).choice.claim === winner && isempty(only(ex_b2.decisions).failed)
+            @test SPILL_BUILDS == [winner]
+            # Verify on-disk `Reached` settling, replay, and crosscheck agreement.
+            key = "spill-base-not-rank1-$mode"
+            d1 = C.Decider(target_b, graph; measure = :none)
+            bufs = Any[C.allocate_storage(target_b, v) for v in graph.values]
+            dec = C.covered!(d1, key; settle = true)
+            @test only(dec.decisions).choice.claim === winner
+            empty!(SPILL_BUILDS)
+            _, _, built = @test_logs C.build_group(d1, dec.plan, only(dec.plan.groups), only(dec.decisions), bufs, C.Resources(target_b))
+            @test built.choice.claim === winner && built.how === :estimated && SPILL_BUILDS == [winner]
+            kept = C.settled(dec.reached, d1)
+            @test kept.settled
+            C.store_reached(kept)
+            d2 = C.Decider(target_b, graph; measure = :none)
+            stored = C.load_reached(key)
+            @test stored !== nothing && stored.settled && C.holds(d2.record, stored.record)
+            rep = C.replay(d2, stored)
+            empty!(SPILL_BUILDS)
+            _, _, built_rep = @test_logs C.build_group(d2, rep.plan, only(rep.plan.groups), only(rep.decisions), bufs, C.Resources(target_b))
+            @test built_rep.choice.claim === winner && SPILL_BUILDS == [winner] && !C.written(d2.record)
+            @test C.differs(stored, C.covered!(C.Decider(target_b, graph; measure = :none), key; settle = true).reached) === nothing
+        end
+    end
+    # 2c. The record says what the last build saw: a clean build clears a stale
+    #     recorded spill to `0.0`, and a changed byte count updates it and
+    #     re-decides; replaying the same bytes writes nothing.
+    target_dyn = T.CPUTarget(SpillChoice{:dynamic}())
+    withenv("TEMPEST_CACHE" => mktempdir()) do
+        SPILL_BYTES_MAP[:big] = 32
+        SPILL_BYTES_MAP[:small] = 256
+        ex_init = @test_logs prepare(p, x; target = target_dyn, measure = :none)
+        @test only(ex_init.decisions).choice.claim === :big
+        # Clean build clears `:big`'s recorded spill (32 -> 0) and writes nothing on replay.
+        SPILL_BYTES_MAP[:big] = 0
+        empty!(SPILL_BUILDS)
+        ex_clean = @test_logs prepare(p, x; target = target_dyn, measure = :none)
+        @test only(ex_clean.decisions).choice.claim === :big
+        d_after_clean = C.Decider(target_dyn, graph; measure = :none)
+        p_dyn = C.plan(graph); g_dyn = only(p_dyn.groups)
+        o_big = only(o for o in C.options!(d_after_clean, p_dyn, g_dyn) if o.claim === :big)
+        @test d_after_clean.record[C.spill_key(o_big.key)] == 0.0
+        dec_clean = C.decide(d_after_clean, p_dyn, g_dyn)
+        bufs = Any[C.allocate_storage(target_dyn, v) for v in graph.values]
+        empty!(SPILL_BUILDS)
+        C.build_group(d_after_clean, p_dyn, g_dyn, dec_clean, bufs, C.Resources(target_dyn))
+        @test SPILL_BUILDS == [:big] && !C.written(d_after_clean.record)
+        # Changed spill count (`:big` now spills 512 > `:small`'s 256) updates record and flips to `:small`.
+        SPILL_BYTES_MAP[:big] = 512
+        empty!(SPILL_BUILDS)
+        ex_flipped = @test_logs prepare(p, x; target = target_dyn, measure = :none)
+        @test only(ex_flipped.decisions).choice.claim === :small && isempty(only(ex_flipped.decisions).failed)
+        empty!(SPILL_BUILDS)
+        ex_flipped2 = @test_logs prepare(p, x; target = target_dyn, measure = :none)
+        @test only(ex_flipped2.decisions).choice.claim === :small && SPILL_BUILDS == [:small]
+    end
+    # 2d. A decision stands unless its own build failed or changed the record:
+    #     an `:estimated` choice that builds clean while the record has gained
+    #     times that would make `choose` name another option builds once,
+    #     returns `x` unchanged, and triggers no second plan.
+    withenv("TEMPEST_CACHE" => mktempdir()) do
+        SPILL_BYTES_MAP[:big] = 0
+        SPILL_BYTES_MAP[:small] = 0
+        s = C.setup(p; target = target_dyn, measure = :none)
+        decided = C.decide!(s)
+        dec = only(decided.decisions)
+        @test dec.choice.claim === :big && dec.how === :estimated
+        o_big = only(o for o in dec.options if o.claim === :big)
+        o_small = only(o for o in dec.options if o.claim === :small)
+        # Advance the record ahead of `decided` (as bounded `SETTLES` can leave it).
+        s.decider.record[o_big.key] = 5.0e-5
+        s.decider.record[o_small.key] = 1.0e-5
+        @test dec.options[first(C.choose(s.decider, dec.options))].claim === :small
+        empty!(SPILL_BUILDS)
+        counts_before = C.reached_counts()
+        ex_stand = @test_logs C.prepared(s, decided, x)
+        counts_after = C.reached_counts()
+        @test SPILL_BUILDS == [:big]
+        @test only(ex_stand.decisions) === dec
+        @test counts_after.covered == counts_before.covered
+        @test isapprox(only(C.leaves(outputs(execute!(ex_stand)))), ref; rtol = 1.0e-12)
+    end
     # 3. Unmeasured: both claims fail to build -> falls back cleanly to floor.
-    ex3 = @test_logs (:warn, r"failed to build") match_mode = :any prepare(p, x; target = T.CPUTarget(SpillChoice{:all_fail}()))
+    target_fail = T.CPUTarget(SpillChoice{:all_fail}())
+    ex3 = @test_logs (:warn, r"failed to build") match_mode = :any prepare(p, x; target = target_fail)
     @test only(ex3.decisions).choice.implementation === nothing
     @test isapprox(only(C.leaves(outputs(execute!(ex3)))), ref; rtol = 1.0e-12)
+    # Direct build_group failure returns `:instead` with "failed to build" in `show`.
+    d_fail = C.Decider(target_fail, graph; measure = :none)
+    p_fail = C.plan(graph); g_fail = only(p_fail.groups)
+    bufs_fail = Any[C.allocate_storage(target_fail, v) for v in graph.values]
+    _, _, dec_fail = @test_logs (:warn, r"failed to build") match_mode = :any C.build_group(d_fail, p_fail, g_fail, C.decide(d_fail, p_fail, g_fail), bufs_fail, C.Resources(target_fail))
+    @test dec_fail.how === :instead && !isempty(dec_fail.failed) && occursin("failed to build", sprint(show, dec_fail))
     # 4. Measured (`:close`): both spilling claims are timed and recorded; faster
     #    `:big` wins despite higher spill, runs without warning or failure, and
     #    a second decider reading the record settles with no timing call.
-    graph = C.rewrite(C.lower(p))
     target = T.CPUTarget(SpillChoice{:all_spill}())
     withenv("TEMPEST_CACHE" => mktempdir()) do
         rec_path = C.record_path(target)
@@ -499,7 +706,8 @@ end
     # 5. Unmeasured (`:none`) with record holding times for both a spilling
     #    best-by-estimate claim and a clean second claim (not a close call):
     #    choose() returns `:estimated` with `measured !== nothing`, and
-    #    build_group still enforces the unmeasured spill rule (runs `:small`).
+    #    build_group still enforces the unmeasured spill rule (runs `:small`),
+    #    without warnings or failures.
     target_far = T.CPUTarget(SpillChoice{:one_clean_far}())
     withenv("TEMPEST_CACHE" => mktempdir()) do
         d_probe = C.Decider(target_far, graph; measure = :none)
@@ -514,8 +722,9 @@ end
         d_rec = C.Decider(target_far, graph; measure = :none)
         dec_rec = C.decide(d_rec, p_far, g_far)
         @test dec_rec.choice.claim === :big && dec_rec.how === :estimated && dec_rec.measured !== nothing
-        ex_rec = @test_logs (:warn, r"spilled registers") match_mode = :any prepare(p, x; target = target_far, measure = :none)
+        ex_rec = @test_logs prepare(p, x; target = target_far, measure = :none)
         @test only(ex_rec.decisions).choice.claim === :small
+        @test isempty(only(ex_rec.decisions).failed)
         @test isapprox(only(C.leaves(outputs(execute!(ex_rec)))), ref; rtol = 1.0e-12)
     end
     # 6. Calibration (`build_reference`) reads `spill_bytes`: skips a spilling
