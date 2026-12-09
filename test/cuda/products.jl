@@ -245,42 +245,25 @@ end
     # (127.5 KB) and fits 8-warp budget (255 KB).
     cl_w4 = Ext.product_claim(gv, tiling, 128, 128, 64, 1, :tf32; options = Ext.ProductOptions(nothing, false, 0))
     cl_w8 = Ext.product_claim(gv, tiling, 128, 128, 64, 1, :tf32; options = Ext.ProductOptions(8, false, 0))
-    cl_bigger_w4 = Ext.product_claim(gv, tiling, 128, 128, 128, 1, :tf32; options = Ext.ProductOptions(nothing, false, 0))
     @test Ext.stat_lanes(Ext.Context(gv, cl_w4.schedule), only(gv.reductions)) == 128 * 128
     @test !Ext.product_fits(Ext.Context(gv, cl_w4.schedule))
     @test Ext.product_fits(Ext.Context(gv, cl_w8.schedule))
 
-    # Built-kernel spill query refuses 128×128×64 at 4 warps with SpillFallback
-    # (bytes > 0, carrying built fallback), while 8 warps builds with 0 spills.
+    # Built-kernel spill query reports spill_bytes > 0 for 128×128×64 at 4 warps,
+    # while 8 warps builds with 0 spills.
     C.forget_session!()
-    err = try
-        Ext.build_claim(T.cuTileGenerator(), cl_w4, target, gv, bufs, nothing)
-        nothing
-    catch e
-        e
-    end
-    @test err isa C.Implement.SpillFallback && err.bytes > 0 && err.built !== nothing
-
-    # Strictly larger tile (128×128×128 at 4 warps) is ruled out immediately
-    # without compiling a kernel, while 8 warps is not ruled out and succeeds.
-    counts_before = C.cache_counts()
-    err_big = try
-        Ext.build_claim(T.cuTileGenerator(), cl_bigger_w4, target, gv, bufs, nothing)
-        nothing
-    catch e
-        e
-    end
-    @test err_big isa C.Implement.SpillFallback && err_big.bytes == 0 && err_big.built === nothing
-    @test C.cache_counts() == counts_before
+    run4, _ = Ext.build_claim(T.cuTileGenerator(), cl_w4, target, gv, bufs, nothing)
+    @test C.Implement.spill_bytes(run4) > 0
 
     run8, _ = Ext.build_claim(T.cuTileGenerator(), cl_w8, target, gv, bufs, nothing)
+    @test C.Implement.spill_bytes(run8) == 0
     @test all(l -> Ext.local_bytes(l.fun) == 0, run8.launches)
 
-    # Explicit TEMPEST_PRODUCT_TILE override bypasses spill refusal.
+    # Explicit TEMPEST_PRODUCT_TILE override reports 0 spill.
     run_override, _ = withenv("TEMPEST_PRODUCT_TILE" => "128,128,64") do
         Ext.build_claim(T.cuTileGenerator(), cl_w4, target, gv, bufs, nothing)
     end
-    @test run_override isa Ext.TileRun
+    @test run_override isa Ext.TileRun && C.Implement.spill_bytes(run_override) == 0
 
     # End-to-end prepare on TF32 GEMM avoids spilling tiles and runs with 0 local bytes.
     ex = prepare(trace((x, y) -> x * y, a, b), CuArray(a), CuArray(b); target, measure = :none)
@@ -374,12 +357,6 @@ end
     cl_gather = Ext.product_claim(gvg, gtiling, 64, 64, 16, 1, :full)
     # 64*64*4 (acc) + 64*16*4 (W) + 16*64*(4+4+8) (gathered E) + 64*4 (ix)
     @test Ext.product_sweep_bytes(Ext.Context(gvg, cl_gather.schedule)) >= 64 * 64 * 4 + 64 * 16 * 4 + 16 * 64 * 16
-
-    # Tiny product tiles (< SPILL_MONOTONE_AREA) do not dominate strictly larger tiles.
-    C.forget_session!()
-    cl_tiny = Ext.product_claim(gv, tiling, 16, 16, 16, 1, :full)
-    Ext.record_spill!(gv, cl_tiny.schedule)
-    @test !Ext.spilled_already(gv, cl_f32_k16.schedule)
 
     # Full-precision Float32 causal attention backward (D=64, H=4, S=256, B=2)
     # settles without failed claims and replays warm.

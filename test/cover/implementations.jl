@@ -415,43 +415,119 @@ C.build_claim(::ChainVariant, claim, target, g, buffers, _) = g.reference(target
     @test :from_tied in all_opts && :from_faster in all_opts
 end
 
-# SpillFallback handling: a spilling claim is refused in favor of any
-# non-spilling claim (without spuriously splitting the group), and when every
-# claim spills, the least-spilling built fallback runs (or the floor if no
-# fallback was built).
+# Spill reporting (`spill_bytes`): unmeasured, a spilling claim is refused in
+# favor of any clean claim (without spuriously splitting the group), and when
+# every claim spills, the least-spilling build runs. Under measurement, time
+# decides: every built claim is timed, recorded, and settled without failing.
+struct SpillingLaunch
+    run::Any
+    bytes::Int
+    seconds::Float64
+end
+(s::SpillingLaunch)() = s.run()
+C.Implement.spill_bytes(s::SpillingLaunch) = s.bytes
+
 struct SpillChoice{Mode} <: C.Implementation end
 C.claims(::SpillChoice, ::T.CPUTarget, g) = g.kind === :pointwise ? [:big, :small] : []
-C.estimate(::SpillChoice, claim, target, g) = [C.Work(0.0)]
+C.estimate(::SpillChoice{Mode}, claim, target, g) where {Mode} =
+    Mode === :one_clean_far && claim === :small ? [C.Work(1.0e8)] : [C.Work(0.0)]
 function C.build_claim(::SpillChoice{Mode}, claim, target, g, buffers, _) where {Mode}
-    built = g.reference(target, buffers)
-    if Mode === :one_clean
-        claim === :big && throw(C.Implement.SpillFallback("big spilled", built, 256))
-        return built
+    launch, desc = g.reference(target, buffers)
+    if Mode === :one_clean || Mode === :one_clean_far
+        bytes = claim === :big ? 256 : 0
+        return (SpillingLaunch(launch, bytes, 1.0e-5), desc)
     elseif Mode === :all_spill
+        # `:big` spills more (256 > 32) yet runs faster (10 μs vs 50 μs).
         bytes = claim === :big ? 256 : 32
-        throw(C.Implement.SpillFallback("$claim spilled $bytes", built, bytes))
+        secs = claim === :big ? 1.0e-5 : 5.0e-5
+        return (SpillingLaunch(launch, bytes, secs), desc)
     else
-        throw(C.Implement.SpillFallback("$claim ruled out", nothing, 0))
+        error("$claim failed to build")
     end
 end
 
-@testset "SpillFallback picks clean claim, least-spilling fallback, or floor" begin
+@testset "spill_bytes picks clean or least-spilling unmeasured, and fastest measured" begin
     x = data(8, 8)
     p = trace(x -> exp.(x) .+ 1, x)
     ref = interpret(p, x)
-    # 1. `:big` spills, `:small` builds cleanly -> picks `:small` without splitting.
-    ex1 = @test_logs (:warn, r"failed to build") match_mode = :any prepare(p, x; target = T.CPUTarget(SpillChoice{:one_clean}()))
+    # 1. Unmeasured: `:big` spills, `:small` is clean -> picks `:small` without splitting.
+    ex1 = @test_logs (:warn, r"spilled registers") match_mode = :any prepare(p, x; target = T.CPUTarget(SpillChoice{:one_clean}()))
     @test length(ex1.plan.groups) == 1
     @test only(ex1.decisions).choice.claim === :small
     @test isapprox(only(C.leaves(outputs(execute!(ex1)))), ref; rtol = 1.0e-12)
-    # 2. Both claims spill with built fallbacks -> picks least-spilling (`:small`, 32 < 256).
-    ex2 = @test_logs (:warn, r"failed to build") match_mode = :any prepare(p, x; target = T.CPUTarget(SpillChoice{:all_spill}()))
+    # 2. Unmeasured: both claims spill -> picks least-spilling (`:small`, 32 < 256).
+    ex2 = @test_logs (:warn, r"spilled registers") match_mode = :any prepare(p, x; target = T.CPUTarget(SpillChoice{:all_spill}()))
     @test only(ex2.decisions).choice.claim === :small
     @test isapprox(only(C.leaves(outputs(execute!(ex2)))), ref; rtol = 1.0e-12)
-    # 3. Both claims throw SpillFallback with `built === nothing` -> falls back cleanly to floor.
-    ex3 = @test_logs (:warn, r"failed to build") match_mode = :any prepare(p, x; target = T.CPUTarget(SpillChoice{:all_empty}()))
+    # 3. Unmeasured: both claims fail to build -> falls back cleanly to floor.
+    ex3 = @test_logs (:warn, r"failed to build") match_mode = :any prepare(p, x; target = T.CPUTarget(SpillChoice{:all_fail}()))
     @test only(ex3.decisions).choice.implementation === nothing
     @test isapprox(only(C.leaves(outputs(execute!(ex3)))), ref; rtol = 1.0e-12)
+    # 4. Measured (`:close`): both spilling claims are timed and recorded; faster
+    #    `:big` wins despite higher spill, runs without warning or failure, and
+    #    a second decider reading the record settles with no timing call.
+    graph = C.rewrite(C.lower(p))
+    target = T.CPUTarget(SpillChoice{:all_spill}())
+    withenv("TEMPEST_CACHE" => mktempdir()) do
+        rec_path = C.record_path(target)
+        cal_path = C.rates_path(target)
+        timed = Int[]
+        d1 = C.decider(target, true, graph, :close, C.rates(target), C.Noted(C.load_record(cal_path)), cal_path,
+            C.Noted(C.load_record(rec_path)), rec_path, Union{Nothing, Int}[C.home_device(target)];
+            timer = (_, launch) -> launch isa SpillingLaunch ? (push!(timed, launch.bytes); launch.seconds) : 1.0e-5)
+        dec1 = C.reach!(d1; settle = true)
+        @test sort(unique(timed)) == [32, 256]
+        @test only(dec1.decisions).choice.claim === :big
+        @test only(dec1.decisions).how === :measured
+        @test isempty(d1.failed)
+        @test isfile(rec_path) && countlines(rec_path) == 2
+        # Building the measured winner runs it cleanly with zero warnings and zero failures.
+        g = only(dec1.plan.groups)
+        bufs = Any[C.allocate_storage(target, v) for v in graph.values]
+        launch_win, _, dec_win = @test_logs C.build_group(d1, dec1.plan, g, only(dec1.decisions), bufs, C.Resources(target))
+        @test C.Implement.spill_bytes(launch_win) == 256
+        @test dec_win.choice.claim === :big && dec_win.how === :measured && isempty(d1.failed)
+        # Second decider on the same record & rates reaches the same settled decision without timing.
+        d2 = C.decider(target, true, graph, :close, C.rates(target), C.Noted(C.load_record(cal_path)), cal_path,
+            C.Noted(C.load_record(rec_path)), rec_path, Union{Nothing, Int}[C.home_device(target)];
+            timer = (_, _) -> error("should not time when record holds both claims"))
+        dec2 = C.reach!(d2; settle = true)
+        @test only(dec2.decisions).choice.claim === :big
+        @test only(dec2.decisions).how === :measured
+        @test C.settled(dec2.reached, d2).settled
+    end
+    # 5. Unmeasured (`:none`) with record holding times for both a spilling
+    #    best-by-estimate claim and a clean second claim (not a close call):
+    #    choose() returns `:estimated` with `measured !== nothing`, and
+    #    build_group still enforces the unmeasured spill rule (runs `:small`).
+    target_far = T.CPUTarget(SpillChoice{:one_clean_far}())
+    withenv("TEMPEST_CACHE" => mktempdir()) do
+        d_probe = C.Decider(target_far, graph; measure = :none)
+        p_far = C.plan(graph)
+        g_far = only(p_far.groups)
+        os_far = C.options!(d_probe, p_far, g_far)
+        o_big = only(o for o in os_far if o.claim === :big)
+        o_small = only(o for o in os_far if o.claim === :small)
+        rec_path = C.record_path(target_far)
+        C.save_record(rec_path, o_big.key, o_big.estimate)
+        C.save_record(rec_path, o_small.key, o_small.estimate)
+        d_rec = C.Decider(target_far, graph; measure = :none)
+        dec_rec = C.decide(d_rec, p_far, g_far)
+        @test dec_rec.choice.claim === :big && dec_rec.how === :estimated && dec_rec.measured !== nothing
+        ex_rec = @test_logs (:warn, r"spilled registers") match_mode = :any prepare(p, x; target = target_far, measure = :none)
+        @test only(ex_rec.decisions).choice.claim === :small
+        @test isapprox(only(C.leaves(outputs(execute!(ex_rec)))), ref; rtol = 1.0e-12)
+    end
+    # 6. Calibration (`build_reference`) reads `spill_bytes`: skips a spilling
+    #    claim when a clean one is offered, and falls back to least-spilling
+    #    when every offered claim spills.
+    withenv("TEMPEST_CACHE" => mktempdir()) do
+        d_cal = C.Decider(T.CPUTarget(), graph; measure = :none)
+        ref_clean = C.build_reference(d_cal, [SpillChoice{:one_clean}()], x -> exp.(x) .+ 1, x; offered = true)
+        @test length(ref_clean.launches) == 1 && C.Implement.spill_bytes(only(ref_clean.launches)[2]) == 0
+        ref_spill = C.build_reference(d_cal, [SpillChoice{:all_spill}()], x -> exp.(x) .+ 1, x; offered = true)
+        @test length(ref_spill.launches) == 1 && C.Implement.spill_bytes(only(ref_spill.launches)[2]) == 32
+    end
 end
 
 @testset "comparison_measured shares compare's measuring rule including :dry" begin

@@ -1165,15 +1165,23 @@ function build_group(d::Decider, p::Plan, g::Group, x, buffers, r::Resources)
             build_choice(d.target, p, g, o, buffers, r)
         catch err
             err isa InterruptException && rethrow()
-            if err isa Implement.SpillFallback && err.built !== nothing &&
-                    (fallback === nothing || (close_call(o.estimate, fallback[2].estimate) && err.bytes < fallback[1]))
-                fallback = (err.bytes, o, err.built)
-            end
             fail!(d, p, g, o, err)
             @warn "a claim failed to build; the next option runs the kernel, and the program is planned again without it" implementation = label(o.implementation) claim = o.claim exception = err maxlog = 1 _id = Symbol(o.key)
             nothing
         end
         built === nothing && continue
+        # A choice made by time has already judged its spill.
+        if !(o === x.choice && x.how === :measured)
+            spill = Base.invokelatest(spill_bytes, first(built))
+            if spill > 0
+                if fallback === nothing || (close_call(o.estimate, fallback[2].estimate) && spill < fallback[1])
+                    fallback = (spill, o, built)
+                end
+                fail!(d, p, g, o, ErrorException("kernel spilled $spill bytes/thread to local memory"))
+                @warn "a claim spilled registers; trying the next option" implementation = label(o.implementation) claim = o.claim spill_bytes = spill maxlog = 1 _id = Symbol(o.key)
+                continue
+            end
+        end
         return (built..., o === x.choice ? x : Decision(o, x.options, :instead, nothing, failures(d, p, g)))
     end
     if fallback !== nothing
